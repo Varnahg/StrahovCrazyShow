@@ -19,7 +19,7 @@ type Event =
   | "player.join" | "player.leave" | "client.playback" | "library.error" | "service.shutdown.error";
 type ShutdownOutcome = "normal" | "before-shutdown-error" | "shutdown-error";
 type GameMessage =
-  | "input" | "inputs" | "doorRequest" | "doorResync" | "resync" | "networkProbe"
+  | "input" | "inputs" | "authorityProgress" | "doorRequest" | "doorResync" | "resync" | "networkProbe"
   | "motionResync" | "profile" | "chat" | "contact" | "decline" | "block"
   | "attend" | "saveEvent" | "cancelEvent" | "emote" | "vehicle" | "respawn"
   | "find" | "quizStart" | "quizAnswer";

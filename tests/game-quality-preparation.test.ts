@@ -178,7 +178,7 @@ test("actual Game prepares three render qualities without changing requested aut
     f.passes.map((p) => p.finalRestore),
     [false, false, true],
   );
-  assert.ok(f.passes.every((p) => p.timeoutMs! > 0 && p.timeoutMs! <= 60_000));
+  assert.deepEqual(f.passes.map(pass => pass.timeoutMs), [120_000, 120_000, 120_000]);
   assert.equal(
     f.adaptive.state,
     requested,
@@ -197,7 +197,7 @@ test("actual Game prepares only the selected manual quality and restores its sca
       requested = f.adaptive.state;
     assert.equal((await f.start()).status, "complete");
     assert.equal(f.passes.length, 1);
-    assert.equal(f.passes[0].timeoutMs, 60_000);
+    assert.equal(f.passes[0].timeoutMs, 120_000);
     assert.equal(f.passes[0].finalRestore, true);
     assert.equal(f.passes.at(-1)!.quality, mode);
     assert.equal(f.adaptive.state, requested);
@@ -214,7 +214,7 @@ test("Ultra and Custom startup prepare their selected scale and features only", 
     const expected = resolveVisualSettings(preferences);
     f.onPass(() => assert.deepEqual(f.game.getEffectiveVisualSettings(), expected));
     assert.equal((await f.start()).status, "complete");
-    assert.deepEqual(f.passes, [{ quality: expected.quality, timeoutMs: 60_000, finalRestore: true }]);
+    assert.deepEqual(f.passes, [{ quality: expected.quality, timeoutMs: 120_000, finalRestore: true }]);
     assert.equal(f.adaptive.preferences, requested);
     assert.equal(f.scaling, 2);
     assert.equal(f.game.ready, false);

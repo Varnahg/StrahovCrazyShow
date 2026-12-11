@@ -1,7 +1,7 @@
-import { AbstractEngine } from "@babylonjs/core/Engines/abstractEngine.pure";
-import { WebGPUDrawContext } from "@babylonjs/core/Engines/WebGPU/webgpuDrawContext";
-import { DrawWrapper } from "@babylonjs/core/Materials/drawWrapper";
-import { ShadowDepthWrapper } from "@babylonjs/core/Materials/shadowDepthWrapper";
+import { AbstractEngine } from "@babylonjs/core/Engines/abstractEngine.pure.js";
+import { WebGPUDrawContext } from "@babylonjs/core/Engines/WebGPU/webgpuDrawContext.js";
+import { DrawWrapper } from "@babylonjs/core/Materials/drawWrapper.js";
+import { ShadowDepthWrapper } from "@babylonjs/core/Materials/shadowDepthWrapper.js";
 import type { Mesh } from "@babylonjs/core/Meshes/mesh";
 import type { SubMesh } from "@babylonjs/core/Meshes/subMesh";
 
@@ -47,6 +47,16 @@ function wrappersFrom(value: unknown, result: Set<DrawWrapper>, label: "main" | 
  * It has no persistent cache and does not create missing shadow pass aliases. */
 export function invalidateTreeDrawRange(mesh: Mesh, subMesh: SubMesh, nextIndexStart: number, nextIndexCount: number): void {
   if (subMesh.indexStart === nextIndexStart && subMesh.indexCount === nextIndexCount) return;
+  invalidateCommands(mesh, subMesh, nextIndexStart, nextIndexCount, false);
+}
+
+/** Replacing physical index/vertex buffers also changes a zero-based draw
+ * whose numeric range stays identical. Only invoked on an explicit edit. */
+export function invalidatePackedDrawGeometry(mesh: Mesh, subMesh: SubMesh): void {
+  invalidateCommands(mesh, subMesh, subMesh.indexStart, subMesh.indexCount, true);
+}
+
+function invalidateCommands(mesh: Mesh, subMesh: SubMesh, nextIndexStart: number, nextIndexCount: number, replaceGeometry: boolean): void {
   const scene = mesh.getScene(), engine = scene.getEngine();
   if (!engine.isWebGPU || engine.compatibilityMode !== false) return;
   if (mesh.isDisposed() || scene.isDisposed || engine.isDisposed) return;
@@ -57,14 +67,34 @@ export function invalidateTreeDrawRange(mesh: Mesh, subMesh: SubMesh, nextIndexS
 
   const wrappers = new Set<DrawWrapper>();
   wrappersFrom(data(subMesh, "_drawWrappers"), wrappers, "main");
-  const material = mesh.material, shadow = material?.shadowDepthWrapper;
-  if (material && material.getScene() !== scene) throw unsupported();
-  if (shadow) {
+  const materials = new Set([mesh.material]);
+  if (replaceGeometry) {
+    if (mesh.subMeshes.length !== 1 || subMesh.materialIndex !== 0) throw unsupported();
+    const overrides = optionalData(mesh._internalAbstractMeshDataInfo, "_materialForRenderPass");
+    if (Array.isArray(overrides)) for (const id of Object.keys(overrides)) materials.add(mesh.getMaterialForRenderPass(Number(id)) ?? null);
+    for (const material of materials) {
+      // A caller-supplied material/RTT can draw using its own shared wrapper.
+      // Never discard another owner's commands to complete this local edit.
+      const context = material && !material._storeEffectOnSubMeshes ? material._getDrawWrapper().drawContext as WebGPUDrawContext | undefined : undefined;
+      if (context?.fastBundle || context?.indirectDrawBuffer) throw unsupported();
+    }
+    // An earlier shared shadow material can still hold this exact SubMesh
+    // after a material change. Collect only its entries for this owner.
+    for (const material of scene.materials) {
+      const wrapper = material.shadowDepthWrapper;
+      if (wrapper instanceof ShadowDepthWrapper) materials.add(material);
+    }
+  }
+  const foreignDepth = new Set<DrawWrapper>();
+  for (const material of materials) {
+    if (material && material.getScene() !== scene) throw unsupported();
+    const shadow = material?.shadowDepthWrapper;
+    if (!shadow) continue;
     if (!(shadow instanceof ShadowDepthWrapper) || shadow.baseMaterial !== material || data(shadow, "_scene") !== scene)
       throw unsupported();
     const table = data(shadow, "_subMeshToDepthWrapper");
     if (!table || typeof table !== "object") throw unsupported();
-    const entries = nativeMap(data(table, "mm")).get(subMesh);
+    const owners = nativeMap(data(table, "mm")), entries = owners.get(subMesh);
     const disposed = data(shadow, "_depthDisposed");
     if (typeof disposed !== "boolean" || disposed && entries !== undefined) throw unsupported();
     if (entries !== undefined) for (const value of nativeMap(entries).values()) {
@@ -74,10 +104,21 @@ export function invalidateTreeDrawRange(mesh: Mesh, subMesh: SubMesh, nextIndexS
       wrappers.add(main);
       wrappersFrom(data(value, "drawWrapper"), wrappers, "shadow");
     }
+    if (replaceGeometry) for (const [other, records] of owners) {
+      if (other === subMesh) continue;
+      for (const record of nativeMap(records).values()) {
+        if (!record || typeof record !== "object") throw unsupported();
+        const main = data(record, "mainDrawWrapper");
+        if (!(main instanceof DrawWrapper)) throw unsupported();
+        foreignDepth.add(main);
+        wrappersFrom(data(record, "drawWrapper"), foreignDepth, "shadow");
+      }
+    }
   }
   const override = optionalData(subMesh, "_mainDrawWrapperOverride");
   if (override != null && !wrappers.has(override as DrawWrapper)) throw unsupported();
 
+  if (!wrappers.size) return;
   const manager = data(engine, "_bufferManager"), contexts = new Set<WebGPUDrawContext>();
   if (!manager || typeof manager !== "object") throw unsupported();
   for (const wrapper of wrappers) {
@@ -96,6 +137,19 @@ export function invalidateTreeDrawRange(mesh: Mesh, subMesh: SubMesh, nextIndexS
           !(values instanceof Uint32Array) || values.length !== 5) throw unsupported();
     }
     contexts.add(context);
+  }
+  if (replaceGeometry) {
+    const guard = (wrapper: DrawWrapper | undefined) => {
+      if (wrapper && (wrappers.has(wrapper) || contexts.has(wrapper.drawContext as WebGPUDrawContext))) throw unsupported();
+    };
+    for (const wrapper of foreignDepth) guard(wrapper);
+    for (const material of scene.materials) guard(material._getDrawWrapper());
+    for (const owner of scene.meshes) for (const other of owner.subMeshes ?? []) {
+      if (other === subMesh) continue;
+      const passes = optionalData(other, "_drawWrappers");
+      if (Array.isArray(passes)) for (const id of Object.keys(passes)) guard(passes[Number(id)]);
+      guard(optionalData(other, "_mainDrawWrapperOverride") as DrawWrapper | undefined);
+    }
   }
   // All owners/fields are validated before either mutation. Native draw owns
   // rebuilding and refreshing indirect GPU data with its actual instance count.

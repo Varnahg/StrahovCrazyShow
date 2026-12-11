@@ -26,7 +26,7 @@ const { source, selectMembers } = readGameSource();
 const members = selectMembers([
   ...graphicsFixtureMembers, "applyRenderPreferences", "prepareGraphicsConfiguration", "cancelGraphicsApply",
   "applyAdaptiveQuality", "applyRenderQuality", "renderingSnapshot", "setUiModal", "clearHeldInput", "blur",
-  "frame", "finishDiagnosticCallback", "advanceSimulation", "updateNetworkPresentation", "resize",
+  "frame", "finishDiagnosticCallback", "canServiceNetworkGap", "advanceSimulation", "updateNetworkPresentation", "resize",
 ]);
 const compiled = ts.transpileModule(`class ApplicationGame { ${members.map(member => member.getText(source)).join("\n")} }`, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
@@ -119,7 +119,7 @@ function fixture(t: import("node:test").TestContext, options: { nativeSubmission
       if (gateCalls === 1 && !failingStatus) await graphicsOperation(submitted.promise, gate.signal!);
     },
     arePreparationEffectsReady: () => true,
-    performance: { now: clock.now }, document: { hidden: false, pointerLockElement: null },
+    performance: { now: clock.now }, document: { hidden: false, hasFocus: () => true, pointerLockElement: null },
     paintStartupStage: (signal: AbortSignal) => paintStartupStage(signal, callback => {
       const id = ++animationFrameId;
       scheduledFrames.set(id, callback);

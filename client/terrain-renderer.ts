@@ -9,6 +9,8 @@ import { Color3 } from "@babylonjs/core/Maths/math.color";
 import earcut from "earcut";
 import {TERRAIN_PATCH} from "../shared/terrain-patches";
 import { chunkStaticMesh } from "./static-submesh-chunks";
+import { enableStaticOpaqueRanges } from "./static-opaque-ranges";
+import { registerDrapedGround } from "./draped-ground-order";
 import {
   createTerrainTiles,
   terrainMeshData,
@@ -91,6 +93,8 @@ export function buildTerrain(context: {
     depthCaster: false,
   };
   chunkStaticMesh(mesh);
+  enableStaticOpaqueRanges(mesh);
+  registerDrapedGround(mesh, "terrain");
   return { mesh, meshes: [mesh], tiles };
 }
 

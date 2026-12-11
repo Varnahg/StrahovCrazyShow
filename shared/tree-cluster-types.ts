@@ -12,6 +12,8 @@ export type TreeClusterBank = Readonly<{
   /** Coverage calibration of the derived atlas, never the original leaf mask. */
   alphaCutoff: number;
   normalMapStrength: number;
+  /** The shared linear texture stores coverage in RGB and roughness in alpha. */
+  roughnessInOpacityAlpha?: true;
   prototypes: readonly Readonly<{ id: number; cards: readonly TreeClusterCard[] }>[];
   textures: Readonly<Record<"color" | "opacity" | "normalGL" | "roughness", TreeAssetFile>>;
 }>;
@@ -69,5 +71,13 @@ export function parseTreeClusterBank(value: unknown): TreeClusterBank {
   });
   const source = object(raw.textures);
   const textures = Object.freeze({ color: texture(source.color), opacity: texture(source.opacity), normalGL: texture(source.normalGL), roughness: texture(source.roughness) });
-  return Object.freeze({ version: 1, coordinateSpace: "gltf-y-up", units: "metres", alphaCutoff, normalMapStrength, prototypes: Object.freeze(prototypes), textures });
+  const packed = Object.hasOwn(raw, "roughnessInOpacityAlpha");
+  if (packed) {
+    const { opacity, roughness } = textures;
+    if (raw.roughnessInOpacityAlpha !== true || roughness.url !== opacity.url ||
+        roughness.bytes !== opacity.bytes || roughness.sha256 !== opacity.sha256)
+      throw Error("Invalid tree cluster roughnessInOpacityAlpha declaration");
+  }
+  return Object.freeze({ version: 1, coordinateSpace: "gltf-y-up", units: "metres", alphaCutoff, normalMapStrength,
+    prototypes: Object.freeze(prototypes), textures, ...(packed ? { roughnessInOpacityAlpha: true as const } : {}) });
 }

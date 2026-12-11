@@ -68,6 +68,8 @@ export type LightPreparationOptions = {
   render(): void;
   run(callback: () => void): void;
   stop(callback: () => void): void;
+  /** Optional cooperative task for mesh checks; drawing still uses run(). */
+  scheduleChecks?(callback: () => void): () => void;
   onDispose(callback: () => void): () => void;
   isDisposed(): boolean;
   /** Settings/asset identity changes restart only the current bounded stage. */
@@ -86,6 +88,8 @@ export type LightPreparationOptions = {
   includeDayPointVariants?: boolean;
   /** Real low-quality vehicle SPOT, without its shadow, before player variants. */
   includeLowVehicleVariants?: boolean;
+  /** Set when the caller locks the physical street-light limit for this pass. */
+  nightStreetLightLimit?: 1 | 2;
 };
 
 const baselineStages: readonly LightPreparationStage[] = [
@@ -110,9 +114,12 @@ const baselineStages: readonly LightPreparationStage[] = [
 export function prepareLightVariants(
   options: LightPreparationOptions,
 ): Promise<LightPreparationResult> {
-  const playerStages: readonly LightPreparationStage[] = options.includeDayPointVariants
-    ? [...baselineStages.slice(0, -1), "day-0-off", "day-0-on", "day-1-off", "day-1-on", "restore"]
+  const nightStages = options.nightStreetLightLimit === 1
+    ? baselineStages.filter(stage => stage !== "night-2-off" && stage !== "night-2-on")
     : baselineStages;
+  const playerStages: readonly LightPreparationStage[] = options.includeDayPointVariants
+    ? [...nightStages.slice(0, -1), "day-0-off", "day-0-on", "day-1-off", "day-1-on", "restore"]
+    : nightStages;
   const stages: readonly LightPreparationStage[] = options.includeLowVehicleVariants
     ? ["vehicle-0", "vehicle-1", ...playerStages]
     : playerStages;
@@ -153,6 +160,12 @@ export function prepareLightVariants(
       timerEpoch = 0,
       detach = () => {},
       detachVisibility = () => {};
+    let cancelChecks: (() => void) | undefined;
+    const stopChecks = () => {
+      const cancel = cancelChecks;
+      cancelChecks = undefined;
+      cancel?.();
+    };
     const activeElapsed = (at = options.now()) =>
       activeBefore + (visible ? Math.max(0, at - visibilityAt) : 0);
     const clock = (at = options.now()) => {
@@ -204,6 +217,7 @@ export function prepareLightVariants(
       done = true;
       for (const cleanup of [
         () => options.stop(tick),
+        stopChecks,
         clearWatchdog,
         () => detach(),
         () => detachVisibility(),
@@ -279,7 +293,10 @@ export function prepareLightVariants(
       visibilityAt = at;
       visible = next;
       if (visible) armWatchdog();
-      else clearWatchdog();
+      else {
+        clearWatchdog();
+        stopChecks();
+      }
     };
     const canWork = () => {
       if (done) return false;
@@ -304,12 +321,10 @@ export function prepareLightVariants(
         finish("failed");
       }
     };
+    const matchesRevision = (next: readonly unknown[]) =>
+      next.length === revision.length && next.every((value, at) => value === revision[at]);
     const noteRestart = (next: readonly unknown[]) => {
-      if (
-        next.length === revision.length &&
-        next.every((value, at) => value === revision[at])
-      )
-        return false;
+      if (matchesRevision(next)) return false;
       const reasons = new Set<string>();
       if (next.length !== revision.length) reasons.add("revision-length");
       for (let at = 0; at < Math.max(next.length, revision.length); at++)
@@ -336,7 +351,47 @@ export function prepareLightVariants(
       queue = [...options.meshes()];
       retry = [];
       cursor = 0;
+      armChecks();
     };
+    const checkBatch = () => {
+      operation = "check";
+      measure(cpu.checkBatch, () => {
+        const batchStarted = options.now();
+        options.beforeChecks();
+        let batch = 0;
+        while (
+          cursor < queue.length &&
+          batch < batchSize &&
+          options.now() - batchStarted < batchMs
+        ) {
+          // Keep watchdog/visibility handling outside the measured batch.
+          if (done || options.isDisposed() || activeElapsed() >= timeout ||
+              !(options.isVisible?.() ?? true))
+            break;
+          const mesh = queue[cursor++];
+          batch++;
+          if (mesh.isDisposed() || !mesh.isEnabled() || !mesh.isVisible)
+            continue;
+          checks++;
+          if (!options.check(mesh)) retry.push(mesh);
+        }
+      });
+    };
+    function armChecks() {
+      if (!options.scheduleChecks || cancelChecks || done || !visible || needsApply || cursor >= queue.length)
+        return;
+      cancelChecks = options.scheduleChecks(() => {
+        cancelChecks = undefined;
+        try {
+          if (!canWork() || !matchesRevision(options.revision())) return;
+          checkBatch();
+          if (canWork()) armChecks();
+        } catch {
+          failureStep = operation;
+          finish(options.isDisposed() ? "disposed" : "failed");
+        }
+      });
+    }
     const draw = () => {
       if (!canWork()) return false;
       operation = "render";
@@ -379,6 +434,7 @@ export function prepareLightVariants(
         rafGap.totalMs += gap;
         rafGap.maxMs = Math.max(rafGap.maxMs, gap);
         if (!working) return;
+        stopChecks();
         if (needsApply) {
           needsApply = false;
           apply();
@@ -389,41 +445,15 @@ export function prepareLightVariants(
           apply();
           return;
         }
-        operation = "check";
-        measure(cpu.checkBatch, () => {
-          const batchStarted = options.now();
-          options.beforeChecks();
-          let batch = 0;
-          while (
-            cursor < queue.length &&
-            batch < batchSize &&
-            options.now() - batchStarted < batchMs
-          ) {
-            // End the measured batch before timeout/restore cleanup. An actual
-            // visibility event still updates the clock through its observer.
-            if (
-              done ||
-              options.isDisposed() ||
-              activeElapsed() >= timeout ||
-              !(options.isVisible?.() ?? true)
-            )
-              break;
-            const mesh = queue[cursor++];
-            batch++;
-            if (mesh.isDisposed() || !mesh.isEnabled() || !mesh.isVisible)
-              continue;
-            checks++;
-            if (!options.check(mesh)) retry.push(mesh);
-          }
-        });
+        if (!options.scheduleChecks || cursor < queue.length) checkBatch();
         if (!canWork()) return;
-        if (cursor < queue.length) return;
+        if (cursor < queue.length) return armChecks();
         if (retry.length) {
           queue = retry;
           retry = [];
           cursor = 0;
           readyRenders = 0;
-          draw();
+          if (draw()) armChecks();
           return;
         }
         operation = "effects";

@@ -11,6 +11,7 @@ import { VertexData } from "@babylonjs/core/Meshes/mesh.vertexData";
 import { GLTFFileLoader } from "@babylonjs/loaders/glTF/glTFFileLoader";
 import { TreeAssetLoader, decodeTreePrototype, decodeTreeRuntimeChunk, readTreeGlb, treePrototypeFoliageRanks } from "../client/tree-asset-loader";
 import type { TreeDetailReply, TreeDetailRequest } from "../client/tree-detail-worker";
+import { prepareTreeDetail } from "../client/tree-detail-prepare";
 import { createTreeSeasonGeometryPlan } from "../client/tree-season-plan";
 import type { TreeSeasonGeometryPlan } from "../client/tree-season-plan";
 import { TreeRenderer, TREE_DETAIL_CACHE_LIMIT } from "../client/tree-renderer";
@@ -25,6 +26,17 @@ const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("h
 const asBuffer = (bytes: Uint8Array) => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 const source = TREES.find(t => t.reconstruction?.appearance === "broadleaf") ?? TREES.find(t => t.reconstruction?.appearance !== "conifer")!;
 const prototypeId = "test-broadleaf";
+test("WebGPU selects the lazy geometry worker for streamed tree details by default", t => {
+  const engine = new NullEngine();
+  Object.defineProperty(engine, "isWebGPU", { configurable: true, value: true });
+  const scene = new Scene(engine);
+  const renderer = new TreeRenderer(scene);
+  t.after(() => { renderer.dispose(); scene.dispose(); engine.dispose(); });
+  const loader = (renderer as unknown as { loader: { useDetailWorker: boolean; worker?: Worker } }).loader;
+  assert.equal(loader.useDetailWorker, true);
+  assert.equal(loader.worker, undefined);
+});
+
 test("cooperative detail upload remains hidden and cleans allocations when retired between attributes", t => {
   const engine = new NullEngine(), scene = new Scene(engine), renderer = new TreeRenderer(scene), r = renderer as any;
   t.after(() => { renderer.dispose(); scene.dispose(); engine.dispose(); });
@@ -147,8 +159,8 @@ test("v4 detail leaf banks are tied to a foliage mesh and mutually exclusive wit
   assert.throws(() => parseTreePilotManifest(mixed), /detail leaf bank/);
 });
 
-test("streamed quarter foliage binds its owned atlas and preserves FAR ranks", async t => {
-  const f = fixture(), engine = new NullEngine(), scene = new Scene(engine);
+test("streamed quarter foliage binds its owned atlas and checks the prepared ranks against FAR", async t => {
+  const f = fixture(1), engine = new NullEngine(), scene = new Scene(engine);
   const renderer = new TreeRenderer(scene), internals = renderer as any;
   t.after(() => { renderer.dispose(); scene.dispose(); engine.dispose(); });
   const bark = new PBRMaterial("bark", scene), atlas = new PBRMaterial("quarter atlas", scene);
@@ -158,15 +170,18 @@ test("streamed quarter foliage binds its owned atlas and preserves FAR ranks", a
   const group = internals.createGroup(source.osmId);
   group.pilot = true;
   group.desired = 1;
-  const parts = decodeTreePrototype(asBuffer(f.bytes), prototypeId, f.prototype).filter(part => part.lod === 1);
+  const detail = await prepareTreeDetail({ id: prototypeId, lod: 1, prototype }, async () => asBuffer(f.bytes));
+  const parts = detail.parts;
   group.stream = { id: prototypeId, prototype, detailLeafKeys: new Map([["leaf", "owned-atlas"]]), farRanks: treePrototypeFoliageRanks(parts) };
   internals.treeGroups.push(group);
-  t.mock.method(internals.loader, "prepareDetail", async () => ({ parts, worker: true, prepareMs: 1, seasonPlanMs: 1 }));
+  t.mock.method(internals.loader, "prepareDetail", async () => ({ ...detail, worker: true }));
   await internals.loadDetail(group, 1, prototype.lods[1], group.stream);
   assert.equal(group.active, 1);
   assert.equal(group.lods[1].find((mesh: Mesh) => mesh.metadata.treeRole === "foliage").material, atlas);
   assert.equal(group.lods[1].find((mesh: Mesh) => mesh.metadata.treeRole === "wood").material, bark);
-  group.stream.farRanks = [];
+  group.stream.farRanks = group.stream.farRanks.map((rank: number) => rank + 1);
+  await assert.rejects(internals.loadDetail(group, 1, prototype.lods[1], group.stream), /rank coverage differs/);
+  delete parts.find(part => part.role === "foliage")!.seasonPlan;
   await assert.rejects(internals.loadDetail(group, 1, prototype.lods[1], group.stream), /rank coverage differs/);
 });
 
@@ -283,6 +298,8 @@ test("detail worker verifies and transfers bytes, shares a request and stops wit
   });
   assert.ok(prepared);
   assert.equal(prepared.worker, true);
+  assert.ok(prepared.prepareStartedAtEpochMs >= performance.timeOrigin);
+  assert.ok(prepared.prepareStartedAtEpochMs + prepared.prepareMs <= performance.timeOrigin + performance.now() + 1);
   const original = decodeTreePrototype(asBuffer(streamed.bytes), prototypeId, stream, 1);
   for (let i = 0; i < original.length; i++) {
     const seasonPlan: TreeSeasonGeometryPlan | undefined = prepared.parts[i].seasonPlan;

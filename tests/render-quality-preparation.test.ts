@@ -82,7 +82,7 @@ function fixture(overrides: Partial<RenderQualityPreparationOptions> = {}) {
     get now() {
       return now;
     },
-    run: () => prepareRenderQualities(options),
+    run: (activeMsPerQuality?: number) => prepareRenderQualities(options, activeMsPerQuality),
   };
 }
 
@@ -225,6 +225,30 @@ test("a complete callback cannot hide a synchronous per-pass overrun", async () 
   assert.equal(f.applied.length, 1);
   assert.equal(outcome.activeElapsedMs, 60012);
   assert.equal(outcome.stages.length, 1);
+});
+
+test("startup charges inter-pass work against the 360-second budget", async () => {
+  let betweenPasses = false;
+  const f = fixture({
+    async prepare(pass) {
+      f.passes.push(pass);
+      f.advance(40_000);
+      betweenPasses = f.passes.length === 1;
+      return result();
+    },
+    isDisposed() {
+      if (betweenPasses) {
+        betweenPasses = false;
+        f.advance(240_000);
+      }
+      return false;
+    },
+  });
+  const outcome = await f.run(120_000);
+  assert.equal(outcome.status, "timeout");
+  assert.deepEqual(f.passes.map(pass => pass.timeoutMs), [119_995, 79_990, 39_985]);
+  assert.equal(outcome.activeElapsedMs, 360_022);
+  assert.equal(f.restored.length, 1);
 });
 
 test("the total budget includes time between passes and reduces the next timeout", async () => {

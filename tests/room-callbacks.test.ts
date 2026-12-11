@@ -8,8 +8,9 @@ import { currentRoomCallbacks } from "../client/room-callbacks";
 import { DoorConnection } from "../client/door-connection";
 import { placeCadDoorDefinition } from "../shared/cad-doors";
 import { MotionDecoder, MotionEncoder } from "../shared/motion-codec";
-import { PROTOCOL_VERSION, FIXED_DT, canonicalInput } from "../shared/netcode";
+import { PROTOCOL_VERSION, FIXED_DT, canonicalInput, ownerAuthorityProgress } from "../shared/netcode";
 import { movementFromKeys } from "../shared/controls";
+import { textEntryTarget, worldKeyboardAllowed } from "../client/interaction";
 import { Quaternion, Vector3 } from "@babylonjs/core/Maths/math.vector";
 import { FrameInputBuffer } from "../client/network-input-buffer";
 import {
@@ -61,6 +62,7 @@ const callbackNames = [
   "reconnect",
   "enter",
   "leave",
+  "changeChatMode",
   "openChat",
   "openHumanChat",
     "expireAccount",
@@ -503,8 +505,12 @@ function fixture() {
       result: (result: unknown) => { state.chatResult = result; effects.push("chat.result"); },
       fail: (reason: string) => { state.chatFailure = reason; effects.push("chat.fail"); },
     },
-    chatOpener: { current: null },
-    chatKeyboardOpen: { current: false },
+    chatModeRef: { current: "idle" },
+    chatBeforeExpand: { current: "idle" },
+    chatOtherUiOpen: { current: false },
+    chatReturnPointer: { current: null },
+    chatReturnClick: { current: false },
+    canvas: { current: { focus() {} } },
     useCallback: (callback: unknown) => callback,
     document: { activeElement: null, hidden: false },
     HTMLElement: class {},
@@ -523,6 +529,7 @@ function fixture() {
     },
     MotionDecoder,
     PROTOCOL_VERSION,
+    ownerAuthorityProgress,
     testImportMeta: { env: {} },
     location: { origin: "http://test.invalid" },
     localizeNotice: (text: string) => text,
@@ -564,6 +571,8 @@ function fixture() {
   for (const name of [
     "Connected",
     "PlayerChatSupported",
+    "ChatMode",
+    "ChatFocusRequest",
     "SelfId",
     "Players",
     "Events",
@@ -652,9 +661,66 @@ test("explicit human chat navigation selects the requested conversation after us
     f.openHumanChat(channel);
     assert.equal(f.state.aiChatActive, false);
     assert.equal(f.state.channel, channel);
-    assert.equal(f.state.panel, "chat");
+    assert.equal(f.state.panel, "");
+    assert.equal(f.state.chatMode, "composing");
+    assert.deepEqual(f.state["game.setUiModal"], [true]);
     assert.equal(f.fetches.length, 0, "changing chat view must not contact AI or create a session");
   }
+});
+
+test("actual canvas return gesture is consumed once and clears typing before the next gesture", () => {
+  const f = fixture();
+  const handlers = new Map<string, string>();
+  const visit = (node: ts.Node) => {
+    if (ts.isJsxSelfClosingElement(node) && node.tagName.getText(ui) === "canvas") {
+      for (const attribute of node.attributes.properties) {
+        if (ts.isJsxAttribute(attribute) && attribute.initializer && ts.isJsxExpression(attribute.initializer) &&
+            attribute.initializer.expression && /^on(?:Pointer|Click)/.test(attribute.name.getText(ui)))
+          handlers.set(attribute.name.getText(ui), attribute.initializer.expression.getText(ui));
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(app);
+  const functions = compileScript("({" + [...handlers].map(([name, body]) => name + ": " + body).join(",") + "})")
+    .runInContext(f.context) as Record<string, (event: unknown) => void>;
+  f.openHumanChat("global");
+  let prevented = 0, stopped = 0;
+  const event = { pointerId: 4, preventDefault() { prevented++; }, stopPropagation() { stopped++; } };
+  functions.onPointerDownCapture(event);
+  assert.equal(f.state.chatMode, "idle");
+  assert.equal(f.environment.chatReturnPointer.current, 4);
+  functions.onPointerUpCapture(event);
+  functions.onClickCapture(event);
+  assert.equal(prevented, 3);
+  assert.equal(stopped, 3);
+  functions.onPointerDownCapture(event);
+  functions.onPointerUpCapture(event);
+  functions.onClickCapture(event);
+  assert.equal(stopped, 3, "the next world gesture remains usable");
+});
+
+test("actual Game key handler blocks shortcuts on active chat buttons and accepts W after returning", () => {
+  const f = fixture();
+  const keyDown = gameClass.members.find(node => ts.isPropertyDeclaration(node) && node.name.getText(gameSource) === "keyDown");
+  assert.ok(keyDown && ts.isPropertyDeclaration(keyDown) && keyDown.initializer);
+  const events: string[] = [];
+  Object.assign(f.environment, {
+    textEntryTarget, worldKeyboardAllowed,
+    CustomEvent: class { constructor(public type: string) {} },
+    window: { dispatchEvent: (event: { type: string }) => events.push(event.type) },
+  });
+  const game = { ready: true, uiModal: true, keys: new Set<string>(), blur() { this.keys.clear(); } };
+  const run = compileScript("(function(){return " + keyDown.initializer.getText(gameSource) + ";})").runInContext(f.context).call(game);
+  const target = { closest: (selector: string) => selector === "[data-player-chat]" ? {} : null };
+  for (const code of ["KeyM", "KeyJ", "KeyG", "KeyW", "Escape"]) {
+    run({ code, target, repeat: false, preventDefault() {} });
+  }
+  assert.deepEqual(events, []);
+  assert.equal(game.keys.size, 0);
+  game.uiModal = false;
+  run({ code: "KeyW", target: null, repeat: false, preventDefault() {} });
+  assert.ok(game.keys.has("KeyW"));
 });
 
 function payloads(id = "self") {
@@ -1097,6 +1163,8 @@ test("authority callback rejects stale epoch before acknowledging queued inputs 
   };
   room.message("authoritative", data);
   assert.equal(ui.state["game.reconcile"][1], 2000);
+  assert.equal(ui.state["game.reconcile"][2].path, "barrier");
+  assert.equal(ui.state["game.reconcile"][2].receivedAt, 2000);
   assert.equal(ui.inputBuffer.current.snapshot().lastAck, 10);
   const before = JSON.stringify(ui.state["game.reconcile"]);
   room.message("authoritative", { ...data, inputEpoch: 1, tick: 60, ack: 20 });
@@ -1109,6 +1177,23 @@ test("authority callback rejects stale epoch before acknowledging queued inputs 
   );
   assert.equal(ui.inputBuffer.current.snapshot().lastAck, 10);
   assert.equal(ui.authorityBufferRef.current.snapshot().rejected, 3);
+});
+
+test("owner progress is emitted once on game consumption, independently of acknowledgement of predicted inputs", () => {
+  const ui = fixture(), room = new FakeRoom();
+  ui.bind(room);
+  const first = { ...payloads().authoritative, tick: 100, inputTickBase: 100, ack: 0 };
+  room.message("authoritative", first);
+  const previousInputAck = ui.inputBuffer.current.snapshot().lastAck;
+  ui.game.reconcile = () => false; // e.g. history for replay is unavailable
+  for (let ack = 1; ack <= 70; ack++) {
+    room.message("authoritative", { ...first, ack, tick: 100 + ack, ownerProgressTick: 100 + ack });
+  }
+  assert.equal(room.sent.length, 0);
+  ui.drainAuthorities();
+  ui.drainAuthorities();
+  assert.deepEqual(JSON.parse(JSON.stringify(room.sent)), [["authorityProgress", { inputEpoch: first.inputEpoch, tick: 170 }]]);
+  assert.equal(ui.inputBuffer.current.snapshot().lastAck, previousInputAck);
 });
 
 test("ordinary authority backlog is applied once per frame using original arrival time, while barriers stay immediate", () => {
@@ -1137,6 +1222,8 @@ test("ordinary authority backlog is applied once per frame using original arriva
     2,
   );
   assert.equal(ui.state["game.reconcile"][0].ack, 80);
+  assert.equal(ui.state["game.reconcile"][2].path, "latest");
+  assert.equal(ui.state["game.reconcile"][2].supersededOrdinary, 79);
   assert.equal(
     ui.state["game.reconcile"][1],
     6000,
@@ -1270,6 +1357,7 @@ test("bootstrap authority is retained until physics is ready and multiplayer sta
   ui.drainAuthorities();
   assert.equal(ui.effects.filter((e) => e === "game.reconcile").length, 0);
   assert.ok(ui.bootstrapAuthorityRef.current);
+  assert.equal(ui.bootstrapAuthorityRef.current.path, "bootstrap-barrier");
   ui.game.ready = true;
   ui.drainAuthorities();
   assert.equal(ui.effects.filter((e) => e === "game.reconcile").length, 2);
@@ -1387,6 +1475,27 @@ test("actual UI transport diagnostics require the current connected multiplayer 
   ui.leave();
   assert.equal(ui.game.onNetworkDiagnostics(), null);
   assert.equal(ui.diagnostics.at(-1)?.kind, "network-left");
+});
+
+test("the existing sender timer services only the active ready multiplayer Game before its single transport flush", () => {
+  const ui=fixture(), room=new FakeRoom(), calls:string[]=[], timers: { callback:()=>void; ms:number }[]=[];
+  ui.bind(room);
+  Object.assign(ui.environment, { connected:true, setInterval:(callback:()=>void,ms:number)=>timers.push({callback,ms}),clearInterval:()=>{} });
+  ui.game.serviceNetworkDuringFrameGap=() => calls.push("service");
+  ui.inputBuffer.current.flush=(source = "frame") => { calls.push(source); return 0; };
+  const cleanup=timingScript.runInContext(ui.context) as ()=>void;
+  assert.deepEqual(timers.map(t=>t.ms),[1000/30,1000]);
+  const timer=timers[0].callback;
+  timer();
+  assert.deepEqual(calls,["service","timer"]);
+  calls.length=0;ui.modeRef.current="guest";timer();ui.modeRef.current="multi";
+  ui.game.ready=false;timer();ui.game.ready=true;
+  ui.game.respawnPending=true;timer();ui.game.respawnPending=false;
+  ui.connectedRef.current=false;timer();ui.connectedRef.current=true;
+  assert.deepEqual(calls,["timer","timer"]);
+  cleanup();calls.length=0;
+  ui.bind(new FakeRoom());timer();
+  assert.deepEqual(calls,[]);
 });
 
 test("actual UI connection timer cleanup resets diagnostic context without replacing prediction", () => {

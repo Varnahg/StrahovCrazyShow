@@ -19,10 +19,15 @@ import { RenderHealth } from "../client/render-health";
 import { arePreparationEffectsReady } from "../client/strict-material-preparation";
 import { resolveTerrainReview, resolveTreePilot, terrainReviewPose, terrainReviewIdentity } from "../client/terrain-review";
 import { Vector3 } from "@babylonjs/core/Maths/math.vector";
-import treeCatalog from "../shared/data/assets/tree-quarter-rollout-20261113.json";
+import geometryRelease from "../shared/data/assets/geometry-release-20261111.json";
+import quarterTreeCatalog from "../shared/data/assets/tree-quarter-rollout-20261113.json";
 
 const { source, gameClass, selectMembers } = readGameSource(
   process.env.GAME_STARTUP_SOURCE,
+);
+const catalogBindings = source.statements.filter((statement) =>
+  ts.isVariableStatement(statement) && statement.declarationList.declarations.some(({ name }) =>
+    ts.isIdentifier(name) && (name.text === "treeCatalog" || name.text === "defaultTreeCatalog")),
 );
 const methods = selectMembers([
   ...graphicsFixtureMembers,
@@ -45,9 +50,8 @@ const methods = selectMembers([
   "effectiveWeather",
   "applyDoorSnapshot",
 ]);
-const compiled = ts.transpileModule(
-  `class StartupGame { ${methods.map((node) => node.getText(source)).join("\n")} };`,
-  {
+function compileForVm(code: string) {
+  const { outputText } = ts.transpileModule(code, {
     compilerOptions: {
       target: ts.ScriptTarget.ES2022,
       module: ts.ModuleKind.CommonJS,
@@ -55,23 +59,27 @@ const compiled = ts.transpileModule(
     transformers: {
       before: [
         (context) => (input) => {
-          const visit: ts.Visitor = (node) =>
-            ts.isCallExpression(node) &&
-            node.expression.kind === ts.SyntaxKind.ImportKeyword
-              ? ts.factory.createCallExpression(
-                  ts.factory.createIdentifier("loadModule"),
-                  undefined,
-                  node.arguments,
-                )
-              : ts.visitEachChild(node, visit, context);
+          const visit: ts.Visitor = (node) => {
+            if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword)
+              return ts.factory.createIdentifier("testImportMeta");
+            if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword)
+              return ts.factory.createCallExpression(ts.factory.createIdentifier("loadModule"), undefined, node.arguments);
+            return ts.visitEachChild(node, visit, context);
+          };
           return ts.visitNode(input, visit) as ts.SourceFile;
         },
       ],
     },
-  },
-).outputText;
+  });
+  // TypeScript emits a CommonJS module marker when the input uses import.meta.
+  return "const exports = {};\n" + outputText;
+}
+const compiled = compileForVm(
+  `${catalogBindings.map(node => node.getText(source)).join("\n")}
+  class StartupGame { ${methods.map((node) => node.getText(source)).join("\n")} };`,
+);
 const make = new Script(`(function(env) {
-  const { createRenderPreferences, resolveVisualSettings, renderBudget, exports, measurePresentationRate, initPhysics, Simulation, loadModule, B6_LAYOUT, CAD_BUILDINGS, hasCadBuilding, SurfacePack, CinematicAtmosphere, VehicleLighting, WebGpuPipelinePreparation, WebGpuShaderPreparation, StartupMaterialReadiness, sessionDiagnostics, waitForRenderStartup, arePreparationEffectsReady, resolveTerrainReview, resolveTreePilot, terrainReviewPose, terrainReviewIdentity, treeCatalog, CHARACTER_RADIUS, CHARACTER_HALF_HEIGHT, Vector3, window } = env;
+  const { createRenderPreferences, resolveVisualSettings, renderBudget, measurePresentationRate, initPhysics, Simulation, loadModule, B6_LAYOUT, CAD_BUILDINGS, hasCadBuilding, SurfacePack, CinematicAtmosphere, VehicleLighting, WebGpuPipelinePreparation, WebGpuShaderPreparation, StartupMaterialReadiness, sessionDiagnostics, waitForRenderStartup, arePreparationEffectsReady, resolveTerrainReview, resolveTreePilot, terrainReviewPose, terrainReviewIdentity, geometryRelease, quarterTreeCatalog, testImportMeta, CHARACTER_RADIUS, CHARACTER_HALF_HEIGHT, Vector3, window } = env;
   ${compiled}
   return StartupGame;
 })`).runInThisContext();
@@ -123,6 +131,7 @@ function fixture(
     shaderCleanupFailure?: boolean;
     materialCleanupFailure?: boolean;
     actualMaterialGuard?: boolean;
+    treeCatalogOverride?: string;
   } = {},
 ) {
   const engine = new NullEngine();
@@ -194,13 +203,13 @@ function fixture(
   const StartupGame = make({
     ...graphicsFixtureEnvironment,
     arePreparationEffectsReady,
-    exports: {},
     measurePresentationRate: async () => ({
       reliable: true,
       observedBrowserHz: 60,
     }),
     initPhysics: () => physics.promise,
-    resolveTerrainReview, resolveTreePilot, terrainReviewPose, terrainReviewIdentity, treeCatalog,
+    resolveTerrainReview, resolveTreePilot, terrainReviewPose, terrainReviewIdentity, geometryRelease, quarterTreeCatalog,
+    testImportMeta: { env: { VITE_GEOMETRY_TREE_OVERRIDE: options.treeCatalogOverride } },
     CHARACTER_RADIUS: .25, CHARACTER_HALF_HEIGHT: .55, Vector3,
     window: { location: options.location ?? { hostname: "localhost", search: "" } },
     Simulation: class {
@@ -484,11 +493,11 @@ test("actual Game passes a fixed pilot only to a valid local static guest startu
   for (const variant of ["own", "mtree"]) for (const scope of ["static", "ordinary", "remote", "multi"]) {
     const location = { hostname: scope === "remote" ? "strahov.example" : "127.0.0.1",
       search: (scope === "ordinary" ? "?" : "?terrainReview=b6-rear-path&") + "treePilot=" + variant };
-    const f = fixture(t, { location, network: scope === "multi" });
+    const f = fixture(t, { location, network: scope === "multi", treeCatalogOverride: scope === "static" ? "1" : undefined });
     const start = f.game.start(); await settle(); f.gate.resolve(); await start;
     const expected = scope === "static" ? { manifestUrl: variant === "own" ? "/models/vegetation/seasonal-r6-far/runtime-contract.json" : "/models/vegetation/seasonal-streamed/runtime-contract.json",
       selections: { "ipr-crown-014": variant + "-broadleaf", "ipr-b6-north-conifer": variant + "-conifer" } } : undefined;
-    assert.deepEqual(f.vegetationOptions, [{ ...(expected ? { treePilot: expected } : { treeCatalog }), visualFeatures: f.game.getEffectiveVisualSettings().features }]);
+    assert.deepEqual(f.vegetationOptions, [{ ...(expected ? { treePilot: expected } : { treeCatalog: quarterTreeCatalog }), visualFeatures: f.game.getEffectiveVisualSettings().features }]);
     assert.equal(f.game.ready, true);
   }
 });
@@ -499,7 +508,16 @@ test("ordinary guest, multiplayer and catalogue-only QA start with the same comp
   } }]) {
     const f = fixture(t, options);
     const start = f.game.start(); await settle(); f.gate.resolve(); await start;
-    assert.deepEqual(f.vegetationOptions, [{ treeCatalog, visualFeatures: f.game.getEffectiveVisualSettings().features }]);
+    assert.deepEqual(f.vegetationOptions, [{ treeCatalog: quarterTreeCatalog, visualFeatures: f.game.getEffectiveVisualSettings().features }]);
+    assert.equal(f.game.ready, true);
+  }
+});
+
+test("only an explicit geometry override selects the original release tree catalogue", async (t) => {
+  for (const [flag, expected] of [["0", quarterTreeCatalog], ["1", geometryRelease.trees]] as const) {
+    const f = fixture(t, { treeCatalogOverride: flag });
+    const start = f.game.start(); await settle(); f.gate.resolve(); await start;
+    assert.deepEqual(f.vegetationOptions, [{ treeCatalog: expected, visualFeatures: f.game.getEffectiveVisualSettings().features }]);
     assert.equal(f.game.ready, true);
   }
 });
@@ -677,20 +695,23 @@ test("syntax-cache experiment is explicit loopback opt-in with the pinned factor
   const statement = constructor.body!.statements.find(node => ts.isExpressionStatement(node) &&
     ts.isBinaryExpression(node.expression) && node.expression.left.getText(source) === "this.syntaxCache");
   assert.ok(statement);
-  const initialize = new Script(`(function(window, ShaderSyntaxCache, CreateShaderSyntaxCache) { ${statement.getText(source)} })`).runInThisContext();
-  for (const [hostname, search, enabled] of [
-    ["localhost", "?shaderSyntaxCache=1", true], ["127.0.0.1", "?shaderSyntaxCache=1", true],
-    ["[::1]", "?shaderSyntaxCache=1", true], ["strahov.example", "?shaderSyntaxCache=1", false],
-    ["localhost", "?shaderSyntaxCache=0", false], ["localhost", "", false],
+  const initialize = new Script(`(function(window, ShaderSyntaxCache, CreateShaderSyntaxCache, testImportMeta) {
+    ${compileForVm(statement.getText(source))}
+  })`).runInThisContext();
+  for (const [hostname, search, enabled, glslBuildFlag] of [
+    ["localhost", "?shaderSyntaxCache=1", true, undefined], ["127.0.0.1", "?shaderSyntaxCache=1", true, "1"],
+    ["[::1]", "?shaderSyntaxCache=1", true, "0"], ["strahov.example", "?shaderSyntaxCache=1", false, "1"],
+    ["localhost", "?shaderSyntaxCache=0", false, undefined], ["localhost", "", false, "1"],
   ] as const) {
     const engine = {}, factory = () => {}; let seen = false;
     initialize.call({ engine }, { location: { hostname, search } }, class {
-      constructor(owner: object, options: { createCache: unknown; enabled: boolean; maxEntries: number; maxTextUnits: number; maxNodes: number; maxOperators: number }) {
+      constructor(owner: object, options: { createCache: unknown; enabled: boolean; allowWebGL2: boolean; maxEntries: number; maxTextUnits: number; maxNodes: number; maxOperators: number }) {
         assert.equal(owner, engine); assert.equal(options.createCache, factory); assert.equal(options.enabled, enabled); seen = true;
+        assert.equal(options.allowWebGL2, glslBuildFlag === "1");
         assert.deepEqual([options.maxEntries, options.maxTextUnits, options.maxNodes, options.maxOperators],
           [32, 4_194_304, 65_536, 16_384]);
       }
-    }, factory);
+    }, factory, { env: { VITE_DRIVE_GLSL_CACHE: glslBuildFlag } });
     assert.equal(seen, true);
   }
 });

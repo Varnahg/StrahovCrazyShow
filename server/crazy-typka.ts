@@ -8,6 +8,7 @@ import type {
 import {
   CRAZY_TYPKA_LIMITS,
   CRAZY_TYPKA_SPEAKER,
+  CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION,
   isCrazyTypkaRequestSeq,
   isCrazyTypkaReplyTo,
   CURRENT_KNOWLEDGE_SCOPE,
@@ -93,6 +94,10 @@ export type CrazyTypkaServiceOptions = {
       question: string;
       answer: CrazyTypkaChatResponse;
     }): void;
+    consent?: {
+      register(conversationId: string, consentedAt: number): Promise<void>;
+      withdraw(conversationId: string): Promise<void>;
+    };
   };
 };
 const DEFAULT_LIMITS: CrazyTypkaServiceLimits = {
@@ -158,7 +163,11 @@ function usageSnapshot(counter: ReturnType<typeof usageCounter>) {
 type Session = {
   expiresAt: number;
   origin: string;
-  monitoringId?: string;
+  transcript?: {
+    id: string;
+    recording: boolean;
+    deletion?: Promise<void>;
+  };
   history: AiHistoryMessage[];
   messages: number[];
   inflight?: AbortController;
@@ -400,9 +409,16 @@ export function createCrazyTypkaService(
   const env = options.env ?? process.env,
     now = options.now ?? Date.now;
   const limits = { ...DEFAULT_LIMITS, ...options.limits };
-  const monitoring = isCrazyTypkaMonitoringNotice(options.monitoring?.notice)
+  const notice = options.monitoring?.notice;
+  const monitoring = isCrazyTypkaMonitoringNotice(notice) &&
+    (notice.noticeVersion !== CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION ||
+      options.monitoring?.consent)
     ? options.monitoring
     : undefined;
+  const transcriptConsent =
+    monitoring?.notice.noticeVersion === CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION
+      ? monitoring.consent
+      : undefined;
   for (const [key, value] of Object.entries(limits)) {
     const minimum = [
       "decisionsPerProcess",
@@ -618,10 +634,10 @@ export function createCrazyTypkaService(
           status,
           body,
         });
-        const conversationId = accepted.session.monitoringId;
+        const transcript = accepted.session.transcript;
         if (
           monitoring &&
-          conversationId &&
+          transcript?.recording &&
           status === 200 &&
           "speaker" in body &&
           !res.destroyed &&
@@ -629,7 +645,7 @@ export function createCrazyTypkaService(
         ) {
           try {
             monitoring.enqueue({
-              conversationId,
+              conversationId: transcript.id,
               completedAt: now(),
               question: accepted.question,
               answer: body,
@@ -643,7 +659,9 @@ export function createCrazyTypkaService(
     };
     const disconnected = () => controller?.abort();
     try {
+      const withdrawConsent = req.url === "/api/ai/consent/withdraw";
       if (
+        !(withdrawConsent && transcriptConsent) &&
         !["/api/ai/status", "/api/ai/session", "/api/ai/chat"].includes(
           req.url ?? "",
         )
@@ -666,7 +684,7 @@ export function createCrazyTypkaService(
       const methods =
         req.url === "/api/ai/session"
           ? ["POST", "DELETE"]
-          : req.url === "/api/ai/chat"
+          : req.url === "/api/ai/chat" || withdrawConsent
             ? ["POST"]
             : ["GET"];
       if (req.method === "OPTIONS") {
@@ -696,8 +714,7 @@ export function createCrazyTypkaService(
       if (!methods.includes(req.method ?? ""))
         return reply(405, { error: "method-not-allowed" });
       if (!enabled || closed) return reply(503, { error: "unavailable" });
-      // Reset remains possible while admission slots are full: it releases resources.
-      if (req.method === "DELETE") {
+      if (req.method === "DELETE" || withdrawConsent) {
         const authorization = req.headers.authorization;
         const { key, session } = sessionFor(
           authorization?.startsWith("Bearer ")
@@ -705,6 +722,33 @@ export function createCrazyTypkaService(
             : undefined,
           origin,
         );
+        if (withdrawConsent && transcriptConsent) {
+          if (
+            req.headers["transfer-encoding"] !== undefined ||
+            (req.headers["content-length"] !== undefined &&
+              req.headers["content-length"] !== "0")
+          )
+            return reply(400, { error: "invalid-request" });
+          const transcript = session.transcript;
+          if (!transcript) return reply(204);
+          // Stop new capture even when the database is unavailable or busy.
+          transcript.recording = false;
+          if (!transcript.deletion) {
+            admission(req, false);
+            controller = new AbortController();
+            active.add(controller);
+            transcript.deletion = transcriptConsent.withdraw(transcript.id)
+              .then(() => { session.transcript = undefined; })
+              .finally(() => { transcript.deletion = undefined; });
+          }
+          try {
+            await transcript.deletion;
+          } catch {
+            throw new RequestError(503, "unavailable");
+          }
+          return reply(204);
+        }
+        // Reset remains possible while admission slots are full: it releases resources.
         sessions.delete(key);
         session.inflight?.abort();
         clearImplicitContext(session);
@@ -735,11 +779,39 @@ export function createCrazyTypkaService(
         if (closed || controller.signal.aborted)
           throw new RequestError(409, "cancelled");
         const noticeVersion = body.monitoringNoticeVersion;
+        const consentVersion = body.monitoringConsentVersion;
         if (
-          Object.keys(body).some((key) => key !== "monitoringNoticeVersion") ||
-          (noticeVersion !== undefined && !isCrazyTypkaRequestSeq(noticeVersion))
+          Object.keys(body).some(
+            (key) => key !== "monitoringNoticeVersion" && key !== "monitoringConsentVersion",
+          ) ||
+          (noticeVersion !== undefined && !isCrazyTypkaRequestSeq(noticeVersion)) ||
+          (consentVersion !== undefined && !isCrazyTypkaRequestSeq(consentVersion)) ||
+          (noticeVersion !== undefined && consentVersion !== undefined)
         )
           throw new RequestError(400, "invalid-request");
+        const consentRequested = consentVersion === CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION;
+        let transcript: Session["transcript"];
+        if (transcriptConsent && consentRequested) {
+          const id = randomUUID();
+          try {
+            await transcriptConsent.register(id, now());
+            transcript = { id, recording: true };
+          } catch {
+            // A failed registration leaves the conversation unrecorded.
+          }
+          if (closed || controller.signal.aborted || sessions.size >= limits.maxSessions) {
+            if (transcript) await transcriptConsent.withdraw(id).catch(() => {});
+            if (closed || controller.signal.aborted)
+              throw new RequestError(409, "cancelled");
+            throw new RequestError(503, "busy");
+          }
+        } else if (
+          monitoring &&
+          !transcriptConsent &&
+          noticeVersion === monitoring.notice.noticeVersion
+        ) {
+          transcript = { id: randomUUID(), recording: true };
+        }
         // Recheck after asynchronous uploads: other admitted requests may have issued sessions.
         if (sessions.size >= limits.maxSessions)
           throw new RequestError(503, "busy");
@@ -748,16 +820,21 @@ export function createCrazyTypkaService(
         sessions.set(hash(token), {
           expiresAt,
           origin,
-          ...(monitoring && noticeVersion === monitoring.notice.noticeVersion
-            ? { monitoringId: randomUUID() }
-            : {}),
+          transcript,
           history: [],
           messages: [],
           nextRequestSeq: 1,
           retainedAnswers: [],
           previousSuccessfulUser: undefined,
         });
-        return reply(201, { token, expiresAt });
+        return reply(201, {
+          token,
+          expiresAt,
+          ...(consentRequested ? { monitoringConsentAccepted: Boolean(transcript) } : {}),
+          ...(consentRequested && transcript
+            ? { monitoringTranscriptReference: transcript.id }
+            : {}),
+        });
       }
       if (
         Object.keys(body).some(

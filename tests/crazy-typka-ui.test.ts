@@ -15,6 +15,7 @@ import {
 import {
   CRAZY_TYPKA_MONITORING_NOTICE_VERSION,
   CRAZY_TYPKA_SPEAKER,
+  CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION,
   isCrazyTypkaSource,
   type CrazyTypkaSource,
   type CrazyTypkaKnowledgeScope,
@@ -477,17 +478,33 @@ function refinementFixture(
     ttl?: number;
     monitoring?: unknown;
     issueSession?: (body: string) => Response | undefined;
+    consentAccepted?: boolean;
+    transcriptReference?: unknown;
+    withdraw?: (authorization: string | null) => Response | Promise<Response>;
   } = {},
 ) {
   const payloads: ChatPayload[] = [];
   const bodies: string[] = [];
   const sessionBodies: string[] = [];
+  const withdrawals: (string | null)[] = [];
+  const revocations: (string | null)[] = [];
   let sessions = 0;
   const now = options.now ?? Date.now;
   const client = createCrazyTypkaClient({
     now,
     request: (async (input, init) => {
-      if (init?.method === "DELETE") return new Response(null, { status: 204 });
+      const authorization = new Headers(init?.headers).get("Authorization");
+      if (init?.method === "DELETE") {
+        revocations.push(authorization);
+        return new Response(null, { status: 204 });
+      }
+      if (String(input).endsWith("/consent/withdraw")) {
+        assert.equal(init?.method, "POST");
+        assert.equal(init?.body, undefined);
+        withdrawals.push(authorization);
+        return await options.withdraw?.(authorization) ??
+          new Response(null, { status: 204 });
+      }
       if (String(input).endsWith("status"))
         return Response.json({ enabled: true, monitoring: options.monitoring });
       if (String(input).endsWith("session")) {
@@ -499,6 +516,9 @@ function refinementFixture(
         return Response.json({
           token: sessions.toString(16).padStart(64, "0"),
           expiresAt: now() + (options.ttl ?? 60000),
+          monitoringTranscriptReference: options.transcriptReference,
+          ...(body.includes("monitoringConsentVersion") &&
+            { monitoringConsentAccepted: options.consentAccepted }),
         });
       }
       const body = String(init?.body);
@@ -508,7 +528,10 @@ function refinementFixture(
       return await reply(payload, payloads.length);
     }) as typeof fetch,
   });
-  return { client, payloads, bodies, sessionBodies, sessions: () => sessions };
+  return {
+    client, payloads, bodies, sessionBodies, withdrawals, revocations,
+    sessions: () => sessions,
+  };
 }
 function chatState(
   client: ReturnType<typeof createCrazyTypkaClient>,
@@ -533,6 +556,205 @@ const monitoringNotice = {
 };
 const mockAnswer = ({ requestSeq }: ChatPayload) =>
   Response.json({ ...answer, requestSeq });
+
+const transcriptNotice = {
+  noticeVersion: CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION,
+  controller: "Správce testu",
+  contactEmail: "spravce@example.cz",
+};
+
+function transcriptConsent(client: ReturnType<typeof createCrazyTypkaClient>) {
+  const notice = client.getSnapshot().monitoring;
+  assert.equal(notice?.noticeVersion, CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION);
+  return notice;
+}
+
+test("opening or declining the transcript notice never opts in and explicit consent starts a new conversation", async () => {
+  const f = refinementFixture(mockAnswer, { monitoring: transcriptNotice, consentAccepted: true });
+  await f.client.refreshStatus();
+  assert.equal(transcriptConsent(f.client).shown, false);
+  transcriptConsent(f.client).markShown();
+  f.client.setDraft("First unrecorded question");
+  await f.client.send("en");
+  transcriptConsent(f.client).choose(false);
+  f.client.setDraft("Second unrecorded question");
+  await f.client.send("en");
+  assert.deepEqual(f.sessionBodies, ["{}"]);
+  assert.equal(transcriptConsent(f.client).decision, "declined");
+
+  f.client.setDraft("First recorded question");
+  transcriptConsent(f.client).choose(true);
+  assert.deepEqual(f.client.getSnapshot().messages, []);
+  assert.equal(f.client.getSnapshot().draft, "First recorded question");
+  await f.client.refreshStatus();
+  await f.client.send("en");
+  assert.deepEqual(f.sessionBodies.map((body) => JSON.parse(body)), [
+    {},
+    { monitoringConsentVersion: CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION },
+  ]);
+  assert.deepEqual(f.payloads.map(({ requestSeq }) => requestSeq), [1, 2, 1]);
+  assert.equal(transcriptConsent(f.client).decision, "recording");
+
+  await f.client.reset();
+  assert.equal(transcriptConsent(f.client).decision, "undecided");
+  assert.equal(transcriptConsent(f.client).shown, false);
+  f.client.setDraft("Fresh question");
+  await f.client.send("en");
+  assert.equal(f.sessionBodies.at(-1), "{}");
+  f.client.dispose();
+});
+
+test("the recording indicator requires an affirmative server acknowledgement", async () => {
+  for (const consentAccepted of [false, undefined]) {
+    const f = refinementFixture(mockAnswer, { monitoring: transcriptNotice, consentAccepted });
+    await f.client.refreshStatus();
+    transcriptConsent(f.client).choose(true);
+    f.client.setDraft("Question after consent");
+    await f.client.send("en");
+    assert.equal(transcriptConsent(f.client).decision, "unavailable");
+    assert.equal(f.client.getSnapshot().messages.length, 2);
+    assert.equal(f.withdrawals.length, 0);
+    f.client.dispose();
+  }
+});
+
+test("confirmed withdrawal deletes the transcript and keeps the current chat and sequence", async () => {
+  const f = refinementFixture(mockAnswer, {
+    monitoring: transcriptNotice,
+    consentAccepted: true,
+    transcriptReference: "153a910a-d0f6-4214-83ad-a72076ec008b",
+  });
+  await f.client.refreshStatus();
+  transcriptConsent(f.client).choose(true);
+  f.client.setDraft("A recorded question");
+  await f.client.send("en");
+
+  await transcriptConsent(f.client).withdraw();
+  assert.deepEqual(f.withdrawals, [`Bearer ${f.payloads[0].token}`]);
+  assert.equal(transcriptConsent(f.client).withdrawal, "confirmed");
+  assert.equal(transcriptConsent(f.client).reference, undefined);
+  assert.equal(f.client.getSnapshot().messages.length, 2);
+  f.client.setDraft("An unrecorded continuation");
+  await f.client.send("en");
+  assert.equal(f.sessions(), 1);
+  assert.equal(f.payloads[1].requestSeq, 2);
+  f.client.dispose();
+});
+
+test("only a valid reference from confirmed consent remains visible after reset and status refresh", async () => {
+  const reference = "153a910a-d0f6-4214-83ad-a72076ec008b";
+  for (const [consentAccepted, transcriptReference] of [
+    [true, reference],
+    [true, undefined],
+    [true, "<script>invalid</script>"],
+    [false, reference],
+  ] as const) {
+    const f = refinementFixture(mockAnswer, {
+      monitoring: transcriptNotice,
+      consentAccepted,
+      transcriptReference,
+    });
+    await f.client.refreshStatus();
+    f.client.setDraft("An unrecorded question");
+    await f.client.send("en");
+    assert.equal(transcriptConsent(f.client).reference, undefined);
+    transcriptConsent(f.client).choose(true);
+    f.client.setDraft("A question after consent");
+    await f.client.send("en");
+    assert.equal(transcriptConsent(f.client).decision, consentAccepted ? "recording" : "unavailable");
+
+    const expected = consentAccepted && transcriptReference === reference ? reference : undefined;
+    assert.equal(transcriptConsent(f.client).reference, expected);
+    await f.client.reset();
+    await f.client.refreshStatus();
+    assert.equal(transcriptConsent(f.client).reference, expected);
+    const html = renderToStaticMarkup(
+      createElement(CrazyTypkaChatActions, { state: chatState(f.client), locale: "en" }),
+    );
+    assert.equal(html.includes(reference), expected !== undefined);
+    if (expected) assert.match(html, /Save this reference/);
+    f.client.dispose();
+  }
+});
+
+test("unconfirmed withdrawal detaches recording and retries deletion with the original bearer", async () => {
+  let attempts = 0;
+  const f = refinementFixture(mockAnswer, {
+    monitoring: transcriptNotice,
+    consentAccepted: true,
+    withdraw: () => new Response(null, { status: ++attempts === 1 ? 503 : 204 }),
+  });
+  await f.client.refreshStatus();
+  transcriptConsent(f.client).choose(true);
+  f.client.setDraft("A recorded question");
+  await f.client.send("en");
+
+  await transcriptConsent(f.client).withdraw();
+  assert.equal(transcriptConsent(f.client).withdrawal, "unconfirmed");
+  assert.equal(f.client.getSnapshot().notice, "transcript-session-ended");
+  assert.equal(f.client.getSnapshot().messages.length, 2);
+  assert.equal(f.client.getSnapshot().messages[1].requestSeq, undefined);
+  assert.deepEqual(f.revocations, []);
+  f.client.setDraft("A new unrecorded question");
+  await f.client.send("en");
+  assert.equal(f.sessionBodies.at(-1), "{}");
+  assert.notEqual(f.payloads[1].token, f.payloads[0].token);
+  await transcriptConsent(f.client).withdraw();
+  assert.deepEqual(f.withdrawals, Array(2).fill(`Bearer ${f.payloads[0].token}`));
+  assert.equal(transcriptConsent(f.client).withdrawal, "confirmed");
+  f.client.dispose();
+});
+
+test("reset preserves a pending or expired withdrawal for retry and never confirms deletion from HTTP 401", async () => {
+  let finishWithdrawal!: (response: Response) => void;
+  const f = refinementFixture(mockAnswer, {
+    monitoring: transcriptNotice,
+    consentAccepted: true,
+    withdraw: () => new Promise((resolve) => { finishWithdrawal = resolve; }),
+  });
+  await f.client.refreshStatus();
+  transcriptConsent(f.client).choose(true);
+  f.client.setDraft("A recorded question");
+  await f.client.send("en");
+
+  const withdrawal = transcriptConsent(f.client).withdraw();
+  await f.client.reset();
+  assert.equal(transcriptConsent(f.client).withdrawal, "pending");
+  assert.deepEqual(f.revocations, []);
+  finishWithdrawal(new Response(null, { status: 401 }));
+  await withdrawal;
+  assert.equal(transcriptConsent(f.client).withdrawal, "unconfirmed");
+
+  await f.client.reset();
+  assert.equal(transcriptConsent(f.client).withdrawal, "unconfirmed");
+  assert.deepEqual(f.revocations, []);
+  const retry = transcriptConsent(f.client).withdraw();
+  finishWithdrawal(new Response(null, { status: 204 }));
+  await retry;
+  assert.deepEqual(f.withdrawals, Array(2).fill(`Bearer ${f.payloads[0].token}`));
+  assert.equal(transcriptConsent(f.client).withdrawal, "confirmed");
+  f.client.dispose();
+});
+
+test("the opt-in bubble offers both localized choices and shows the configured contact", async () => {
+  const f = refinementFixture(mockAnswer, { monitoring: transcriptNotice });
+  await f.client.refreshStatus();
+  for (const locale of ["cs", "en"] as const) {
+    const html = renderToStaticMarkup(
+      createElement(CrazyTypkaChatActions, { state: chatState(f.client), locale }),
+    );
+    assert.match(html, locale === "cs" ? /Povolit přepis/ : /Allow transcript/);
+    assert.match(html, locale === "cs" ? /Pokračovat bez přepisu/ : /Continue without a transcript/);
+    assert.match(html, locale === "cs" ? /3 kalendářní měsíce/ : /3 calendar months/);
+    assert.match(html, /mailto:spravce@example.cz/);
+    assert.ok(html.includes(transcriptNotice.controller));
+    assert.match(html, /OpenAI/);
+    assert.match(html, locale === "cs" ? /po jejím skončení kontaktuj správce/ : /after the conversation ends/);
+  }
+  assert.equal(transcriptConsent(f.client).decision, "undecided");
+  assert.equal(transcriptConsent(f.client).shown, false);
+  f.client.dispose();
+});
 
 test("disclosure marks only future sessions and survives status refresh", async () => {
   const f = refinementFixture(mockAnswer, { monitoring: monitoringNotice });
@@ -566,6 +788,8 @@ test("old status and unsupported or unsafe monitoring capabilities keep chat usa
     { ...monitoringNotice, noticeVersion: 2 },
     { ...monitoringNotice, privacyUrl: "javascript:alert(1)" },
     { ...monitoringNotice, privacyUrl: "https://user:pass@example.com/privacy" },
+    { ...transcriptNotice, controller: " " },
+    { ...transcriptNotice, contactEmail: "test@example.cz?subject=unexpected" },
   ]) {
     const f = refinementFixture(mockAnswer, { monitoring });
     await f.client.refreshStatus();

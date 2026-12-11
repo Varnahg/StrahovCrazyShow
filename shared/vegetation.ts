@@ -158,12 +158,14 @@ export function pathWidth(kind: string) {
         ? 1.8
         : 2.5;
 }
+export const MAPPED_WOODLAND_COLOR = "#6f7561";
+
 export function surfaceColor(area: LandcoverArea) {
   if (area.surface === "artificial_turf") return "#647f67";
   if (area.surface === "sand") return "#bcb08b";
   if (area.surface === "tartan" || area.surface === "clay") return "#946d5e";
   if (grassSurface(area)) return "#788268";
-  if (WOODS.has(area.kind) || area.kind === "scrub") return "#6f7561";
+  if (WOODS.has(area.kind) || area.kind === "scrub") return MAPPED_WOODLAND_COLOR;
   if (area.kind === "pitch") return "#92928a";
   return "#858276";
 }

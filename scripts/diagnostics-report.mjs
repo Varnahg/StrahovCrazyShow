@@ -82,6 +82,270 @@ function retainWorst(list, record, limit = 30) {
   if (list.length > limit) list.pop();
 }
 
+// Sum the union within the measured host interval. Browser observers can deliver
+// overlapping entries late, and GPU durations are on a different clock.
+function coveredMs(spans, from, to) {
+  let end = from, total = 0;
+  for (const [left, right] of spans.sort((a, b) => a[0] - b[0])) {
+    const clipped = Math.min(to, right);
+    total += Math.max(0, clipped - Math.max(end, left));
+    end = Math.max(end, clipped);
+  }
+  return total;
+}
+
+// The browser callback includes the small wrapper around our instrumented rAF.
+// Both independently timestamped edges must agree within half a millisecond.
+const RAF_EDGE_TOLERANCE_MS = 0.5;
+const orderedTimes = (...values) => values.every((v, i) =>
+  finite(v) && v >= 0 && (i === 0 || v >= values[i - 1]));
+
+function sourceRaf(observers, detection) {
+  const previous = detection?.previous;
+  const nextRaf = detection?.next?.rafStartMs;
+  if (!Number.isSafeInteger(detection?.rendererId) || !Number.isSafeInteger(detection?.sourceEngineFrameId) ||
+    !Number.isSafeInteger(detection?.nextEngineFrameId) || detection.nextEngineFrameId <= detection.sourceEngineFrameId ||
+    !orderedTimes(previous?.rafStartMs, previous?.gameStartMs, previous?.gameEndMs,
+    previous?.rafEndMs, nextRaf, detection?.next?.gameStartMs) ||
+    previous.gameStartMs !== detection.intervalStartMs || detection.next.gameStartMs !== detection.intervalEndMs)
+    return { status: "unavailable-host-boundaries", matches: 0 };
+  const matches = [];
+  let incompleteList = false;
+  for (const o of observers) {
+    if (o.kind !== "long-animation-frame" || o.end < previous.rafStartMs || o.start > previous.rafEndMs) continue;
+    if (o.incompleteScriptList && o.start <= previous.rafStartMs && o.end >= previous.rafEndMs)
+      incompleteList = true;
+    for (const s of o.rafScripts) {
+      if (Math.abs(s.start - previous.rafStartMs) <= RAF_EDGE_TOLERANCE_MS &&
+          Math.abs(s.end - previous.rafEndMs) <= RAF_EDGE_TOLERANCE_MS &&
+          o.start <= s.start && s.end <= o.end + RAF_EDGE_TOLERANCE_MS)
+        matches.push({ o, s });
+    }
+  }
+  if (incompleteList) return { status: "incomplete-script-list", matches: matches.length };
+  if (matches.length !== 1)
+    return { status: matches.length ? "ambiguous" : "no-source-match", matches: matches.length };
+  const [{ o, s }] = matches;
+  const paint = o.paintTime, present = o.presentationTime;
+  const hasPaint = orderedTimes(Math.max(0, o.end - RAF_EDGE_TOLERANCE_MS), paint);
+  const hasPresentation = hasPaint && orderedTimes(paint, present);
+  return {
+    status: "matched", matches: 1, seq: o.seq, source: s.source, position: s.position,
+    startMs: s.start, endMs: s.end, loafStartMs: o.start, loafEndMs: o.end,
+    paintMs: finite(paint) ? paint : null, presentationMs: finite(present) ? present : null,
+    presentationStatus: !finite(paint) || !finite(present) ? "unavailable" :
+      !hasPresentation ? "inconsistent-times" :
+      present > nextRaf ? "reported-after-next-raf" : "reported-by-next-raf",
+    paintToPresentationMs: hasPresentation ? present - paint : null,
+    presentationMinusNextRafMs: hasPresentation ? present - nextRaf : null,
+  };
+}
+
+function drivingConditions(record, from, to, timeline) {
+  const { data } = record;
+  const { states, settings, benchmarks } = timeline;
+  const state = states.findLast(e => e.atMs <= from);
+  const stateChange = states.some(e => e.atMs > from && e.atMs <= to &&
+    (e.focused !== true || e.visibility !== "visible" || state?.focused !== true));
+  const settingsChange = settings.some(time => time >= from && time <= to);
+  const prev = data.previousContext?.rendering, now = data.context?.rendering;
+  const stableSettings = typeof now?.graphicsApplying !== "boolean" || !prev ||
+    typeof now.quality !== "string" || !finite(now.renderScale) ? null :
+    !settingsChange && prev.graphicsApplying === false && now.graphicsApplying === false &&
+    Number.isSafeInteger(now.settingsRevision) && prev.settingsRevision === now.settingsRevision &&
+    prev.quality === now.quality && prev.renderScale === now.renderScale;
+  const focused = state?.focused === true && state.visibility === "visible" && !stateChange;
+  const benchmark = benchmarks.findLast(e => e.atMs <= to);
+  const benchmarkPossible = benchmark?.active === true || benchmarks.some(e => e.atMs >= from && e.atMs <= to);
+  const scope = stateChange || state?.focused === false || state?.visibility === "hidden" ||
+    stableSettings === false || settingsChange || benchmarkPossible ? "excluded-focus-settings-or-benchmark" :
+    focused && stableSettings === true && !timeline.incomplete ? "focused-stable" : "unknown";
+  return { scope, documentFocusedAtStart: state?.focused ?? null, visibilityAtStart: state?.visibility ?? null,
+    focusOrVisibilityChanged: state ? stateChange : null, stableSettings, settingsChange, benchmarkPossible,
+    quality: now?.quality ?? null, renderScale: now?.renderScale ?? null,
+    resolution: data.context?.renderResolution ?? null, speed: data.context?.speed ?? null };
+}
+
+function gapNetwork(events, from, to) {
+  if (!orderedTimes(from, to)) return null;
+  const inside = time => finite(time) && time > from && time < to;
+  const hits = events.filter(e => inside(e.callbackMs) || inside(e.reconcileMs) || inside(e.rttAtMs));
+  return { observed: hits.length, events: hits.slice(0, 16).map(e => ({ ...e,
+    callbackInside: inside(e.callbackMs), reconcileInside: inside(e.reconcileMs), rttInside: inside(e.rttAtMs) })),
+    omitted: Math.max(0, hits.length - 16) };
+}
+
+function gpuClockEvidence(gpu) {
+  if (!Array.isArray(gpu?.pairs)) return null; // Legacy duration-only receipt.
+  const pairs = gpu.pairs;
+  const ticks = value => typeof value === "string" && /^\d{1,20}$/.test(value) &&
+    BigInt(value) <= 18446744073709551615n ? BigInt(value) : null;
+  const ids = new Set(), passes = [];
+  let validPairs = 0;
+  if (!pairs.length && gpu.coverageComplete !== true && gpu.passSumMs == null && gpu.passSpanMs == null)
+    return { status: gpu.status === "pending" ? "pending" : "unavailable", rawPairs: 0, passSumMs: null, passSpanMs: null };
+  if (pairs.length > 16 || !Array.isArray(gpu.submitIds) || !Number.isSafeInteger(gpu.epoch)) return { status: "inconsistent" };
+  for (const p of pairs) {
+    if (!p || !gpu.submitIds.includes(p.submitId) || !["main","rtt","compute","frame","other"].includes(p.scope) ||
+        !(Number.isSafeInteger(p.passIndex) && p.passIndex >= 0 || p.passIndex === null && p.scope === "frame"))
+      return { status: "inconsistent" };
+    const id = [p.submitId, p.scope, p.passIndex].join("/");
+    if (ids.has(id)) return { status: "inconsistent" };
+    ids.add(id);
+    const begin = ticks(p.beginNs);
+    const end = ticks(p.endNs);
+    if ((p.beginNs != null && begin === null) || (p.endNs != null && end === null)) return { status: "inconsistent" };
+    const status = begin === null || end === null ? "unavailable" :
+      begin === 0n ? (end === 0n ? "zero-both" : "zero-begin") :
+      end === 0n ? "zero-end" : end < begin ? "inverted" : end === begin ? "equal" :
+      end - begin > BigInt(Number.MAX_SAFE_INTEGER) ? "unsafe-duration" : "positive";
+    if (p.status !== status) return { status: "inconsistent" };
+    const valid = status === "equal" || status === "positive";
+    if (valid) validPairs++;
+    if (p.scope !== "frame") {
+      const historical = status === "unavailable" && Array.isArray(gpu.passes) ? gpu.passes.find(s =>
+        s?.scope === p.scope && s.submitId === p.submitId && s.passIndex === p.passIndex) : null;
+      passes.push({ begin, end, ms: valid ? Number(end - begin) / 1e6 :
+        finite(historical?.durationMs) && historical.durationMs > 0 ? historical.durationMs : null });
+    }
+  }
+  if (gpu.validPairs !== validPairs) return { status: "inconsistent" };
+  const complete = gpu.coverageComplete === true && pairs.length > 0 && pairs.length === gpu.expectedPasses &&
+    gpu.droppedPasses === 0 && pairs.every(p => p.status !== "unavailable");
+  const measured = passes.filter(p => p.ms !== null);
+  const sum = measured.reduce((total, pass) => total + pass.ms, 0);
+  const spanNs = complete && passes.length && validPairs === pairs.length &&
+    passes.every((p, i) => !i || p.begin >= passes[i - 1].end) ? passes.at(-1).end - passes[0].begin : null;
+  const span = typeof spanNs === "bigint" && spanNs <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(spanNs) / 1e6 : null;
+  const same = (v, expected) => finite(v) && finite(expected) &&
+    Math.abs(v - expected) <= Math.max(1e-8, Math.abs(expected) * 1e-12);
+  const passSumMs = measured.length && same(gpu.passSumMs, sum) ? gpu.passSumMs : null;
+  const passSpanMs = same(gpu.passSpanMs, span) ? gpu.passSpanMs : null;
+  const inconsistent = (gpu.passSumMs != null && passSumMs === null) ||
+    (gpu.passSpanMs != null && passSpanMs === null) || (gpu.coverageComplete === true && !complete);
+  return { status: inconsistent ? "inconsistent" : complete ? "all-pairs-reported" : "partial",
+    rawPairs: pairs.length, validPairs, passSumMs, passSpanMs };
+}
+
+// The pinned timer starts mapAsync synchronously inside submitted(), before the
+// previous engine frame ends. Use host timestamps for this conservative bound.
+function lastReadbackBound(detection, gpu, clock) {
+  if (gpu?.status !== "ready" || gpu.reason !== "ordered-readback" ||
+      clock?.status !== "all-pairs-reported" || !clock.rawPairs || clock.validPairs !== clock.rawPairs)
+    return null;
+  const { engineBeginMs, engineEndMs, gameEndMs, rafEndMs } = detection.previous;
+  const nextRaf = detection.next.rafStartMs;
+  const ids = gpu.submitIds;
+  const times = gpu.hostSubmittedAtMs;
+  if (!Array.isArray(times) || !ids.length || times.length !== ids.length ||
+      !ids.every((id, i) => Number.isSafeInteger(id) && id > 0 && (!i || id > ids[i - 1])) ||
+      !orderedTimes(engineBeginMs, ...times, engineEndMs, rafEndMs, nextRaf) ||
+      !orderedTimes(gameEndMs, engineEndMs) || !Array.isArray(gpu.passes)) return null;
+  const lastId = ids.at(-1);
+  let delay = null;
+  for (const pair of gpu.pairs) {
+    if (pair.submitId !== lastId || pair.mapDeliveryMs == null) continue;
+    if (!finite(pair.mapDeliveryMs) || pair.mapDeliveryMs < 0 ||
+      (delay !== null && delay !== pair.mapDeliveryMs)) return null;
+    delay = pair.mapDeliveryMs;
+  }
+  // Duration-only receipts are available for positive pairs on older monitors.
+  for (const receipt of gpu.passes) {
+    if (receipt?.submitId !== lastId) continue;
+    const pair = gpu.pairs.find(p => p.submitId === lastId && p.status === "positive" &&
+      p.scope === receipt.scope && p.passIndex === receipt.passIndex);
+    if (!pair || !finite(receipt.mapDeliveryMs) || receipt.mapDeliveryMs < 0 ||
+      Number(BigInt(pair.endNs) - BigInt(pair.beginNs)) / 1e6 !== receipt.durationMs ||
+      (delay !== null && delay !== receipt.mapDeliveryMs)) return null;
+    delay = receipt.mapDeliveryMs;
+  }
+  if (delay === null) return null;
+  const latestDeliveryMs = engineEndMs + delay;
+  return { lastSubmitId: lastId, mapDeliveryMs: delay, latestDeliveryMs,
+    waitAfterReadbackAtLeastMs: Math.max(0, nextRaf - latestDeliveryMs) };
+}
+
+function describeDrivingHitch(record, engineEvents, observers, capabilities, treeSpans, timeline) {
+  const { data } = record;
+  const from = data.previousFrame.frameStartedAtMs, to = data.intervalEndMs;
+  const measured = data.previousFrame.callbackCpuMs;
+  const cpu = finite(measured) && measured >= 0 && measured <= to - from ? measured : null;
+  const after = cpu === null ? null : from + cpu;
+  const matches = (engineEvents.get(to) ?? []).filter(e => e.intervalStartMs === from);
+  const detections = matches.filter(e => e.stage === "detected");
+  const detection = detections.length === 1 ? detections[0] : null;
+  const hasFrameKey = detection?.rendererId != null && Number.isSafeInteger(detection.sourceEngineFrameId);
+  const updates = hasFrameKey ? matches.filter(e => e.stage === "gpu-update" &&
+    e.rendererId === detection.rendererId && e.sourceEngineFrameId === detection.sourceEngineFrameId &&
+    e.nextEngineFrameId === detection.nextEngineFrameId) : [];
+  const update = updates.length === 1 ? updates[0] : null;
+  const identityConflict = update && detection.gpu && update.gpu && (
+    (finite(detection.gpu.epoch) && finite(update.gpu.epoch) && detection.gpu.epoch !== update.gpu.epoch) ||
+    (Array.isArray(detection.gpu.submitIds) && Array.isArray(update.gpu.submitIds) &&
+      (detection.gpu.submitIds.length !== update.gpu.submitIds.length ||
+       detection.gpu.submitIds.some((id,i) => update.gpu.submitIds[i] !== id))) ||
+    (update.previous && detection.previous && ["rafStartMs","rafEndMs","gameStartMs","gameEndMs"].some(key =>
+      update.previous[key] !== detection.previous[key])));
+  const overlapping = after === null ? [] : observers.filter(o => o.end > after && o.start < to);
+  const tasks = overlapping.filter(o => o.kind === "longtask");
+  const animations = overlapping.filter(o => o.kind === "long-animation-frame");
+  const scripts = animations.flatMap(o => o.scripts);
+  const gpu = identityConflict || updates.length > 1 ? null : update?.gpu ?? detection?.gpu ?? null;
+  const submits = Array.isArray(gpu?.hostSubmittedAtMs) &&
+    (!Array.isArray(gpu.submitIds) || gpu.hostSubmittedAtMs.length === gpu.submitIds.length) &&
+    gpu.hostSubmittedAtMs.every(finite)
+    ? gpu.hostSubmittedAtMs : [];
+  const lastSubmit = submits.length ? Math.max(...submits) : null;
+  const nextRaf = detection?.next?.rafStartMs;
+  const passTimes = Array.isArray(gpu?.passes) ? gpu.passes.map(p => p?.durationMs).filter(finite) : [];
+  const source = sourceRaf(observers, detection);
+  const previous = detection?.previous;
+  const previousRafEnd = detection?.previous?.rafEndMs;
+  const validHost = orderedTimes(previous?.rafStartMs, from, previous?.gameEndMs, previousRafEnd, nextRaf, to) &&
+    previous.gameStartMs === from && detection?.next?.gameStartMs === to;
+  const outsideRafMs = validHost ? nextRaf - previousRafEnd : null;
+  const hostSegments = validHost ? {
+    gameMs: previous.gameEndMs - from, gameEndToRafEndMs: previousRafEnd - previous.gameEndMs,
+    rafEndToNextRafMs: outsideRafMs, nextRafToGameMs: to - nextRaf,
+  } : null;
+  const conditions = drivingConditions(record, from, to, timeline);
+  const contradictoryCpu = hostSegments && cpu !== null && Math.abs(hostSegments.gameMs - cpu) > RAF_EDGE_TOLERANCE_MS;
+  const hostTiming = contradictoryCpu ? "conflicting-host-boundaries" :
+    finite(outsideRafMs) && outsideRafMs > (to-from)/2 ? "mostly-outside-raf" :
+    (hostSegments?.gameMs ?? cpu) > (to-from)/2 ? "mostly-previous-game-callback" :
+    outsideRafMs !== null && cpu !== null ? "mixed" : "unavailable";
+  const gpuClock = gpuClockEvidence(gpu);
+  const deliveryBound = validHost && update && !identityConflict
+    ? lastReadbackBound(detection, gpu, gpuClock) : null;
+  const gpuSpanScope = gpuClock?.status === "all-pairs-reported" && finite(gpuClock.passSpanMs) ?
+    gpuClock.passSpanMs > (to-from)/2 ? "span-over-half-host-interval" : "span-at-most-half-host-interval" :
+    "unavailable";
+  return {
+    seq: record.seq, fromMs: from, toMs: to, intervalMs: to - from, previousCallbackMs: cpu,
+    afterCallbackMs: after === null ? null : to - after,
+    afterEngineMs: finite(detection?.afterEngineMs) ? detection.afterEngineMs : null,
+    sourceEngineFrameId: detection?.sourceEngineFrameId ?? null,
+    conditions, hostTiming, hostSegments, outsideRafMs, sourceRaf: source,
+    engineMatch: identityConflict ? "conflicting-gpu-identity" : detections.length > 1 || updates.length > 1 ? "ambiguous" :
+      detection ? "matched" : "unavailable",
+    gpuClock, gpuSpanScope, deliveryBound,
+    networkInRafGap: validHost ? gapNetwork(timeline.network, previousRafEnd, nextRaf) : null,
+    reportedLongTasksInRafGapMs: validHost && capabilities?.longtask === true ?
+      coveredMs(observers.filter(o => o.kind === "longtask").map(o => [o.start,o.end]), previousRafEnd, nextRaf) : null,
+    gpu, eventLoop: data.eventLoop ?? null,
+    lastObservedSubmitToNextRafMs: lastSubmit !== null && finite(nextRaf) && nextRaf >= lastSubmit ? nextRaf - lastSubmit : null,
+    longestMeasuredGpuPassMs: passTimes.length ? Math.max(...passTimes) : null,
+    observedMainTreePrepareMs: after !== null && treeSpans.length
+      ? coveredMs(treeSpans.filter(s => !s.worker && s.end > after && s.start < to).map(s => [s.start, s.end]), after, to) : null,
+    // No reported long task has different meaning from an unavailable observer.
+    reportedLongTaskMs: after !== null && capabilities?.longtask === true
+      ? coveredMs(tasks.map(o => [o.start, o.end]), after, to) : null,
+    timedScriptSpanMs: after !== null && scripts.length
+      ? coveredMs(scripts, after, to) : null,
+    renderStartsMs: animations.map(o => o.renderStart).filter(t => finite(t) && t >= after && t <= to),
+  };
+}
+
 const CLOCK_TIMINGS = ["elapsedMs", "cpuMs", "elapsedMaxMs", "cpuMaxMs"];
 const CLOCK_BOUNDARIES = new Set([
   "session-start",
@@ -351,6 +615,10 @@ export async function summarizeDiagnosticFiles(files) {
     ambiguousClockSequences = new Map();
   let ambiguousClockLog = false;
   const warnings = new Set();
+  const drivingHitches = [], engineByIntervalEnd = new Map(), browserSpans = [], treeSpans = [];
+  const drivingTimeline = { states: [], settings: [], benchmarks: [], network: [], incomplete: false };
+  let eligibleDrivingDetails = 0;
+  let browserCapabilities = null;
   let omittedWarnings = 0;
   const warn = (message) => {
     if (warnings.has(message)) return;
@@ -501,6 +769,56 @@ export async function summarizeDiagnosticFiles(files) {
         if (clock) serverClockEvidence.set(record.seq, clock);
         kinds[record.kind] = (kinds[record.kind] ?? 0) + 1;
         const { data, kind } = record;
+        if (kind === "browser-capabilities") browserCapabilities = data;
+        if (kind === "browser-state") drivingTimeline.states.push({
+          atMs: record.atMs, visibility: data.visibility, focused: data.focused,
+        });
+        if (kind === "visual-settings-request" || kind === "visual-settings-transition")
+          drivingTimeline.settings.push(record.atMs);
+        if (kind === "benchmark-start" || kind === "engine-frame-profile" && data.stage === "benchmark-end")
+          drivingTimeline.benchmarks.push({ atMs: record.atMs, active: kind === "benchmark-start" });
+        if (kind === "network-correction" && data.delivery) drivingTimeline.network.push({
+          seq: record.seq, kind, callbackMs: data.delivery.callbackReceivedAtMs ?? null,
+          reconcileMs: data.delivery.reconcileStartedAtMs ?? null, metres: data.correctionMetres ?? null,
+          resync: data.resync ?? null, supersededOrdinary: data.delivery.supersededOrdinary ?? null,
+        });
+        if (kind === "network-round-trip" && finite(data.measuredAt)) drivingTimeline.network.push({
+          seq: record.seq, kind, rttAtMs: data.measuredAt, rawRoundTripMs: data.rawRoundTripMs ?? null,
+          contaminated: data.contaminated ?? null,
+        });
+        if (kind === "tree-detail-prepared" && typeof data.worker === "boolean" &&
+            finite(data.prepareStartedAtMs) && finite(data.prepareMs) && data.prepareMs >= 0)
+          treeSpans.push({ worker: data.worker, start: data.prepareStartedAtMs, end: data.prepareStartedAtMs + data.prepareMs });
+        if (kind === "hitch-engine" && finite(data.intervalEndMs)) {
+          const events = engineByIntervalEnd.get(data.intervalEndMs) ?? [];
+          events.push(data);
+          engineByIntervalEnd.set(data.intervalEndMs, events);
+        }
+        if ((kind === "longtask" || kind === "long-animation-frame") &&
+            finite(data.startTime) && finite(data.duration) && data.duration >= 0) {
+          const timedScripts = Array.isArray(data.scripts) ? data.scripts.filter(s =>
+            finite(s?.startTime) && finite(s.duration) && s.duration >= 0) : [];
+          const scripts = timedScripts.map(s => [s.startTime, s.startTime + s.duration]);
+          const rafScripts = timedScripts.filter(s => s.invokerCategory === "animation-frame" &&
+            s.invokerType === "user-callback" && s.windowAttribution === "self" &&
+            s.sourceCategory === "babylon-bundle" && typeof s.source === "string" &&
+            /^\/assets\/babylon-[A-Za-z0-9_-]{8}\.js$/.test(s.source) &&
+            Number.isSafeInteger(s.position) && s.position >= 0 &&
+            (s.endTime == null || Math.abs(s.startTime + s.duration - s.endTime) <= 1e-6)
+          ).map(s => ({ source: s.source, position: s.position, start: s.startTime, end: s.startTime + s.duration }));
+          browserSpans.push({ kind, seq: record.seq, start: data.startTime, end: data.startTime + data.duration,
+            renderStart: data.renderStart, paintTime: data.paintTime, presentationTime: data.presentationTime,
+            incompleteScriptList: !Array.isArray(data.scripts) || data.omittedScripts > 0 ||
+              Number.isInteger(data.scriptCount) && data.scriptCount !== data.scripts.length,
+            scripts, rafScripts });
+        }
+        if (kind === "frame-hitch" && data.visibility === "visible" && foreground(data) &&
+            data.context?.vehicle && Math.abs(data.context.speed) >= 1 && data.frameMs >= 100 &&
+            finite(data.previousFrame?.frameStartedAtMs) && finite(data.intervalEndMs) &&
+            data.intervalEndMs > data.previousFrame.frameStartedAtMs) {
+          eligibleDrivingDetails++;
+          retainWorst(drivingHitches, record, 12);
+        }
         if (kind === "frame-window") {
           const values = frameValues(data);
           if (Array.isArray(values)) {
@@ -737,6 +1055,20 @@ export async function summarizeDiagnosticFiles(files) {
     warnings.add(
       `${omittedWarnings} additional warning occurrences omitted from this bounded report.`,
     );
+  drivingTimeline.states.sort((a,b) => a.atMs - b.atMs);
+  drivingTimeline.benchmarks.sort((a,b) => a.atMs - b.atMs);
+  drivingTimeline.incomplete = Boolean(missingSequences.length || counts.gaps || sources.size > 1 || ambiguousClockLog);
+  const drivingIntervals = ambiguousClockLog || ambiguousClockSequences.size ? [] :
+    drivingHitches.map(h => describeDrivingHitch(h, engineByIntervalEnd, browserSpans, browserCapabilities, treeSpans, drivingTimeline));
+  const drivingIntervalCoverage = {
+    eligibleDetails: eligibleDrivingDetails, analyzed: drivingIntervals.length,
+    matchedSourceRaf: drivingIntervals.filter(h => h.sourceRaf.status === "matched").length,
+    browserPresentation: drivingIntervals.filter(h => finite(h.sourceRaf.paintToPresentationMs)).length,
+    focusedStable: drivingIntervals.filter(h => h.conditions.scope === "focused-stable").length,
+    logHasGapsOrIntegrityIssues: Boolean(missingSequences.length || counts.gaps || integrityIssues || sources.size > 1),
+    missingSequenceRanges: missingSequences.length, recordingGaps: counts.gaps, integrityWarnings: integrityIssues,
+    scope: "Up to 12 longest sampled visible moving-car intervals >=100 ms. Focus means document focus. Presentation is browser-reported; physical display and cause of scheduling delays are unmeasured.",
+  };
   return {
     sessionId,
     files,
@@ -766,6 +1098,8 @@ export async function summarizeDiagnosticFiles(files) {
     incidents,
     network,
     serverClock,
+    drivingIntervalCoverage,
+    worstSampledDrivingIntervals: drivingIntervals,
     counts,
     errors,
     worstHitches: hitches,
@@ -865,6 +1199,20 @@ export function formatDiagnosticsReport(report) {
         `INCIDENT [${item.severity}] ${item.code}: ${item.count}. ${item.message}`,
       );
     for (const warning of session.warnings) lines.push(`WARNING: ${warning}`);
+    if (session.drivingIntervalCoverage) {
+      const c = session.drivingIntervalCoverage;
+      lines.push(`Driving detail coverage: ${c.analyzed}/${c.eligibleDetails} analyzed; ${c.matchedSourceRaf} uniquely matched source rAF, ${c.browserPresentation} browser presentations, ${c.focusedStable} focused with stable settings. ${c.scope}`);
+    }
+    for (const h of session.worstSampledDrivingIntervals ?? []) {
+      lines.push(
+        `DRIVING +${number(h.toMs / 1000)}s #${h.seq}: ${number(h.intervalMs)} ms, previous Game callback ${number(h.previousCallbackMs)} ms, after Game ${number(h.afterCallbackMs)} ms, after engine ${number(h.afterEngineMs)} ms.`,
+        `  Within the gap after Game: reported long tasks ${number(h.reportedLongTaskMs)} ms, timed scripts ${number(h.timedScriptSpanMs)} ms, observed main-thread tree preparation ${number(h.observedMainTreePrepareMs)} ms. Timer deliveries ${h.eventLoop?.deliveries ?? "unavailable"}, longest observed timer gap ${number(h.eventLoop?.maxSilenceMs)} ms.`,
+        `  GPU timing ${h.gpu?.status ?? "unavailable"}; longest measured pass ${number(h.longestMeasuredGpuPassMs)} ms. Last observed submit to next rAF ${number(h.lastObservedSubmitToNextRafMs)} ms (host clock).`,
+        `  ${h.conditions?.scope ?? "unknown conditions"}, ${h.hostTiming ?? "unknown host timing"}; between rAF callbacks ${number(h.outsideRafMs)} ms. Source rAF ${h.sourceRaf?.status ?? "unavailable"}, LoAF #${h.sourceRaf?.seq ?? "unavailable"}, browser paint to presentation ${number(h.sourceRaf?.paintToPresentationMs)} ms (${h.sourceRaf?.presentationStatus ?? "unavailable"}).`,
+        `  GPU raw clock ${h.gpuClock?.status ?? "unavailable"}; measured pass sum/span ${number(h.gpuClock?.passSumMs)}/${number(h.gpuClock?.passSpanMs)} ms. In-gap network records ${h.networkInRafGap?.observed ?? "unavailable"}.`,
+        `  After the last measured submit's timestamp readback, at least ${number(h.deliveryBound?.waitAfterReadbackAtLeastMs)} ms before the next rAF (host clock; includes scheduling, no physical presentation timing).`,
+      );
+    }
     for (const record of session.worstForegroundFrameHitches.slice(0, 10)) {
       const { data } = record;
       lines.push(

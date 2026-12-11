@@ -39,6 +39,12 @@ export const TREE_PILOT_BYTES_LIMIT = 96 * 1024 * 1024;
 const fullLeaf: TreePhenology = Object.freeze({ leafAmount: 1, maturity: 1, senescence: 0, litterPotential: 0 });
 const referenceFocalPixels = 720 / (2 * Math.tan(.85 / 2));
 const lowFullCoverageFarDistance = 75;
+// Only affects cancellation of a pending upload. Visible LOD thresholds stay
+// at their authored distances. A small margin avoids churn at the boundary.
+const pendingDetailMarginMetres = 2;
+class RetiredTreeUpload extends DOMException {
+  constructor() { super("Tree detail retired during mesh upload", "AbortError"); }
+}
 /** Curved individual leaves remain the hero LOD. Only an audited full LOD1
  * may replace it sooner. Low keeps the established FAR distance until a measured alternative is accepted;
  * all distances scale with projection, while historical LODs keep their policy. */
@@ -74,12 +80,20 @@ export type TreeRenderStats = {
 };
 export type TreeRenderInput = { time: number; quality: string; player: Vec3; wind: { x: number; z: number; speed: number }; season?: TreeSeasonState };
 
+const staticBoundsOptions = { updatePositionsArray: false } as const;
+function refreshTreeWorldBounds(mesh: Mesh) {
+  mesh.computeWorldMatrix(true);
+  // Bounds consume the authored typed buffer directly. Babylon can still
+  // materialize geometry points on demand for a triangle pick or collision.
+  mesh.refreshBoundingInfo(staticBoundsOptions);
+}
+
 /** Authored buffers are local in all LODs. Discard the historical v1 node
  * translation and bind every late mesh to the same current source root. */
 export function attachAuthoredTreeMesh(mesh: Mesh, root: TransformNode) {
   mesh.unfreezeWorldMatrix(); mesh.parent = root; mesh.rotationQuaternion = Quaternion.Identity();
   mesh.rotation.setAll(0); mesh.scaling.setAll(1); mesh.position.setAll(0);
-  mesh.computeWorldMatrix(true); mesh.refreshBoundingInfo(); mesh.freezeWorldMatrix();
+  refreshTreeWorldBounds(mesh); mesh.freezeWorldMatrix();
 }
 function padWindBounds(mesh: Mesh) {
   const box = mesh.getBoundingInfo().boundingBox;
@@ -123,12 +137,13 @@ export class TreeRenderer {
   private season?: TreeSeasonState;
   private lastSelection = -Infinity;
   private previousQuality = "";
+  private selectionScale = 1;
   private revision = 0;
   private loaded?: Promise<void>;
   private selections: Readonly<Record<string, string>>;
   private disposed = false;
   constructor(private readonly scene: Scene, private readonly options: { treePilot?: TreePilotOptions; treeCatalog?: TreeAssetFile; stats?: TreeRenderStats; detailMode?: "normal" | "far-only" } = {}) {
-    this.useDetailWorker = !scene.getEngine().isWebGPU && import.meta.env?.VITE_WEBGL2_TREE_DETAIL_WORKER === "1";
+    this.useDetailWorker = scene.getEngine().isWebGPU || import.meta.env?.VITE_WEBGL2_TREE_DETAIL_WORKER === "1";
     this.loader = new TreeAssetLoader(this.useDetailWorker);
     this.detailMode = options.detailMode ?? "normal";
     this.stats = options.stats ?? { treeInstances: 0 };
@@ -291,7 +306,11 @@ export class TreeRenderer {
       this.loader.signal.addEventListener("abort", abort, { once: true });
       const done = () => { if (settled) return; if (!this.alive()) { abort(); return; } settled = true; cleanup(); resolve(texture!); };
       try {
-        texture = new Texture("data:" + file.url, this.scene, { buffer: bytes, deleteBuffer: true, invertY: false, samplingMode: Texture.TRILINEAR_SAMPLINGMODE, mimeType: file.url.endsWith(".png") ? "image/png" : "image/jpeg", onLoad: () => queueMicrotask(done), onError: (message, exception) => queueMicrotask(() => fail(exception ?? Error(message))) });
+        const mimeType = file.url.endsWith(".webp") ? "image/webp" : file.url.endsWith(".png") ? "image/png" : "image/jpeg";
+        texture = new Texture("data:" + file.url, this.scene, {
+          buffer: bytes, deleteBuffer: true, invertY: false, samplingMode: Texture.TRILINEAR_SAMPLINGMODE,
+          mimeType, onLoad: () => queueMicrotask(done), onError: (message, exception) => queueMicrotask(() => fail(exception ?? Error(message))),
+        });
         texture.gammaSpace = gammaSpace; texture.anisotropicFilteringLevel = 4; this.textures.add(texture);
         if (texture.isReady()) queueMicrotask(done);
       } catch (error) { fail(error); }
@@ -429,6 +448,10 @@ export class TreeRenderer {
     const material = await this.materialFromMaps("Authored FAR tree " + entry.key, entry.bank.textures, true,
       { treeNormalSource: "authored-local", sourcePixelsModified: true, treeClusterBank: entry.file.url },
       (file, gamma, semantic) => this.clusterTexture(file, gamma, semantic === "normalGL" ? entry.bank.normalMapStrength : 1, stage), false);
+    if (entry.bank.roughnessInOpacityAlpha) {
+      material.useRoughnessFromMetallicTextureGreen = false;
+      material.useRoughnessFromMetallicTextureAlpha = true;
+    }
     material.alphaCutOff = entry.bank.alphaCutoff;
     material.bumpTexture!.level = entry.bank.normalMapStrength;
     stage.materials.set(entry.key, material);
@@ -552,7 +575,7 @@ export class TreeRenderer {
     try {
       const originalRoot = group.root.computeWorldMatrix(true).clone();
       for (const part of parts) {
-        if (!current()) throw new DOMException("Tree detail retired during mesh upload", "AbortError");
+        if (!current()) throw new RetiredTreeUpload();
         const mesh = new Mesh(part.name, this.scene); meshes.push(mesh);
         mesh.setEnabled(false);
         mesh.parent = group.root;
@@ -562,7 +585,7 @@ export class TreeRenderer {
         data.indices = plan?.indices ?? part.indices;
         const upload = data._applyToCoroutine(mesh, false, true);
         for (;;) {
-          if (!current()) throw new DOMException("Tree detail retired during mesh upload", "AbortError");
+          if (!current()) throw new RetiredTreeUpload();
           const step = upload.next();
           if (step.done) break;
           yield;
@@ -574,7 +597,7 @@ export class TreeRenderer {
         if (part.clusterKey) mesh.metadata.treeClusterBank = part.clusterKey;
         yield;
       }
-      if (!current()) throw new DOMException("Tree detail retired before publication", "AbortError");
+      if (!current()) throw new RetiredTreeUpload();
       if (!originalRoot.equals(group.root.computeWorldMatrix(true))) {
         for (const mesh of meshes) {
           attachAuthoredTreeMesh(mesh, group.root);
@@ -610,7 +633,12 @@ export class TreeRenderer {
   refreshTreeTransform(id: string) {
     const tree = this.treeGroups.find(t => t.id === id); if (!tree) return false;
     tree.root.computeWorldMatrix(true);
-    for (const mesh of tree.lods.flat()) { mesh.unfreezeWorldMatrix(); mesh.computeWorldMatrix(true); mesh.refreshBoundingInfo(); if (mesh.metadata?.windDeformed) padWindBounds(mesh); mesh.freezeWorldMatrix(); }
+    for (const meshes of tree.lods) for (const mesh of meshes) {
+      mesh.unfreezeWorldMatrix();
+      refreshTreeWorldBounds(mesh);
+      if (mesh.metadata?.windDeformed) padWindBounds(mesh);
+      mesh.freezeWorldMatrix();
+    }
     return true;
   }
   private bytes() { let n = 0; for (const b of this.detailBytes.values()) n += b; return n; }
@@ -654,7 +682,7 @@ export class TreeRenderer {
         if (this.detailCache.size + this.reservations.size >= TREE_DETAIL_CACHE_LIMIT || this.bytes() + this.reservedBytes() + reservation > TREE_DETAIL_BYTES_LIMIT) continue;
         this.loadingTrees.add(key); this.reservations.set(key, reservation);
         void this.loadDetail(tree, lod, asset, stream).catch(error => {
-          if (this.currentDetail(tree, stream) && this.detailMode === "normal") {
+          if (!(error instanceof RetiredTreeUpload) && this.currentDetail(tree, stream) && this.detailMode === "normal") {
             this.failedTrees.add(key);
             this.detailLoadError = error instanceof Error ? error.message : String(error);
             this.stats.loadError = this.baseLoadError ?? this.detailLoadError;
@@ -676,13 +704,22 @@ export class TreeRenderer {
     const mid = stream?.mid;
     if (lod === 2) throw Error("Invalid streamed detail level");
     if (cluster && (!mid || !this.clusterMaterials.has(mid.bank.key))) throw Error("Tree mid bank missing from far pool");
+    const admittedQuality = this.previousQuality, admittedScale = this.selectionScale;
+    const stillWanted = () => {
+      if (!this.currentDetail(tree, stream) || this.detailMode !== "normal") return false;
+      // MID remains useful while NEAR is requested but not ready. Preserve the
+      // reusable upload on a quality-only change at the original position.
+      if (tree.lodProfile !== "full-coverage" || tree.desired <= lod || !admittedQuality) return true;
+      const distance = Math.max(0, this.detailDistance(tree) - pendingDetailMarginMetres);
+      return treeDetailForProjection(distance, admittedQuality, tree.lodProfile, admittedScale) <= lod;
+    };
     const prepared = stream ? await this.loader.prepareDetail({
       id: stream.id, lod, prototype: stream.prototype,
       groups: cluster && mid ? { key: mid.bank.key, bank: mid.bank.bank, ranks: mid.ranks } : undefined,
-    }, () => this.currentDetail(tree, stream) && this.detailMode === "normal") : undefined;
+    }, stillWanted) : undefined;
     const buffer = stream ? undefined : await this.loader.asset(asset);
     const key = tree.id + ":" + lod;
-    if (!this.currentDetail(tree, stream) || this.detailMode === "far-only" || (stream && !prepared)) return;
+    if (!stillWanted() || (stream && !prepared)) return;
     let meshes: Mesh[], retainedBytes: number;
     let meshMs = 0, meshMaxStepMs = 0, meshWallMs = 0;
     if (prepared) {
@@ -692,13 +729,16 @@ export class TreeRenderer {
       if (stream && leafBankId) {
         const clusterKey = stream.detailLeafKeys.get(leafBankId);
         if (!clusterKey || !this.clusterMaterials.has(clusterKey)) throw Error("Tree detail leaf bank missing from far pool");
+        // A detail leaf bank has one indexed foliage primitive and no mid-cluster sidecar.
+        const foliage = parts.find(part => part.role === "foliage");
+        if (!foliage) throw Error("Tree detail leaf bank has no foliage");
         const farRanks = stream.farRanks;
         if (farRanks) {
-          const ranks = treePrototypeFoliageRanks(parts);
+          const ranks = foliage.seasonPlan?.ranks ?? treePrototypeFoliageRanks(parts);
           if (ranks.length !== farRanks.length || ranks.some((rank, i) => rank !== farRanks[i]))
             throw Error("Tree detail rank coverage differs from far");
         }
-        for (const part of parts) if (part.role === "foliage") part.clusterKey = clusterKey;
+        foliage.clusterKey = clusterKey;
       }
       // All roles use the same preloaded pool as far. Detail does no texture IO.
       if (parts.some(part => !part.clusterKey && !this.materials.has(part.materialKey))) throw Error("Streamed tree material missing from far pool");
@@ -709,8 +749,7 @@ export class TreeRenderer {
         retainedBytes += cluster.placements.bytes;
       }
       const meshStarted = performance.now();
-      const steps = this.createPilotMeshSteps(tree, parts, undefined,
-        () => this.currentDetail(tree, stream) && this.detailMode === "normal");
+      const steps = this.createPilotMeshSteps(tree, parts, undefined, stillWanted);
       function* measuredSteps(): Generator<void, Mesh[], void> {
         for (;;) {
           const start = performance.now();
@@ -727,7 +766,7 @@ export class TreeRenderer {
       }
       meshes = await runCoroutineAsync(measuredSteps(), this.uploadScheduler);
       meshWallMs = performance.now() - meshStarted;
-      if (!this.currentDetail(tree, stream) || this.detailMode !== "normal") {
+      if (!stillWanted()) {
         for (const mesh of meshes) mesh.dispose(false, false);
         return;
       }
@@ -751,6 +790,7 @@ export class TreeRenderer {
     this.applyVisibility();
     if (prepared) sessionDiagnostics.event("tree-detail-prepared", {
       model: stream?.id, lod, worker: prepared.worker, prepareMs: prepared.prepareMs,
+      prepareStartedAtMs: prepared.prepareStartedAtEpochMs - performance.timeOrigin,
       seasonPlanMs: prepared.seasonPlanMs, meshMs, meshMaxStepMs, meshWallMs, bytes: retainedBytes,
       ...(stream?.prototype.lods[lod].leafBankId ? { leafBank: stream.prototype.lods[lod].leafBankId,
         assetSha256: asset.sha256, triangles: meshes.reduce((count, mesh) => count + mesh.getTotalIndices() / 3, 0) } : {}),
@@ -796,6 +836,7 @@ export class TreeRenderer {
       this.selectionEye.copyFromFloats(eye.x, eye.y, eye.z);
       const scale = camera?.mode === Camera.PERSPECTIVE_CAMERA
         ? Math.abs(camera.getProjectionMatrix().m[5]) * this.scene.getEngine().getRenderHeight() * camera.viewport.height / (2 * referenceFocalPixels) : 1;
+      this.selectionScale = scale;
       for (const tree of this.treeGroups) {
         // The same horizontal camera/player segment as grass protects third-
         // person close views. Ignoring height conservatively keeps more detail.

@@ -40,15 +40,15 @@ export type RenderQualityPreparationResult = Omit<
 };
 
 const QUALITIES: readonly RenderQuality[] = ["low", "medium", "high"];
-// Explicit WebGPU startup budget; all readiness passes still have to complete.
-const PASS_TIMEOUT_MS = 60_000;
-const TOTAL_TIMEOUT_MS = 180_000;
-
 /** Finite startup sequencing only. The existing light helper owns its loop,
  * visibility/watchdog and real readiness. This adds no timer or GPU resource. */
 export async function prepareRenderQualities(
   options: RenderQualityPreparationOptions,
+  activeMsPerQuality = 60_000,
 ): Promise<RenderQualityPreparationResult> {
+  const totalBudgetMs = activeMsPerQuality * QUALITIES.length;
+  if (!(activeMsPerQuality > 0) || !Number.isSafeInteger(totalBudgetMs))
+    throw new RangeError("Invalid quality preparation budget");
   const started = options.now();
   const order = QUALITIES.filter(
     (quality) => quality !== options.initialQuality,
@@ -82,7 +82,7 @@ export async function prepareRenderQualities(
         break;
       }
       const at = options.now();
-      if (activeElapsed(at) >= TOTAL_TIMEOUT_MS) {
+      if (activeElapsed(at) >= totalBudgetMs) {
         status = "timeout";
         break;
       }
@@ -107,8 +107,8 @@ export async function prepareRenderQualities(
       }
       const prepareStarted = options.now();
       const timeoutMs = Math.min(
-        PASS_TIMEOUT_MS - (prepareStarted - lastPassStarted),
-        TOTAL_TIMEOUT_MS - activeElapsed(prepareStarted),
+        activeMsPerQuality - (prepareStarted - lastPassStarted),
+        totalBudgetMs - activeElapsed(prepareStarted),
       );
       if (timeoutMs <= 0) {
         status = pass.status = "timeout";
@@ -132,8 +132,8 @@ export async function prepareRenderQualities(
       if (status === "complete") {
         if (options.isDisposed()) status = pass.status = "disposed";
         else if (
-          pass.activeElapsedMs >= PASS_TIMEOUT_MS ||
-          activeElapsed(completedAt) >= TOTAL_TIMEOUT_MS
+          pass.activeElapsedMs >= activeMsPerQuality ||
+          activeElapsed(completedAt) >= totalBudgetMs
         )
           status = pass.status = "timeout";
       }
@@ -158,8 +158,8 @@ export async function prepareRenderQualities(
   if (status === "complete") {
     if (options.isDisposed()) status = "disposed";
     else if (
-      activeElapsed(finished) >= TOTAL_TIMEOUT_MS ||
-      (qualities.at(-1)?.activeElapsedMs ?? 0) >= PASS_TIMEOUT_MS
+      activeElapsed(finished) >= totalBudgetMs ||
+      (qualities.at(-1)?.activeElapsedMs ?? 0) >= activeMsPerQuality
     )
       status = "timeout";
     if (qualities.length) qualities[qualities.length - 1].status = status;

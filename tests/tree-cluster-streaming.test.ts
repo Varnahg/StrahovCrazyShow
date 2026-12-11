@@ -7,6 +7,7 @@ import { Mesh } from "@babylonjs/core/Meshes/mesh";
 import { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial";
 import { RawTexture } from "@babylonjs/core/Materials/Textures/rawTexture";
 import { parseTreePilotManifest, type TreeAssetFile, type TreePrototype } from "../shared/tree-asset-types";
+import { parseTreeClusterBank } from "../shared/tree-cluster-types";
 import { decodeTreePrototype, treePrototypeFoliageRanks, uniqueTreeSourceBytes } from "../client/tree-asset-loader";
 import { TreeRenderer, TREE_PILOT_BYTES_LIMIT } from "../client/tree-renderer";
 import { TREES } from "../shared/world";
@@ -152,6 +153,162 @@ test("v4 shares bank/maps once, expands only FAR, preserves exact fallback/detai
   assert.ok(ownedTextures.every(texture => !h.scene.textures.includes(texture)));
   assert.ok(ownedMaterials.every(material => !h.scene.materials.includes(material)));
   assert.equal(h.renderer.stats.treePilotSourceBytes, 0);
+});
+
+test("packed roughness requires an explicit true flag and the exact same pinned opacity file", async t => {
+  const f = fixture();
+  const opacity = f.textures.opacity;
+  const shared = { ...f.bankJson, textures: { ...f.textures, roughness: { ...opacity } } };
+  assert.equal(parseTreeClusterBank(f.bankJson).roughnessInOpacityAlpha, undefined);
+  assert.equal(parseTreeClusterBank(shared).roughnessInOpacityAlpha, undefined);
+  assert.equal(parseTreeClusterBank({ ...shared, roughnessInOpacityAlpha: true }).roughnessInOpacityAlpha, true);
+  for (const flag of [false, null, undefined, "true", 1])
+    assert.throws(() => parseTreeClusterBank({ ...shared, roughnessInOpacityAlpha: flag }), /roughnessInOpacityAlpha/);
+  for (const different of [{ url: f.textures.roughness.url }, { bytes: opacity.bytes + 1 }, { sha256: "0".repeat(64) }])
+    assert.throws(() => parseTreeClusterBank({ ...shared, roughnessInOpacityAlpha: true,
+      textures: { ...shared.textures, roughness: { ...opacity, ...different } } }), /roughnessInOpacityAlpha/);
+  f.manifest.banks.shared = f.add(f.bankFile.url, Buffer.from(JSON.stringify({ ...f.bankJson, roughnessInOpacityAlpha: true })));
+  const h = harness(t, f);
+  await assert.rejects(h.load(), /roughnessInOpacityAlpha/);
+  assert.deepEqual(h.calls, [f.bankFile.url], "reject the bank before fetching geometry or maps");
+  assert.equal(h.scene.meshes.length, 0);
+});
+
+test("legacy and packed banks share three GPU textures and retain their own roughness channel", async t => {
+  const f = fixture(2);
+  const maps = { ...f.textures, roughness: f.textures.opacity };
+  const legacy = { ...f.bankJson, textures: maps };
+  f.manifest.banks.shared = f.add(f.bankFile.url, Buffer.from(JSON.stringify(legacy)));
+  const packed = f.add("/models/vegetation/test-cluster/packed.json", Buffer.from(JSON.stringify({ ...legacy, roughnessInOpacityAlpha: true })));
+  Object.assign(f.manifest.banks, { packed });
+  const secondId = Object.keys(f.manifest.prototypes)[1], prototype = f.manifest.prototypes[secondId];
+  f.manifest.prototypes[secondId] = { ...prototype, farCluster: { ...prototype.farCluster!, bankId: "packed" } };
+  const h = harness(t, f);
+  await h.load();
+  assert.equal(h.textureCalls.length, 3);
+  assert.equal(h.r.clusterTextures.size, 3);
+  assert.equal(h.r.clusterMaterials.size, 2);
+  for (const source of [f.textures.color, f.textures.opacity, f.textures.normalGL])
+    assert.equal(h.calls.filter(url => url === source.url).length, 1);
+  const materials: PBRMaterial[] = [...h.r.clusterMaterials.values()];
+  const packedMaterial = materials.find(m => m.metadata.treeClusterBank === packed.url)!;
+  const legacyMaterial = materials.find(m => m.metadata.treeClusterBank === f.bankFile.url)!;
+  assert.ok(packedMaterial && legacyMaterial);
+  assert.equal(legacyMaterial.opacityTexture, packedMaterial.opacityTexture);
+  for (const material of materials) {
+    assert.equal(material.opacityTexture, material.metallicTexture);
+    assert.equal(material.opacityTexture!.getAlphaFromRGB, true);
+    assert.equal(material.opacityTexture!.gammaSpace, false);
+    assert.equal(material.useRoughnessFromMetallicTextureAlpha, material === packedMaterial);
+    assert.equal(material.useRoughnessFromMetallicTextureGreen, material === legacyMaterial);
+  }
+  const mapsToDispose = [packedMaterial.albedoTexture!, packedMaterial.bumpTexture!, packedMaterial.opacityTexture!];
+  assert.equal(new Set(mapsToDispose).size, 3);
+  const disposals = mapsToDispose.map(texture => t.mock.method(texture, "dispose"));
+  h.renderer.dispose(); h.renderer.dispose();
+  assert.ok(disposals.every(handle => handle.mock.callCount() === 1), "each shared texture disposed exactly once");
+  assert.ok(mapsToDispose.every(texture => !h.scene.textures.includes(texture)));
+});
+
+test("mid cluster reserves both files and commits exact and grouped ranks together", async t => {
+  const f = fixture();
+  const id = Object.keys(f.manifest.prototypes)[0];
+  const prototype = f.manifest.prototypes[id];
+  const records = f.byUrl.get(f.placementFile.url)!.slice(0, 32);
+  const placements = f.add("/models/vegetation/test-cluster/mid.bin", records);
+  f.manifest.prototypes[id] = { ...prototype, midCluster: { placements, groupCount: 1 } };
+  const h = harness(t, f);
+  await h.load();
+  assert.ok(!h.calls.includes(placements.url));
+  const group = h.r.treeGroups[0];
+  group.desired = 1;
+  h.r.startDetailLoads();
+  assert.equal(h.r.reservations.get(group.id + ":1"), prototype.lods[1].bytes + placements.bytes);
+  assert.equal(group.lods[1].length, 0);
+  await waitForDetails(h);
+  assert.equal(group.lods[1].length, 3);
+  const mid = group.lods[1].find((mesh: Mesh) => mesh.metadata.treeClusterBank);
+  const far = group.lods[2].find((mesh: Mesh) => mesh.metadata.treeClusterBank);
+  assert.equal(mid.material, far.material);
+  assert.equal(h.r.detailBytes.get(group.id + ":1"), prototype.lods[1].bytes + placements.bytes);
+  assert.equal(h.textureCalls.length, 4);
+  h.renderer.update({ time: 1, quality: "high", player: { x: group.x + 15, y: 0, z: group.z },
+    wind: { x: 0, z: 0, speed: 0 }, season: getTreeSeasonState(Date.UTC(2026, 0, 15)) });
+  assert.equal(mid.subMeshes[0].indexCount, 0);
+  assert.equal(mid.isEnabled(), false);
+});
+
+test("mid cluster rejects duplicated ranks before replacing FAR", async t => {
+  const f = fixture();
+  const id = Object.keys(f.manifest.prototypes)[0], prototype = f.manifest.prototypes[id];
+  const records = f.byUrl.get(f.placementFile.url)!.slice(0, 32);
+  new DataView(records.buffer).setUint16(0, 40000, true);
+  const placements = f.add("/models/vegetation/test-cluster/mid-invalid.bin", records);
+  f.manifest.prototypes[id] = { ...prototype, midCluster: { placements, groupCount: 1 } };
+  const h = harness(t, f);
+  await h.load();
+  const group = h.r.treeGroups[0];
+  const meshes = [...h.scene.meshes];
+  await assert.rejects(h.r.loadDetail(group, 1, prototype.lods[1], group.stream), /rank coverage/);
+  assert.deepEqual(h.scene.meshes, meshes);
+  assert.equal(group.lods[1].length, 0);
+});
+
+test("mid cluster can preload a separate bank and keep the FAR rank population", async t => {
+  const f = fixture();
+  const id = Object.keys(f.manifest.prototypes)[0];
+  const prototype = f.manifest.prototypes[id];
+  const placements = f.add("/models/vegetation/test-cluster/mid-own.bin",
+    f.byUrl.get(f.placementFile.url)!.slice(0, 32));
+  const ownBank = f.add("/models/vegetation/test-cluster/mid-bank.json",
+    Buffer.from(JSON.stringify({ ...f.bankJson, alphaCutoff: .6 })));
+  Object.assign(f.manifest.banks, { middle: ownBank });
+  f.manifest.prototypes[id] = { ...prototype, midCluster: { bankId: "middle", placements, groupCount: 1 } };
+  const missing = structuredClone(f.manifest);
+  missing.prototypes[id] = { ...prototype, midCluster: { bankId: "missing", placements, groupCount: 1 } };
+  assert.throws(() => parseTreePilotManifest(missing), /Invalid tree mid cluster/);
+  const h = harness(t, f);
+  await h.load();
+  assert.equal(h.calls.filter(url => url === ownBank.url).length, 1);
+  assert.ok(!h.calls.includes(placements.url));
+  assert.equal(h.textureCalls.length, 4, "identical atlas textures keep one owner");
+  const group = h.r.treeGroups[0];
+  group.desired = 1;
+  h.r.startDetailLoads();
+  await waitForDetails(h);
+  const far = group.lods[2].find((mesh: Mesh) => mesh.metadata.treeClusterBank);
+  const mid = group.lods[1].find((mesh: Mesh) => mesh.metadata.treeClusterBank);
+  assert.equal(far.material.alphaCutOff, .2);
+  assert.equal(mid.material.alphaCutOff, .6);
+  assert.equal(mid.material.metadata.treeClusterBank, ownBank.url);
+  assert.equal(h.textureCalls.length, 4, "late MID geometry adds no texture fetch");
+});
+
+test("a failed mid GLB keeps the slot while its sidecar transfer is in flight", async t => {
+  const f = fixture();
+  const id = Object.keys(f.manifest.prototypes)[0], prototype = f.manifest.prototypes[id];
+  const placements = f.add("/models/vegetation/test-cluster/mid-delayed.bin", f.byUrl.get(f.placementFile.url)!.slice(0, 32));
+  f.manifest.prototypes[id] = { ...prototype, midCluster: { placements, groupCount: 1 } };
+  const h = harness(t, f);
+  await h.load();
+  let finish!: (response: Response) => void;
+  t.mock.method(globalThis, "fetch", async (url: unknown) => {
+    if (url === prototype.lods[1].url) throw Error("mid model failed");
+    assert.equal(url, placements.url);
+    return new Promise<Response>(resolve => { finish = resolve; });
+  });
+  const group = h.r.treeGroups[0], key = group.id + ":1";
+  group.desired = 1;
+  h.r.startDetailLoads();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(h.r.loadingTrees.has(key));
+  assert.equal(h.r.reservations.get(key), prototype.lods[1].bytes + placements.bytes);
+  finish(new Response(arrayBuffer(f.byUrl.get(placements.url)!)));
+  await assert.rejects(h.detailLoads.mock.calls[0].result, /mid model failed/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(!h.r.loadingTrees.has(key));
+  assert.ok(!h.r.reservations.has(key));
+  assert.equal(group.active, 2);
 });
 
 test("baked FAR normal calibration remains one rather than inheriting raw material strength", async t => {

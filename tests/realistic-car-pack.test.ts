@@ -17,6 +17,7 @@ import { VEHICLE_WHEELS, VEHICLE_TUNING } from "../shared/vehicle";
 import { loadCar } from "../client/assets";
 import { PARKING_SLOTS, groundHeight } from "../shared/terrain";
 import { groundRotation, rotateGroundVector } from "../shared/terrain-entities";
+import sourceManifest from "../shared/data/assets/vehicles-manifest.json";
 
 const sources = Object.fromEntries(
   CAR_PACK_MANIFEST.lods.map((lod) => [
@@ -71,15 +72,8 @@ test("retained source is exact CC0 master and all published LOD bytes match the 
       definition.sha256,
     );
   }
-  assert.equal(CAR_PACK_MANIFEST.lods[0].triangles, 138750);
-  assert.ok(
-    CAR_PACK_MANIFEST.lods[1].triangles <
-      CAR_PACK_MANIFEST.lods[0].triangles / 3,
-  );
-  assert.ok(
-    CAR_PACK_MANIFEST.lods[2].triangles <
-      CAR_PACK_MANIFEST.lods[0].triangles / 10,
-  );
+  assert.deepEqual(CAR_PACK_MANIFEST.lods.map(lod => lod.triangles), [62652, 28280, 9277]);
+  assert.deepEqual(CAR_PACK_MANIFEST.lods[2], sourceManifest.lods[2]);
 });
 
 test("real GLB import fits current wheel physics and keeps four independent round tyres with finite valid geometry", async () => {

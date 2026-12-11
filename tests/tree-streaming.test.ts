@@ -8,6 +8,7 @@ import { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial";
 import { Mesh } from "@babylonjs/core/Meshes/mesh";
 import { FreeCamera } from "@babylonjs/core/Cameras/freeCamera";
 import { Vector3 } from "@babylonjs/core/Maths/math.vector";
+import { inlineScheduler } from "@babylonjs/core/Misc/coroutine";
 import { TreeRenderer, treeDetailForProjection, TREE_DETAIL_BYTES_LIMIT, TREE_DETAIL_CACHE_LIMIT, TREE_PILOT_BYTES_LIMIT } from "../client/tree-renderer";
 import { decodeTreePrototype } from "../client/tree-asset-loader";
 import { parseTreePilotManifest, type TreeAssetFile, type TreePrototype } from "../shared/tree-asset-types";
@@ -419,6 +420,89 @@ test("late MID completion cannot allocate or show detail after FAR-only, then no
   assert.equal(h.r.loadingTrees.size, 0); assert.equal(h.renderer.stats.treeDetailReservedBytes, 0);
   h.renderer.setDetailMode("normal"); h.renderer.update(input({ time: 3, player })); await h.settleDetails();
   assert.equal(group.active, 1); assert.equal(h.calls.length, 3);
+});
+
+test("driving out of the admitted LOD range discards a late full-coverage detail before allocation and permits a retry", async t => {
+  const f = fixture();
+  Object.assign(f.streamed, { lodProfile: "full-coverage" });
+  const h = harness(t, [f]);
+  await h.load();
+  const group = h.r.treeGroups[0], far = [...group.lods[2]], meshCount = h.scene.meshes.length;
+  const inside = { x: source.x - 70, y: 0, z: source.z };
+  const outside = { x: source.x - 300, y: 0, z: source.z };
+  let release!: () => void, requests = 0;
+  t.mock.method(h.r.loader, "asset", async (file: TreeAssetFile) => {
+    assert.equal(file.url, f.streamed.lods[1].url);
+    if (++requests === 1) await new Promise<void>(resolve => { release = resolve; });
+    return asBuffer(f.files[1]);
+  });
+  h.renderer.update(input({ player: inside }));
+  h.renderer.update(input({ time: 1.2, player: outside }));
+  release();
+  await h.settleDetails();
+  assert.deepEqual(group.lods[1], []);
+  assert.equal(h.scene.meshes.length, meshCount);
+  assert.equal(h.r.detailCache.size, 0);
+  assert.equal(h.renderer.stats.treeDetailReservedBytes, 0);
+  assert.ok(far.every(mesh => mesh.isEnabled()));
+  h.renderer.update(input({ time: 1.4, player: inside }));
+  await h.settleDetails();
+  assert.equal(requests, 2);
+  assert.equal(group.active, 1);
+  assert.equal(h.renderer.stats.loadError, undefined);
+});
+
+test("crossing the streaming boundary during upload removes partial hidden meshes without poisoning the key", async t => {
+  const f = fixture();
+  Object.assign(f.streamed, { lodProfile: "full-coverage" });
+  const h = harness(t, [f]);
+  await h.load();
+  const group = h.r.treeGroups[0], meshCount = h.scene.meshes.length, scheduler = h.r.uploadScheduler;
+  const steps: (() => void)[] = [];
+  h.r.uploadScheduler = (...args: Parameters<typeof inlineScheduler<Mesh[]>>) => steps.push(() => inlineScheduler(...args));
+  const inside = { x: source.x - 70, y: 0, z: source.z };
+  h.renderer.update(input({ player: inside }));
+  await waitUntil(() => steps.length > 0);
+  steps.shift()!();
+  assert.equal(h.scene.meshes.length, meshCount + 1);
+  assert.equal(h.scene.meshes.at(-1)!.isEnabled(), false);
+  h.renderer.update(input({ time: 1.2, player: { x: source.x - 300, y: 0, z: source.z } }));
+  while (steps.length) steps.shift()!();
+  await h.settleDetails();
+  assert.equal(h.scene.meshes.length, meshCount);
+  assert.equal(group.lods[1].length, 0);
+  assert.equal(group.active, 2);
+  assert.equal(h.r.failedTrees.size, 0);
+  assert.equal(h.r.reservations.size, 0);
+  h.r.uploadScheduler = scheduler;
+  h.renderer.update(input({ time: 1.4, player: inside }));
+  await h.settleDetails();
+  assert.equal(group.active, 1);
+});
+
+test("within two metres of the boundary an in-flight MID stays reusable during a turn", async t => {
+  const f = fixture();
+  Object.assign(f.streamed, { lodProfile: "full-coverage" });
+  const h = harness(t, [f]);
+  await h.load();
+  const group = h.r.treeGroups[0];
+  const pose = (distance: number) => ({ x: source.x - distance, y: 0, z: source.z });
+  let release!: () => void;
+  t.mock.method(h.r.loader, "asset", async () => {
+    await new Promise<void>(resolve => { release = resolve; });
+    return asBuffer(f.files[1]);
+  });
+  h.renderer.update(input({ quality: "low", player: pose(74) }));
+  h.renderer.update(input({ time: 1.2, quality: "low", player: pose(76) }));
+  assert.equal(group.desired, 2);
+  release();
+  await h.settleDetails();
+  const mid = [...group.lods[1]];
+  assert.ok(mid.length);
+  assert.equal(group.active, 2);
+  h.renderer.update(input({ time: 1.4, quality: "low", player: pose(74) }));
+  assert.deepEqual(group.lods[1], mid);
+  assert.equal(group.active, 1);
 });
 
 test("FAR-only retires only detail failures while preserving a failed tree foundation", async t => {

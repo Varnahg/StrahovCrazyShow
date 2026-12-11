@@ -19,6 +19,8 @@ import { Vector3, Quaternion, Matrix } from "@babylonjs/core/Maths/math.vector";
 import { BoundingInfo } from "@babylonjs/core/Culling/boundingInfo";
 import { createGrassMaterial, type GrassWindState } from "./grass-material";
 import { chunkStaticMesh } from "./static-submesh-chunks";
+import { enableStaticOpaqueRanges } from "./static-opaque-ranges";
+import { registerDrapedGround } from "./draped-ground-order";
 import { GrassPatchSelection } from "./vegetation-selection";
 import { Color3 } from "@babylonjs/core/Maths/math.color";
 import type { Scene } from "@babylonjs/core/scene";
@@ -171,6 +173,8 @@ export function buildLandcover(
       merged.isPickable = false;
       merged.freezeWorldMatrix();
       chunkStaticMesh(merged);
+      enableStaticOpaqueRanges(merged);
+      if (color === "#788268" && merged.material?.metadata?.surfaceKind === "grass") registerDrapedGround(merged, "grass");
     }
   }
 }

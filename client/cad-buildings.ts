@@ -7,8 +7,11 @@ import { createCadDoorRenderer } from "./cad-doors";
 import "@babylonjs/loaders/glTF";
 import type { CadPlacement, CadBuildingSite, CadPoint3 } from "../shared/cad-building-geometry";
 import { cadEntryZones, cadDoorVisibilityGroup, configureCadWindowGlass, createCadInteriorVisibility } from "./cad-interior-visibility";
+import geometryRelease from "../shared/data/assets/geometry-release-20261111.json";
 import surfaceRepair from "../shared/data/assets/cad-surface-repair-20261114.json";
+import sharedGeometry from "../shared/data/assets/cad-shared-static-20261122.json";
 import { assetSha256 } from "./asset-sha256";
+import { canLoadPackedCad, loadPackedCadContainer, registerPackedCadSources } from "./cad-shared-geometry.mjs";
 import type { WorldAssetIdentity } from "../shared/world-asset-identity";
 import {
   attachWorldAssetNode,
@@ -28,11 +31,19 @@ export type CadBuildingAsset = {
 };
 
 type ContainerLoader = (url: string, scene: Scene) => Promise<AssetContainer>;
-async function loadPinnedRender(scene: Scene, url: string, pin: { bytes: number; sha256: string }, signal?: AbortSignal) {
+
+async function loadPinnedRender(scene: Scene, url: string, pin: { bytes: number; sha256: string }, signal?: AbortSignal,
+  packedSource?: string) {
   const response = await fetch(url, { signal });
   if (!response.ok) throw new Error(`Načtení renderu budovy selhalo (${response.status}).`);
   const buffer = await response.arrayBuffer();
-  if (buffer.byteLength !== pin.bytes || await assetSha256(buffer, signal) !== pin.sha256)
+  if (buffer.byteLength !== pin.bytes)
+    throw new Error("Render budovy neodpovídá vydané geometrii.");
+  if (packedSource) {
+    // The packed loader verifies these exact bytes before admitting its glTF extension.
+    return loadPackedCadContainer(scene, buffer, { packedSha256: pin.sha256, sourceSha256: packedSource, signal });
+  }
+  if (await assetSha256(buffer, signal) !== pin.sha256)
     throw new Error("Render budovy neodpovídá vydané geometrii.");
   return LoadAssetContainerAsync(new Uint8Array(buffer), scene, { pluginExtension: ".glb", name: url.split("?")[0].split("/").at(-1) });
 }
@@ -57,6 +68,7 @@ export async function loadCadBuildings(
   const pivots: TransformNode[] = [];
   const doors: ReturnType<typeof createCadDoorRenderer>[] = [];
   const interiors: ReturnType<typeof createCadInteriorVisibility>[] = [];
+  const packedRanges: ReturnType<typeof registerPackedCadSources>[] = [];
   const roots = new Set<TransformNode>();
   const stats = { buildings: 0, meshes: 0, materials: 0 };
   let disposed = false;
@@ -65,6 +77,8 @@ export async function loadCadBuildings(
     disposed = true;
     options.signal?.removeEventListener("abort", dispose);
     scene.onDisposeObservable.remove(sceneObserver);
+    for (const ranges of packedRanges) ranges.dispose();
+    packedRanges.length = 0;
     for (const interior of interiors) interior.dispose();
     interiors.length = 0;
     for (const renderer of doors) renderer.dispose();
@@ -85,11 +99,19 @@ export async function loadCadBuildings(
   try {
     assertActive();
     for (const asset of assets) {
+      const released = asset.id === "b06" && asset.glbSha256 === geometryRelease.b06.sourceSha256
+        ? geometryRelease.b06 : undefined;
       const repair = surfaceRepair[asset.id as keyof typeof surfaceRepair];
-      const render = repair?.nativeSha256 === asset.glbSha256 ? repair : undefined;
+      // The repair baked from the released B6 geometry also records its
+      // original CAD identity so it can replace that model directly.
+      const original = repair?.nativeSha256 === asset.glbSha256 ? repair : released;
+      const packed = !options.loadContainer && asset.id === "b06" &&
+        original?.sha256 === sharedGeometry.b06.sourceSha256 && canLoadPackedCad(scene)
+        ? sharedGeometry.b06 : undefined;
+      const render = packed ?? original;
       const renderUrl = render ? `${render.url}?v=${render.sha256}` : asset.url;
       const container = render && !options.loadContainer
-        ? await loadPinnedRender(scene, renderUrl, render, options.signal)
+        ? await loadPinnedRender(scene, renderUrl, render, options.signal, packed?.sourceSha256)
         : await load(renderUrl, scene);
       if (disposed || scene.isDisposed || options.signal?.aborted) {
         container.dispose();
@@ -134,7 +156,6 @@ export async function loadCadBuildings(
         };
         mesh.computeWorldMatrix(true);
       }
-      const visibilitySite = asset.id === "b06" ? asset.site : undefined;
       for (const material of container.materials) {
         material.metadata = {
           ...material.metadata,
@@ -143,18 +164,19 @@ export async function loadCadBuildings(
           sourceGlbSha256: asset.glbSha256,
           renderGlbSha256: render?.sha256 ?? asset.glbSha256,
         };
-        if (visibilitySite) configureCadWindowGlass(material);
+        configureCadWindowGlass(material);
       }
       const definitions = asset.model?.interactiveDoors ?? [];
-      const zones = visibilitySite ? cadEntryZones(visibilitySite, definitions) : [];
+      const zones = asset.site ? cadEntryZones(asset.site, definitions) : [];
       let renderer: ReturnType<typeof createCadDoorRenderer> | undefined;
       if (definitions.length) {
         renderer = createCadDoorRenderer(scene, pivot, meshes, definitions,
-          visibilitySite ? door => cadDoorVisibilityGroup(zones, door) : undefined);
+          asset.site ? door => cadDoorVisibilityGroup(zones, door) : undefined);
         doors.push(renderer);
       }
-      if (visibilitySite)
-        interiors.push(createCadInteriorVisibility(pivot, meshes, visibilitySite, asset.placement, zones, renderer?.meshes ?? []));
+      if (asset.site)
+        interiors.push(createCadInteriorVisibility(pivot, meshes, asset.site, asset.placement, zones, renderer?.meshes ?? []));
+      if (packed) packedRanges.push(registerPackedCadSources(scene, meshes));
       assertActive();
       stats.buildings++;
       stats.meshes += meshes.length;

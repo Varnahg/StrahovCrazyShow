@@ -102,6 +102,33 @@ test("records the material Babylon resolves before readiness and the preBind tim
   }
 });
 
+test("forwards the submitted index count while idle and throughout a captured draw phase", () => {
+  const { scene, now, dispose } = fixture();
+  const mesh = MeshBuilder.CreateBox("asphalt range", {}, scene);
+  const sub = mesh.subMeshes[0];
+  const original = Mesh.prototype.render;
+  const counts: (number | undefined)[] = [];
+  Mesh.prototype.render = function (_sub, _alpha, _replacement, count) {
+    counts.push(count);
+    return this;
+  };
+  const profile = new DenseMeshDrawProfile(scene, now);
+  try {
+    mesh.render(sub, false, undefined, 12);
+    profile.beginFrame(0);
+    scene.onBeforeDrawPhaseObservable.notifyObservers(scene);
+    mesh.render(sub, false, undefined, 24);
+    mesh.render(sub, false);
+    scene.onAfterDrawPhaseObservable.notifyObservers(scene);
+    assert.equal(profile.endFrame().meshCalls, 2);
+    assert.deepEqual(counts, [12, 24, undefined]);
+  } finally {
+    profile.dispose();
+    Mesh.prototype.render = original;
+    dispose();
+  }
+});
+
 test("retains one previous frame and reports nested calls, exceptions and full buffers explicitly", () => {
   const { scene, at, now, dispose } = fixture();
   const a = MeshBuilder.CreateBox("outer", {}, scene);

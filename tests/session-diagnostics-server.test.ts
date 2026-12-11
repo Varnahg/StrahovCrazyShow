@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { Readable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { SessionDiagnostics } from "../client/session-diagnostics";
 import {
   createSessionDiagnosticsHandler,
   readDiagnosticsSource,
@@ -206,6 +207,208 @@ test("errors and any avatar count are retained, while user content is projected 
   assert.ok(!text.includes("private nick"));
   assert.ok(!text.includes("secret"));
   assert.deepEqual(rows[1].records[0].data.frameMs, [16, 17, 150]);
+});
+
+test("the normal recorder sends both hitch stages through the real loopback collector to JSONL", async (t) => {
+  const f = await fixture(t),
+    id = randomUUID();
+  let now = 1000;
+  const recorder = new SessionDiagnostics({
+    hostname: "localhost",
+    now: () => now,
+    wallNow: () => 1700000000000 + now,
+    makeSessionId: () => id,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    fetch: (input, init) =>
+      fetch(new URL(String(input), f.base), {
+        ...init,
+        headers: {
+          ...Object.fromEntries(new Headers(init?.headers)),
+          Origin: f.base,
+          Referer: f.base + "/",
+        },
+      }),
+  });
+  recorder.start();
+  await recorder.flush();
+  for (let i = 0; i < 101; i++) recorder.event("storm", { i });
+  const common = {
+    schema: 1,
+    rendererId: 3,
+    sourceEngineFrameId: 41,
+    nextEngineFrameId: 42,
+    intervalStartMs: 1000,
+    intervalEndMs: 1315,
+    intervalMs: 315,
+    afterGameMs: 286,
+    afterEngineMs: 280,
+    outsideRafMs: 279,
+    previous: {
+      rafStartMs: 998,
+      rafEndMs: 1035,
+      engineBeginMs: 999,
+      engineEndMs: 1034,
+      gameStartMs: 1000,
+      gameEndMs: 1029,
+      gameState: "running",
+    },
+    next: { rafStartMs: 1314, engineBeginMs: 1315, gameStartMs: 1315, gameState: "running" },
+  };
+  recorder.event("hitch-engine", {
+    ...common,
+    stage: "detected",
+    reportedAtMs: 1315,
+    gpu: {
+      status: "pending",
+      reason: "awaiting-readback",
+      submitIds: null,
+      receivedPasses: 0,
+      passes: [],
+    },
+  });
+  now += 200;
+  recorder.event("hitch-engine", {
+    ...common,
+    stage: "gpu-update",
+    reportedAtMs: 1405,
+    gpu: {
+      status: "ready",
+      reason: "ordered-readback",
+      epoch: 2,
+      submitIds: [50],
+      hostSubmittedAtMs: [1029.125],
+      receivedPasses: 2,
+      expectedPasses: 2,
+      droppedPasses: 0,
+      validPairs: 2,
+      coverageComplete: true,
+      passSumMs: 0,
+      passSpanMs: 0,
+      pairs: [
+        { submitId: 50, passIndex: 0, scope: "main", status: "equal",
+          beginNs: "18446744073709551614", endNs: "18446744073709551614", mapDeliveryMs: 52.125 },
+        { submitId: 50, passIndex: null, scope: "frame", status: "positive",
+          beginNs: "18446744073702251615", endNs: "18446744073709551615" },
+      ],
+      passes: [
+        { submitId: 50, scope: "main", passIndex: 0, durationMs: 0, mapDeliveryMs: 90 },
+        { submitId: 50, scope: "frame", passIndex: null, durationMs: 7.3, mapDeliveryMs: null },
+      ],
+    },
+  });
+  await recorder.flush();
+  recorder.dispose();
+  await recorder.flush();
+  const text = await readFile(join(f.directory, id + ".jsonl"), "utf8");
+  const rows = text
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .flatMap((row) => row.records ?? [])
+    .filter((r) => r.kind === "hitch-engine");
+  assert.equal(rows.length, 2);
+  const [a, b] = rows.map((r) => r.data);
+  assert.deepEqual(a.previous, common.previous);
+  assert.deepEqual(a.next, common.next);
+  assert.equal(a.gpu.receivedPasses, 0);
+  assert.equal(a.gpu.expectedPasses, null);
+  assert.equal(a.gpu.submitIds, null);
+  assert.equal(b.rendererId, 3);
+  assert.equal(b.sourceEngineFrameId, 41);
+  assert.equal(b.nextEngineFrameId, 42);
+  assert.equal(b.gpu.reason, "ordered-readback");
+  assert.deepEqual(b.gpu.submitIds, [50]);
+  assert.deepEqual(b.gpu.hostSubmittedAtMs, [1029.125]);
+  assert.equal(b.gpu.pairs[0].status, "equal");
+  assert.equal(b.gpu.pairs[0].beginNs, "18446744073709551614");
+  assert.equal(b.gpu.pairs[0].mapDeliveryMs, 52.125);
+  assert.equal(b.gpu.pairs[1].endNs, "18446744073709551615");
+  assert.equal(b.gpu.validPairs, 2);
+  assert.equal(b.gpu.coverageComplete, true);
+  assert.equal(b.gpu.passSpanMs, 0);
+  assert.equal(b.gpu.passSumMs, 0);
+  assert.ok(!("pairs" in a.gpu));
+  assert.deepEqual(b.gpu.passes, [
+    { submitId: 50, passIndex: 0, scope: "main", durationMs: 0, mapDeliveryMs: 90 },
+    { submitId: 50, passIndex: null, scope: "frame", durationMs: 7.3, mapDeliveryMs: null },
+  ]);
+});
+
+test("the server independently strips free-text attribution and projects hostile hitch fields before disk", async (t) => {
+  const f = await fixture(t),
+    id = randomUUID(),
+    privateText = "Private Person https://example.test/Private";
+  const response = await f.post({
+    schemaVersion: 1,
+    sessionId: id,
+    batchId: 0,
+    records: [
+      {
+        seq: 0,
+        atMs: 10,
+        kind: "long-animation-frame",
+        data: {
+          startTime: 0,
+          duration: 55,
+          source: privateText,
+          scripts: [
+            {
+              source: privateText,
+              function: privateText,
+              invoker: privateText,
+              invokerType: privateText,
+              startTime: 0,
+              duration: 7.5,
+              executionStart: 0,
+            },
+          ],
+        },
+      },
+      {
+        seq: 1,
+        atMs: 11,
+        kind: "hitch-engine",
+        data: {
+          stage: "detected",
+          rendererId: 0,
+          source: privateText,
+          previous: { gameState: privateText },
+          gpu: {
+            status: "partial",
+            reason: privateText,
+            coverageComplete: true,
+            pairs: Array.from({ length: 19 }, () => ({
+              status: privateText, beginNs: "18446744073709551616", endNs: privateText, extra: privateText,
+            })),
+            passes: Array.from({ length: 20 }, () => ({
+              scope: "rtt",
+              label: privateText,
+              durationMs: 0,
+            })),
+          },
+        },
+      },
+    ],
+  });
+  assert.equal(response.status, 201);
+  const text = await readFile(join(f.directory, id + ".jsonl"), "utf8");
+  assert.doesNotMatch(text, /Private|example\.test/);
+  const [loaf, engine] = text
+    .trim()
+    .split("\n")
+    .map((x) => JSON.parse(x))
+    .flatMap((row) => row.records ?? []);
+  assert.equal(loaf.data.scripts[0].endTime, 7.5);
+  assert.equal(engine.data.gpu.pairs.length, 16);
+  assert.equal(engine.data.gpu.coverageComplete, false);
+  assert.deepEqual(engine.data.gpu.pairs[0], {
+    submitId: null, passIndex: null, scope: null, status: null, beginNs: null, endNs: null, mapDeliveryMs: null,
+  });
+  assert.equal(loaf.data.scripts[0].invokerType, null);
+  assert.equal(engine.data.previous.gameState, null);
+  assert.equal(engine.data.gpu.reason, null);
+  assert.equal(engine.data.gpu.passes.length, 16);
 });
 
 test("uppercase UUIDs use the same canonical local session file", async (t) => {

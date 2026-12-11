@@ -116,6 +116,73 @@ function fixture(overrides: Partial<LightPreparationOptions> = {}) {
   };
 }
 
+test("cooperative checks complete at 1 Hz without drawing between frames or extending the deadline", async () => {
+  async function run(cooperative: boolean) {
+    const mesh = { isDisposed: () => false, isEnabled: () => true, isVisible: true, isReady: () => true };
+    let task: (() => void) | undefined, inFrame = false, draws = 0;
+    const f = fixture({
+      timeoutMs: 60_000,
+      batchSize: 128,
+      meshes: () => Array.from({ length: 850 }, () => mesh),
+      render() { assert.ok(inFrame, "only the engine loop may draw"); draws++; },
+      scheduleChecks: cooperative ? callback => {
+        assert.equal(task, undefined, "only one queued check task");
+        task = callback;
+        return () => { if (task === callback) task = undefined; };
+      } : undefined,
+    });
+    const pending = f.start();
+    let betweenFramesMs = 0;
+    for (let frame = 0; frame < 61 && f.state().loop; frame++) {
+      f.jump(999 - betweenFramesMs);
+      inFrame = true;
+      f.tick();
+      inFrame = false;
+      betweenFramesMs = 0;
+      for (let batch = 0; task && batch < 20; batch++) {
+        const runCheck = task;
+        task = undefined;
+        f.jump(4);
+        betweenFramesMs += 4;
+        runCheck();
+      }
+      assert.equal(task, undefined);
+    }
+    return { result: await pending, draws };
+  }
+
+  const baseline = await run(false);
+  assert.equal(baseline.result.status, "timeout");
+  const candidate = await run(true);
+  assert.equal(candidate.result.status, "complete");
+  assert.ok(candidate.result.activeElapsedMs < 60_000);
+  assert.equal(candidate.result.stages.length, 9);
+  assert.equal(candidate.draws, 27);
+  assert.ok(candidate.result.stages.every(stage => stage.lastState?.readyRenders === 2));
+});
+
+test("queued checks ignore stale mesh revisions and are cancelled with the scene", async () => {
+  let task: (() => void) | undefined;
+  const f = fixture({ scheduleChecks(callback) {
+    task = callback;
+    return () => { if (task === callback) task = undefined; };
+  } });
+  const pending = f.start();
+  f.tick();
+  assert.ok(task);
+  f.settings(1);
+  const stale = task;
+  task = undefined;
+  stale();
+  assert.equal(f.state().checks, 0);
+  f.tick();
+  assert.ok(task);
+  f.dispose();
+  assert.equal(task, undefined);
+  assert.equal((await pending).status, "disposed");
+  assert.equal(f.state().checks, 0);
+});
+
 test("bounded batches and exactly one owned loop prepare the finite light counts with actual ready draws", async () => {
   const f = fixture();
   const pending = f.start();

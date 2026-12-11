@@ -25,6 +25,8 @@ import {
 import rawMap from "../shared/data/map.json";
 import { surfaceTexturePlan } from "./surface-pack";
 import { chunkStaticMesh } from "./static-submesh-chunks";
+import { enableStaticOpaqueRanges } from "./static-opaque-ranges";
+import { registerDrapedGround } from "./draped-ground-order";
 const buildingMasks = rawMap.buildings.map((building) => ({
   outer: building.points as GroundPoint[],
   holes: [],
@@ -41,8 +43,8 @@ export type StreetBuildContext = {
   lights: PointLight[];
 };
 
-type StreetSurfaceGroup = {
-  material: StreetMaterial;
+type MappedStreetSurface = {
+  material: StreetMaterial | "soil";
   polygons: StreetPolygon[];
 };
 export type StreetTransitionSegment = {
@@ -55,7 +57,7 @@ export type StreetTransitionSegment = {
  * from a shared edge between two differently surfaced, source-backed polygons.
  * A local spatial index bounds startup work; this never runs in the frame loop. */
 export function streetTransitionSegments(
-  surfaces: StreetSurfaceGroup[] = STREET_SURFACES,
+  surfaces = STREET_SURFACES,
 ) {
   const order: Record<StreetMaterial, number> = {
     asphalt: 0,
@@ -523,10 +525,7 @@ export function isSourceDirtPolygon(polygon: StreetPolygon) {
 
 /** Material grouping only: retain every original polygon object/coordinate. */
 export function sourceStreetSurfaceGroups() {
-  return STREET_SURFACES.flatMap<{
-    material: StreetMaterial | "soil";
-    polygons: StreetPolygon[];
-  }>((surface) => {
+  return STREET_SURFACES.flatMap<MappedStreetSurface>((surface) => {
     if (surface.material !== "gravel") return [surface];
     const dirt: StreetPolygon[] = [],
       ordinary: StreetPolygon[] = [];
@@ -539,6 +538,27 @@ export function sourceStreetSurfaceGroups() {
   });
 }
 
+export function buildMappedStreetSurface(context: StreetBuildContext, surface: MappedStreetSurface): Mesh {
+  const mesh = new Mesh(`mapped-surfaces:${surface.material}`, context.scene);
+  streetVertexData(surface.polygons).applyToMesh(mesh);
+  mesh.material = surfaceMaterial(context, surface.material);
+  mesh.metadata = {
+    source: "OpenStreetMap",
+    kind: "joined-pavement",
+    material: surface.material,
+    terrainDraped: true,
+    depthCaster: false,
+    shadowCaster: false,
+    sourceSha256: STREETS.sourceSha256,
+  };
+  mesh.isPickable = false;
+  mesh.freezeWorldMatrix();
+  chunkStaticMesh(mesh);
+  enableStaticOpaqueRanges(mesh);
+  if (surface.material === "asphalt") registerDrapedGround(mesh, "asphalt");
+  return mesh;
+}
+
 /** Replace the legacy segment-box road loop AND regularly spaced lamp loop.
  * Ground/landcover and buildings are built by the caller. The 18 mm offset is
  * solely a depth separation above the common DMR5G terrain surface.
@@ -547,22 +567,7 @@ export function buildStreets(context: StreetBuildContext) {
   const meshes: Mesh[] = [];
   for (const surface of sourceStreetSurfaceGroups()) {
     if (!surface.polygons.length) continue;
-    const mesh = new Mesh(`mapped-surfaces:${surface.material}`, context.scene);
-    streetVertexData(surface.polygons).applyToMesh(mesh);
-    mesh.material = surfaceMaterial(context, surface.material);
-    mesh.metadata = {
-      source: "OpenStreetMap",
-      kind: "joined-pavement",
-      material: surface.material,
-      terrainDraped: true,
-      depthCaster: false,
-      shadowCaster: false,
-      sourceSha256: STREETS.sourceSha256,
-    };
-    mesh.isPickable = false;
-    mesh.freezeWorldMatrix();
-    chunkStaticMesh(mesh);
-    meshes.push(mesh);
+    meshes.push(buildMappedStreetSurface(context, surface));
   }
   const transitions = (cachedMaterialTransitions ??=
     streetTransitionSegments());

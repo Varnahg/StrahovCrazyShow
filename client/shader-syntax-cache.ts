@@ -15,7 +15,10 @@ export type ShaderSyntaxCacheLease = {
 };
 /** Inject the pinned native factory; this module can be tested before its installation. */
 export type ShaderSyntaxCacheFactory = (processor: IShaderProcessor, options?: ShaderSyntaxCacheOptions) => ShaderSyntaxCacheLease;
-export type ShaderSyntaxCacheControlOptions = ShaderSyntaxCacheOptions & { createCache: ShaderSyntaxCacheFactory };
+export type ShaderSyntaxCacheControlOptions = ShaderSyntaxCacheOptions & {
+  createCache: ShaderSyntaxCacheFactory;
+  allowWebGL2?: boolean;
+};
 type Host = Record<string, any>;
 type Method = (this: any, ...args: any[]) => any;
 type Reason = "running" | "webgl" | "unsupported" | "ownership-conflict" | "factory-error" | "observer-error" |
@@ -65,6 +68,8 @@ export class ShaderSyntaxCache {
   private engine?: Host;
   private processor?: object;
   private device?: unknown;
+  private readonly processorKey: "_shaderProcessorWGSL" | "_shaderProcessor";
+  private readonly deviceKey: "_device" | "_gl";
   private lease?: ShaderSyntaxCacheLease;
   private detach: (() => void)[] = [];
   private disposed = false;
@@ -81,19 +86,24 @@ export class ShaderSyntaxCache {
   constructor(engine: object, options: ShaderSyntaxCacheControlOptions) {
     this.requestedEnabled = options.enabled === true;
     const host = engine as Host;
+    const webGPU = host.isWebGPU === true;
+    this.processorKey = webGPU ? "_shaderProcessorWGSL" : "_shaderProcessor";
+    this.deviceKey = webGPU ? "_device" : "_gl";
     try {
-      if (host.isWebGPU !== true) { this.inert = true; this.reason = "webgl"; return; }
+      if (!webGPU && !(options.allowWebGL2 && host.webGLVersion === 2)) {
+        this.inert = true; this.reason = "webgl"; return;
+      }
       // Without an acquired lease we cannot assert that another owner is off.
       this.activityKnown = false;
       if (host.isDisposed === true || host._isDisposed === true) { this.disposed = true; this.reason = "engine-disposed"; return; }
       if (host._contextWasLost === true) { this.disposed = true; this.reason = "device-lost"; return; }
       if (engineOwners.has(host)) { this.reason = "ownership-conflict"; return; }
       const get = nativeGetter(host);
-      // Babylon 9.30: WGSL enum=1, and the engine returns its own processor.
-      const processor = get?.call(host, 1);
-      if (!get || !processor || typeof processor !== "object" || processor !== host._shaderProcessorWGSL || typeof options.createCache !== "function") return;
+      // Babylon 9.30 selects GLSL=0 or WGSL=1 for its engine-owned processor.
+      const processor = get?.call(host, webGPU ? 1 : 0);
+      if (!get || !processor || typeof processor !== "object" || processor !== host[this.processorKey] || typeof options.createCache !== "function") return;
       if (processorOwners.has(processor)) { this.reason = "ownership-conflict"; return; }
-      this.engine = host; this.processor = processor; this.device = host._device;
+      this.engine = host; this.processor = processor; this.device = host[this.deviceKey];
       engineOwners.set(host, this); processorOwners.set(processor, this);
       // Install cleanup before acquiring native ownership. Partial setup rolls back.
       this.observe(host.onDisposeObservable, () => this.retire("engine-disposed"));
@@ -146,8 +156,8 @@ export class ShaderSyntaxCache {
       const engine = this.engine;
       if (engine.isDisposed === true || engine._isDisposed === true) this.retire("engine-disposed");
       else if (engine._contextWasLost === true) this.retire("device-lost");
-      else if (engine._device !== this.device) this.retire("device-replaced");
-      else if (engine._shaderProcessorWGSL !== this.processor) this.retire("processor-replaced");
+      else if (engine[this.deviceKey] !== this.device) this.retire("device-replaced");
+      else if (engine[this.processorKey] !== this.processor) this.retire("processor-replaced");
     } catch {
       this.errors.observer = bump(this.errors.observer); this.retire("observer-error");
     }

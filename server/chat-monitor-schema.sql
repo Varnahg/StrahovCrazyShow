@@ -14,6 +14,10 @@ CREATE INDEX IF NOT EXISTS chat_monitor_conversations_first_seen
 CREATE INDEX IF NOT EXISTS chat_monitor_conversations_expiry
   ON chat_monitor.conversations (expires_at);
 
+ALTER TABLE chat_monitor.conversations
+  ADD COLUMN IF NOT EXISTS consented_at timestamptz(3),
+  ADD COLUMN IF NOT EXISTS consent_version integer;
+
 CREATE TABLE IF NOT EXISTS chat_monitor.exchanges (
   conversation_id uuid NOT NULL REFERENCES chat_monitor.conversations(id) ON DELETE CASCADE,
   request_seq bigint NOT NULL CHECK (request_seq BETWEEN 1 AND 9007199254740991),

@@ -1,5 +1,6 @@
 import type { Input, Vec3 } from "./types";
 import type { VehicleState } from "./vehicle";
+import type { AuthorityTrace } from "./authority-trace";
 import type {
   AuthorityNetworkDiagnostics,
   InputQueueDiagnostics,
@@ -42,6 +43,8 @@ export type ActorState = {
   vehicleState?: VehicleState;
 };
 export type Authority = {
+  /** Negotiated owner flow control: highest issued ordinary tick consumed with this delivery. */
+  ownerProgressTick?: number;
   /** UTC instant used by the represented simulation tick. */
   time: number;
   tick: number;
@@ -57,9 +60,18 @@ export type Authority = {
   /** Own-session diagnostics are optional; the epoch/time frontier is required. */
   resyncReason?: ResyncReason;
   network?: AuthorityNetworkDiagnostics;
+  /** Optional correlation marker from the isolated diagnostic server. */
+  trace?: AuthorityTrace;
   /** Only the reply to an explicit respawn request, never a generic resync. */
   respawn?: true;
 };
+/** Echo only a negotiated watermark that belongs to this validated authority. */
+export function ownerAuthorityProgress(packet: Authority) {
+  const tick = packet.ownerProgressTick;
+  return typeof tick === "number" && Number.isSafeInteger(tick) && tick >= 0 && tick <= packet.tick
+    ? { inputEpoch: packet.inputEpoch, tick } : undefined;
+}
+
 export type MotionPacket = {
   time: number;
   tick: number;

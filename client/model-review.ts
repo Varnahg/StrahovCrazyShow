@@ -28,7 +28,7 @@ export function captureModelReview(scene: Scene) {
           null,
         enabled: mesh.isEnabled(),
         visible: mesh.isVisible,
-        triangles: mesh.getTotalIndices() / 3,
+        triangles: (mesh.metadata?.staticPackedRange?.indexCount ?? mesh.metadata?.cadPackedRange?.indexCount ?? mesh.getTotalIndices()) / 3,
         worldBounds: {
           min: box.minimumWorld.asArray(),
           max: box.maximumWorld.asArray(),

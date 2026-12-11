@@ -203,10 +203,10 @@ export class DenseMeshDrawProfile {
     this.meshHook = installHook(
       Mesh.prototype,
       "render",
-      function (this: Mesh, subMesh, alpha, replacement) {
+      function (this: Mesh, subMesh, alpha, replacement, submittedIndexCount) {
         const frame = profile.frame;
         if (!frame || !profile.inPhase() || this.getScene() !== scene) {
-          return originalRender.call(this, subMesh, alpha, replacement);
+          return originalRender.call(this, subMesh, alpha, replacement, submittedIndexCount);
         }
         return profile.renderMesh(
           frame,
@@ -215,6 +215,7 @@ export class DenseMeshDrawProfile {
           subMesh,
           alpha,
           replacement,
+          submittedIndexCount,
         );
       },
     );
@@ -377,6 +378,7 @@ export class DenseMeshDrawProfile {
     subMesh: SubMesh,
     alpha: boolean,
     replacement: Parameters<Mesh["render"]>[2],
+    submittedIndexCount: number | undefined,
   ) {
     const parent = this.currentIndex;
     const parentSubMesh = this.currentSubMesh;
@@ -400,7 +402,7 @@ export class DenseMeshDrawProfile {
     this.currentSubMesh = subMesh;
     let failed = true;
     try {
-      const result = original.call(mesh, subMesh, alpha, replacement);
+      const result = original.call(mesh, subMesh, alpha, replacement, submittedIndexCount);
       failed = false;
       return result;
     } finally {

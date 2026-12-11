@@ -1,4 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { authorityTraceFields, isWireTraceId, wireNow } from "../shared/authority-trace";
+import { createWireTraceWriter, observeServerWire } from "./wire-trace";
 import { Server, Room, matchMaker, ServerError, ErrorCode, ClientState, type AuthContext, type Client } from "@colyseus/core";
 import { WebSocketClient, WebSocketTransport } from "@colyseus/ws-transport";
 import {
@@ -48,6 +50,7 @@ import {
   readServerConfig,
 } from "./runtime";
 import { respawnServerPlayer, synchronizePlayer } from "./respawn";
+import { OwnerAuthorityWindow } from "./authority-flow";
 import { MotionEncoder } from "../shared/motion-codec";
 import {
   TimelineInputQueue,
@@ -87,7 +90,12 @@ if (gateway) {
   }
 }
 const accounts = gateway?.database;
+const authorityTraceRun = process.env.STRAHOV_AUTHORITY_TRACE === "1" &&
   ["127.0.0.1", "::1"].includes(config.host) ? randomBytes(8).toString("hex") : undefined;
+let authorityTraceSequence = 0;
+const wireTrace = authorityTraceRun && process.env.STRAHOV_WIRE_TRACE_FILE
+  ? createWireTraceWriter(process.env.STRAHOV_WIRE_TRACE_FILE, "server") : undefined;
+let wireConnection = 0;
 const staticClient = config.staticDir
   ? await createStaticClientHandler(config.staticDir)
   : undefined;
@@ -162,21 +170,40 @@ class StrahovRoom extends Room {
       },
     );
     const receiveInputs = (c: Client, raws: unknown[]) => {
+      const marker = wireTrace && raws[0] && typeof raws[0] === "object" && "wireTraceId" in raws[0]
+        ? raws[0].wireTraceId : undefined;
+      const traceId = isWireTraceId(marker) && marker.startsWith("stx-i-") ? marker : undefined;
       if (!store.rate(c.auth.id, "input-packet", 90, 1000)) {
         production?.inputRateDrop();
+        if (traceId) wireTrace?.record("server-input-rate-drop", { traceId });
         return;
       }
       const queue = this.inputQueues.get(c.auth.id);
       if (!queue) return;
       const receivedAt = performance.now();
+      if (traceId) wireTrace?.record("server-input-batch-received", {
+        traceId, tick: this.simulationClock.tick, count: raws.length,
+      }, performance.timeOrigin + receivedAt);
       // V11 rejects expired/malformed/foreign-epoch commands. A hole is a
       // neutral future tick, never a reason to replay old time or reset a peer.
       for (const raw of raws.slice(0, 8)) {
         const result = queue.push(raw, receivedAt);
         production?.input(result);
+        if (traceId) {
+          const input = raw && typeof raw === "object" ? raw as { inputEpoch?: unknown; seq?: unknown } : undefined;
+          wireTrace?.record("server-input-queued", {
+            traceId, tick: this.simulationClock.tick, result,
+            inputEpoch: Number.isSafeInteger(input?.inputEpoch) ? input?.inputEpoch : undefined,
+            inputSeq: Number.isSafeInteger(input?.seq) ? input?.seq : undefined,
+            queueDepth: queue.diagnostics(receivedAt).depth,
+          });
+        }
       }
     };
     this.onGameMessage("input", (c, raw) => receiveInputs(c, [raw]));
+    this.onGameMessage("authorityProgress", (c, raw: unknown) => {
+      if (this.connections.get(c.auth.id) === c) c.userData?.ownerAuthorityWindow?.acknowledge(raw);
+    });
     this.onGameMessage("inputs", (c, raw) => {
       if (Array.isArray(raw)) receiveInputs(c, raw);
     });
@@ -185,6 +212,7 @@ class StrahovRoom extends Room {
     });
     const recoverInputEpoch = (c: Client, raw: unknown, rateKey: string) => {
       const queue = this.inputQueues.get(c.auth.id);
+      wireTrace?.record("server-recovery-request", { action: rateKey, tick: this.simulationClock.tick, inputEpoch: queue?.frontier().inputEpoch });
       if (
         this.connections.get(c.auth.id) !== c ||
         !queue ||
@@ -378,6 +406,8 @@ class StrahovRoom extends Room {
         // Send immediately, even if the next motion tick has not occurred.
         this.sendDoorSnapshot(c);
         c.send("authoritative", recovery.authority);
+        c.userData?.ownerAuthorityWindow?.sent("barrier", recovery.authority.inputEpoch, recovery.authority.tick,
+          recovery.authority.doorWorldEpoch, recovery.authority.doorRevision);
         production?.authority("respawn");
         if (recovery.carRecovered)
           this.broadcast("car", {
@@ -426,11 +456,14 @@ class StrahovRoom extends Room {
         (dt, tick, time) => {
           for (const [id, a] of this.sim.actors) {
             const queue = this.inputQueues.get(id)!,
-              input = queue.consume(tick, {
+              step = queue.consume(tick, {
                 vehicle: a.vehicle,
                 yaw: a.yaw,
-              }).input;
-            a.step(input, dt);
+              });
+            if (wireTrace) wireTrace.record("server-input-consumed", {
+              tick, inputEpoch: step.input.inputEpoch, inputSeq: step.input.seq, source: step.source,
+            });
+            a.step(step.input, dt);
             store.players.get(id)!.ack = queue.ack;
           }
           this.doorInteractions.flush(tick, now);
@@ -463,8 +496,13 @@ class StrahovRoom extends Room {
       this.motionAccumulator += elapsed;
       if (this.motionAccumulator >= 1 / 20) {
         this.motionAccumulator %= 1 / 20;
+        wireTrace?.record("server-simulation-sample", {
+          tick: this.simulationClock.tick, elapsedMs: elapsed * 1000, steps: result.steps,
+          droppedMs: result.dropped * 1000, cpuMs: performance.now() - now,
+        });
         if (this.clients.length) {
           production?.motionBroadcast(this.clients.length);
+          wireTrace?.record("server-motion-broadcast", { tick: this.simulationClock.tick, connections: this.clients.length });
           this.broadcast(
             "motion",
             this.motionEncoder.encode(this.captureMotion()),
@@ -578,12 +616,16 @@ class StrahovRoom extends Room {
       production?.gameAuthorization("authorization", outcome, performance.now() - started);
     }
   }
-  onJoin(client: Client) {
+  onJoin(client: Client, options?: { authorityFlow?: unknown }) {
     const login: Login | undefined = client.auth?.login;
     const account: Account | undefined = client.auth.account;
     if (login && !gateway?.live(login))
       throw new Error("login-required");
     if (this.connections.has(client.auth.id)) throw new Error("account-already-playing");
+    if (options?.authorityFlow === 1) {
+      client.userData = { ...client.userData, ownerAuthorityWindow: new OwnerAuthorityWindow() };
+    }
+    if (wireTrace) observeServerWire(client as unknown as Parameters<typeof observeServerWire>[0], ++wireConnection, wireTrace);
     const s = client.auth,
       n = this.clients.length - 1;
     this.connections.set(s.id, client);
@@ -833,20 +875,43 @@ class StrahovRoom extends Room {
     const actor = this.sim.actors.get(c.auth.id),
       queue = this.inputQueues.get(c.auth.id);
     if (!actor || !queue) return;
+    const frontier = queue.frontier(), world = this.doorInteractions.identity.worldEpoch, revision = this.doorInteractions.revision;
+    const flow: OwnerAuthorityWindow | undefined = c.userData?.ownerAuthorityWindow;
+    const kind = flow?.classify(frontier.inputEpoch, frontier.tick, world, revision, resync);
+    if (kind === "skip") return;
     // Join already sends its complete snapshot before welcome.
     if (resync && resyncReason !== "join") this.sendDoorSnapshot(c);
     const authority: Authority = {
-      ...queue.frontier(),
+      ...frontier,
       time: this.simulationClock.time,
       state: actor.capture(),
       resync,
       network: this.captureNetworkDiagnostics(queue),
-      doorRevision: this.doorInteractions.revision,
-      doorWorldEpoch: this.doorInteractions.identity.worldEpoch,
+      doorRevision: revision,
+      doorWorldEpoch: world,
     };
+    if (flow && kind) {
+      const progress = flow.receipt(kind, frontier.inputEpoch, frontier.tick);
+      if (progress !== undefined) authority.ownerProgressTick = progress;
+    }
     if (resyncReason) authority.resyncReason = resyncReason;
+    if (authorityTraceRun) authority.trace = {
+      id: wireTrace ? "stx-a-" + authorityTraceRun + "-" + ++authorityTraceSequence + "~"
+        : authorityTraceRun + ":" + ++authorityTraceSequence,
+      sentAtMs: wireNow(),
+    };
+    if (authority.trace && wireTrace) wireTrace.record("authority-trace-send", {
+      ...authorityTraceFields(authority), simulationAtMs: authority.time,
+      inputQueueDepth: authority.network?.queue.depth, ack: authority.ack,
+    }, authority.trace.sentAtMs);
     c.send("authoritative", authority);
+    if (flow && kind) flow.sent(kind, frontier.inputEpoch, frontier.tick, world, revision);
     production?.authority(resyncReason);
+    if (authority.trace && wireTrace) wireTrace.record("server-colyseus-send-returned", authorityTraceFields(authority));
+    else if (authority.trace) console.log(JSON.stringify({
+      kind: "authority-trace-send", ...authorityTraceFields(authority),
+      sendReturnedAtMs: performance.timeOrigin + performance.now(), simulationAtMs: authority.time,
+    }));
   }
   private sendDoorSnapshot(c: Client) {
     if (
@@ -860,7 +925,12 @@ class StrahovRoom extends Room {
     );
   }
   private resetInputEpoch(id: string, queue: TimelineInputQueue) {
+    const before = wireTrace ? queue.diagnostics() : undefined;
     queue.reset(++this.nextInputEpoch, this.simulationClock.tick);
+    if (before) wireTrace?.record("server-input-epoch-reset", {
+      tick: this.simulationClock.tick, previousEpoch: before.inputEpoch,
+      inputEpoch: this.nextInputEpoch, discardedPending: before.depth,
+    });
     const player = store.players.get(id);
     if (player) player.ack = 0;
   }
@@ -911,7 +981,10 @@ gateway?.onRevoke(hash => {
     if (client.auth.login?.hash === hash) activeRoom.kickClient(client.sessionId, 4401);
 });
 const listenHost = config.host;
-const sessionDiagnostics = createSessionDiagnosticsHandler({ listenHost });
+const sessionDiagnostics = createSessionDiagnosticsHandler({
+  listenHost,
+  directory: wireTrace ? process.env.STRAHOV_SESSION_DIAGNOSTICS_DIR : undefined,
+});
 const localBenchmarks = createLocalBenchmarkHandler({ listenHost });
 const chatMonitor = createOptionalChatMonitor(process.env, () => {
   console.warn("[AI] Invalid configuration; chat monitoring is disabled.");
@@ -1066,7 +1139,7 @@ const server = new Server({
   logger: production?.libraryLogger,
   greet: false,
   express: (app) => {
-    if (chatMonitor) app.use(chatMonitor.admin);
+    if (chatMonitor?.admin) app.use(chatMonitor.admin);
     app.use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
       if (req.url?.startsWith("/api/")) void handleApi(req, res);
       else next();

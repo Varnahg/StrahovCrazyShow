@@ -1,5 +1,6 @@
 import {
   CRAZY_TYPKA_MONITORING_NOTICE_VERSION,
+  CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION,
   isCrazyTypkaMonitoringNotice,
 } from "../shared/crazy-typka";
 import type { CrazyTypkaServiceOptions } from "./crazy-typka";
@@ -27,7 +28,10 @@ export function createOptionalChatMonitor(
 ) {
   const {
     CHAT_MONITOR_CAPTURE: capture,
+    CHAT_MONITOR_MODE: mode,
     CHAT_MONITOR_DATABASE_URL: databaseUrl,
+    CHAT_MONITOR_CONTROLLER: controller,
+    CHAT_MONITOR_CONTACT_EMAIL: contactEmail,
     CHAT_MONITOR_ORIGIN: publicOrigin,
     CHAT_MONITOR_GITHUB_CLIENT_ID: clientId,
     CHAT_MONITOR_GITHUB_CLIENT_SECRET: clientSecret,
@@ -36,7 +40,10 @@ export function createOptionalChatMonitor(
   } = env;
   if (
     (capture === undefined || capture === "0") &&
+    !mode &&
     !databaseUrl &&
+    !controller &&
+    !contactEmail &&
     !publicOrigin &&
     !clientId &&
     !clientSecret &&
@@ -49,22 +56,48 @@ export function createOptionalChatMonitor(
   try {
     if (
       (capture !== undefined && capture !== "0" && capture !== "1") ||
-      !databaseUrl ||
-      !publicOrigin ||
-      !clientId ||
-      !clientSecret ||
-      !githubIds
+      !databaseUrl
     )
       throw new Error("Incomplete monitor configuration");
-    const origin = new URL(publicOrigin);
-    if (publicOrigin !== origin.origin || origin.protocol !== "https:")
-      throw new Error("Invalid monitor origin");
     const database = databaseName(databaseUrl);
     if (
       env.RAG_DATABASE_URL &&
       database === databaseName(env.RAG_DATABASE_URL)
     )
       throw new Error("Chat monitor requires a database separate from RAG");
+
+    if (mode === "database") {
+      if (publicOrigin || clientId || clientSecret || githubIds || privacyUrl)
+        throw new Error("Database monitor does not use web administration");
+      const notice = {
+        noticeVersion: CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION,
+        controller,
+        contactEmail,
+      };
+      if (capture === "1" && !isCrazyTypkaMonitoringNotice(notice))
+        throw new Error("Capture requires a controller and contact");
+      const archive = createChatMonitorStore(databaseUrl, { requireConsent: true });
+      store = archive;
+      const monitoring: CrazyTypkaServiceOptions["monitoring"] =
+        capture === "1" && isCrazyTypkaMonitoringNotice(notice)
+          ? {
+              notice,
+              enqueue: archive.enqueue,
+              consent: {
+                register: archive.registerConsent,
+                withdraw: archive.withdrawConsent,
+              },
+            }
+          : undefined;
+      return { admin: undefined, monitoring, close: archive.close };
+    }
+
+    if (mode !== undefined || controller || contactEmail ||
+      !publicOrigin || !clientId || !clientSecret || !githubIds)
+      throw new Error("Incomplete monitor configuration");
+    const origin = new URL(publicOrigin);
+    if (publicOrigin !== origin.origin || origin.protocol !== "https:")
+      throw new Error("Invalid monitor origin");
     const ids = githubIds.split(",").map((id) => id.trim());
     const allowedGithubIds = ids.map(Number);
     if (
@@ -89,9 +122,9 @@ export function createOptionalChatMonitor(
     });
     const monitoring: CrazyTypkaServiceOptions["monitoring"] =
       capture === "1" && isCrazyTypkaMonitoringNotice(notice)
-        ? { notice, enqueue: (exchange) => archive.enqueue(exchange) }
+        ? { notice, enqueue: archive.enqueue }
         : undefined;
-    return { admin, monitoring, close: () => archive.close() };
+    return { admin, monitoring, close: archive.close };
   } catch {
     if (store) void store.close().catch(() => {});
     try {

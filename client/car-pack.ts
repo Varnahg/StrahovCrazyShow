@@ -8,7 +8,8 @@ import { Matrix, Quaternion } from "@babylonjs/core/Maths/math.vector";
 import { Color3 } from "@babylonjs/core/Maths/math.color";
 import { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial";
 import { ShaderLanguage } from "@babylonjs/core/Materials/shaderLanguage";
-import manifest from "../shared/data/assets/vehicles-manifest.json";
+import sourceManifest from "../shared/data/assets/vehicles-manifest.json";
+import geometryRelease from "../shared/data/assets/geometry-release-20261111.json";
 import { CarShadowProxyPack } from "./car-shadow-proxy";
 import { disableZeroWeightCarClearCoat } from "./car-material-budget";
 import {
@@ -17,6 +18,7 @@ import {
   installCarPaintInstances,
 } from "./car-paint-instances";
 
+const manifest = { ...sourceManifest, lods: geometryRelease.carLods };
 export const CAR_PACK_MANIFEST = manifest;
 export type CarLod = "near" | "medium" | "far";
 export type CarPackOptions = {
