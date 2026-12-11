@@ -8,8 +8,10 @@ import {
 } from "react";
 import {
   CRAZY_TYPKA_LIMITS,
+  CRAZY_TYPKA_MONITORING_NOTICE_VERSION,
   CRAZY_TYPKA_SPEAKER,
   CRAZY_TYPKA_STARTERS,
+  CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION,
   CURRENT_KNOWLEDGE_SCOPE,
   crazyTypkaScopeKey,
   isCrazyTypkaKnowledgeScope,
@@ -19,8 +21,10 @@ import {
   isCrazyTypkaMonitoringNotice,
   isCrazyTypkaSession,
   isCrazyTypkaStatus,
+  isCrazyTypkaTranscriptReference,
   type CrazyTypkaSource,
   type CrazyTypkaMonitoringNotice,
+  type CrazyTypkaSession,
   type CrazyTypkaAnswerBlock,
   type CrazyTypkaReplyTo,
 } from "../shared/crazy-typka";
@@ -38,7 +42,21 @@ export type CrazyTypkaMessage = {
   quote?: CrazyTypkaDraftReply;
 };
 export type CrazyTypkaDraftReply = CrazyTypkaReplyTo & { text: string };
-type MonitoringNoticeState = CrazyTypkaMonitoringNotice & {
+type TranscriptConsentNotice = Extract<
+  CrazyTypkaMonitoringNotice,
+  { noticeVersion: typeof CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION }
+>;
+type TranscriptConsentState = TranscriptConsentNotice & {
+  decision: "undecided" | "declined" | "accepted" | "recording" | "unavailable";
+  withdrawal?: "pending" | "unconfirmed" | "confirmed";
+  reference?: string;
+  choose: (accepted: boolean) => void;
+  withdraw: () => Promise<void>;
+};
+type MonitoringNoticeState = (
+  | Exclude<CrazyTypkaMonitoringNotice, TranscriptConsentNotice>
+  | TranscriptConsentState
+) & {
   shown: boolean;
   markShown: () => void;
 };
@@ -48,7 +66,7 @@ export type CrazyTypkaSnapshot = {
   draft: string;
   messages: readonly CrazyTypkaMessage[];
   error: string | null;
-  notice: "session-restarted" | "scope-changed" | null;
+  notice: "session-restarted" | "scope-changed" | "transcript-session-ended" | null;
   recovery: "none" | "retry" | "reset";
   knowledgeScope: CrazyTypkaKnowledgeScope;
   draftReply: CrazyTypkaDraftReply | null;
@@ -175,7 +193,8 @@ export function createCrazyTypkaClient(
     draftReply: null,
     replyableRequestSeqs: [],
   };
-  let session: { token: string; expiresAt: number } | undefined;
+  let session: CrazyTypkaSession | undefined;
+  let withdrawalToken: string | undefined;
   type PendingChat = {
     requestSeq: number;
     message: string;
@@ -237,8 +256,27 @@ export function createCrazyTypkaClient(
     replyableAnswers.clear();
     update({ draftReply: null, replyableRequestSeqs: [] });
   };
+  const transcriptConsent = () => {
+    const { monitoring } = snapshot;
+    if (monitoring?.noticeVersion === CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION)
+      return monitoring;
+  };
+  const restartConsentChoice = () => {
+    const monitoring = transcriptConsent();
+    if (!monitoring || withdrawalToken) return;
+    shownMonitoringNoticeVersion = undefined;
+    update({
+      monitoring: {
+        ...monitoring,
+        shown: false,
+        decision: "undecided",
+        withdrawal: undefined,
+      },
+    });
+  };
   const expireSession = () => {
     forgetSession();
+    restartConsentChoice();
     update({ error: "session-expired", recovery: "none" });
   };
   /** Only this acknowledgement advances the session's operation order. */
@@ -274,19 +312,22 @@ export function createCrazyTypkaClient(
             signal: controller.signal,
           }).then(decode);
         const { monitoring } = snapshot;
+        const consentRequested =
+          monitoring?.noticeVersion === CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION &&
+          monitoring.decision === "accepted";
+        const noticeRequest = consentRequested
+          ? { monitoringConsentVersion: CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION }
+          : monitoring?.noticeVersion === CRAZY_TYPKA_MONITORING_NOTICE_VERSION &&
+              monitoring.shown
+            ? { monitoringNoticeVersion: monitoring.noticeVersion }
+            : undefined;
         let body: unknown;
         try {
-          body = await issueSession(
-            monitoring?.shown
-              ? JSON.stringify({
-                  monitoringNoticeVersion: monitoring.noticeVersion,
-                })
-              : "{}",
-          );
+          body = await issueSession(JSON.stringify(noticeRequest ?? {}));
         } catch (error) {
           // A rollback can route a request to an older session endpoint after status succeeded.
           if (
-            !monitoring?.shown ||
+            !noticeRequest ||
             !(error instanceof ChatRequestError) ||
             error.status !== 400 ||
             error.message !== "invalid-request" ||
@@ -308,6 +349,21 @@ export function createCrazyTypkaClient(
         }
         session = body;
         operation.token = body.token;
+        if (consentRequested) {
+          const current = transcriptConsent();
+          const recording = body.monitoringConsentAccepted === true;
+          const reference = isCrazyTypkaTranscriptReference(body.monitoringTranscriptReference)
+            ? body.monitoringTranscriptReference
+            : undefined;
+          if (current)
+            update({
+              monitoring: {
+                ...current,
+                decision: recording ? "recording" : "unavailable",
+                reference: recording ? reference : current.reference,
+              },
+            });
+        }
       }
       if (session && session.expiresAt <= now()) {
         expireSession();
@@ -408,7 +464,7 @@ export function createCrazyTypkaClient(
       }
     }
   };
-  const reset = async () => {
+  const resetConversation = async (keepDraft = false) => {
     const ownGeneration = ++generation;
     inflight?.abort();
     inflight = undefined;
@@ -416,7 +472,7 @@ export function createCrazyTypkaClient(
     forgetSession();
     update({
       messages: [],
-      draft: "",
+      draft: keepDraft ? snapshot.draft : "",
       busy: false,
       error: null,
       notice: null,
@@ -429,6 +485,86 @@ export function createCrazyTypkaClient(
       generation === ownGeneration
     )
       update({ error: "reset-unconfirmed" });
+  };
+  const reset = async () => {
+    if (transcriptConsent()?.withdrawal === "pending") return;
+    restartConsentChoice();
+    await resetConversation();
+  };
+  const chooseTranscript = (accepted: boolean) => {
+    const monitoring = transcriptConsent();
+    if (!monitoring || withdrawalToken || monitoring.decision === "recording")
+      return;
+    if (snapshot.busy && (accepted || monitoring.decision === "accepted")) return;
+    if (accepted && (session || pending || snapshot.messages.length))
+      void resetConversation(true);
+    update({
+      monitoring: {
+        ...monitoring,
+        decision: accepted ? "accepted" : "declined",
+        withdrawal: undefined,
+      },
+    });
+  };
+  const withdrawTranscript = async () => {
+    const monitoring = transcriptConsent();
+    if (!monitoring || monitoring.withdrawal === "pending") return;
+    if (monitoring.decision === "accepted" && !snapshot.busy) {
+      chooseTranscript(false);
+      return;
+    }
+    const token =
+      withdrawalToken ??
+      (monitoring.decision === "recording" ? session?.token : undefined);
+    if (!token) return;
+    withdrawalToken = token;
+    update({
+      monitoring: { ...monitoring, decision: "declined", withdrawal: "pending" },
+    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    let confirmed = false;
+    try {
+      const response = await request("/api/ai/consent/withdraw", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        signal: controller.signal,
+        keepalive: true,
+      });
+      confirmed = response.status === 204 && !controller.signal.aborted;
+    } catch {
+      // A failed or interrupted response leaves deletion unconfirmed.
+    } finally {
+      clearTimeout(timer);
+    }
+    if (confirmed) {
+      withdrawalToken = undefined;
+    } else if (session?.token === token) {
+      generation++;
+      inflight?.abort();
+      inflight = undefined;
+      forgetSession();
+      update({
+        busy: false,
+        error: null,
+        recovery: "none",
+        notice: "transcript-session-ended",
+        messages: snapshot.messages.map((message) => ({
+          ...message,
+          requestSeq: undefined,
+        })),
+      });
+    }
+    const current = transcriptConsent();
+    if (current)
+      update({
+        monitoring: {
+          ...current,
+          decision: "declined",
+          withdrawal: confirmed ? "confirmed" : "unconfirmed",
+          reference: confirmed ? undefined : current.reference,
+        },
+      });
   };
   return {
     getSnapshot: () => snapshot,
@@ -496,20 +632,40 @@ export function createCrazyTypkaClient(
           throw new ChatRequestError("request-timeout");
         if (!isCrazyTypkaStatus(body))
           throw new ChatRequestError("invalid-response");
-        const monitoring = body.monitoring;
+        const notice =
+          body.enabled && isCrazyTypkaMonitoringNotice(body.monitoring)
+            ? body.monitoring
+            : undefined;
+        const previous = transcriptConsent();
+        const disclosure = notice && {
+          shown: shownMonitoringNoticeVersion === notice.noticeVersion,
+          markShown: () => markMonitoringNoticeShown(notice.noticeVersion),
+        };
+        let monitoring: MonitoringNoticeState | undefined;
+        if (notice && disclosure) {
+          monitoring = notice.noticeVersion === CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION
+            ? {
+                ...notice,
+                ...disclosure,
+                decision: previous?.decision ?? "undecided",
+                withdrawal: previous?.withdrawal,
+                reference: previous?.reference,
+                choose: chooseTranscript,
+                withdraw: withdrawTranscript,
+              }
+            : { ...notice, ...disclosure };
+        }
+        if (
+          previous &&
+          (previous.decision === "recording" ||
+            (previous.decision === "accepted" && inflight) ||
+            withdrawalToken) &&
+          monitoring?.noticeVersion !== CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION
+        )
+          monitoring = previous;
         update({
           availability: body.enabled ? "enabled" : "disabled",
-          monitoring:
-            body.enabled && isCrazyTypkaMonitoringNotice(monitoring)
-              ? {
-                  noticeVersion: monitoring.noticeVersion,
-                  privacyUrl: monitoring.privacyUrl,
-                shown:
-                  shownMonitoringNoticeVersion === monitoring.noticeVersion,
-                markShown: () =>
-                  markMonitoringNoticeShown(monitoring.noticeVersion),
-                }
-              : undefined,
+          monitoring,
         });
       } catch {
         if (statusRequest === controller) update({ availability: "error" });
@@ -520,7 +676,12 @@ export function createCrazyTypkaClient(
     },
     async send(locale: Locale) {
       const message = snapshot.draft.trim();
-      if (!message || snapshot.busy || snapshot.availability !== "enabled")
+      if (
+        !message ||
+        snapshot.busy ||
+        transcriptConsent()?.withdrawal === "pending" ||
+        snapshot.availability !== "enabled"
+      )
         return;
       const restarting =
         (!!session && session.expiresAt <= now()) ||
@@ -530,7 +691,10 @@ export function createCrazyTypkaClient(
         expireSession();
         return;
       }
-      if (restarting) forgetSession();
+      if (restarting) {
+        forgetSession();
+        restartConsentChoice();
+      }
       if (pending || (!restarting && snapshot.recovery === "reset")) return;
       const userMessage: CrazyTypkaMessage = {
         id: ++nextMessage,
@@ -575,6 +739,7 @@ export function createCrazyTypkaClient(
       if (
         !pending ||
         snapshot.busy ||
+        transcriptConsent()?.withdrawal === "pending" ||
         snapshot.recovery !== "retry" ||
         snapshot.availability !== "enabled"
       )
@@ -594,8 +759,9 @@ export function createCrazyTypkaClient(
       inflight = undefined;
       statusRequest?.abort();
       statusRequest = undefined;
-      if (session) void revoke(session.token);
+      if (session && session.token !== withdrawalToken) void revoke(session.token);
       forgetSession();
+      restartConsentChoice();
       update({
         busy: false,
         messages: [],
@@ -755,6 +921,150 @@ function ChatActionIcon({ kind }: { kind: "info" | "trash" }) {
   );
 }
 
+function TranscriptConsent({
+  monitoring,
+  locale,
+  busy,
+  hasMessages,
+  close,
+}: {
+  monitoring: TranscriptConsentState;
+  locale: Locale;
+  busy: boolean;
+  hasMessages: boolean;
+  close: () => void;
+}) {
+  const cs = locale === "cs";
+  const { decision, reference, withdrawal } = monitoring;
+  return (
+    <>
+      <p>
+        {cs
+          ? "Pokud souhlasíš, správce uloží otázky, odpovědi a citace do místní databáze až na 3 kalendářní měsíce. Přepis slouží ke zlepšování odpovědí a ukládá se odděleně od herního profilu."
+          : "With your consent, the controller stores questions, answers and citations in a local database for up to 3 calendar months. The transcript helps improve answers and is stored separately from your game profile."}
+      </p>
+      <p>
+        {cs
+          ? "Chat můžeš používat bez souhlasu. V bublince můžeš odvolat souhlas a vymazat přepis právě otevřené konverzace. Pro výmaz po jejím skončení kontaktuj správce."
+          : "You can chat without consent. Here you can withdraw consent and delete the transcript of the current conversation. Contact the controller to request deletion after the conversation ends."}
+      </p>
+      <p>
+        {cs ? "Správce údajů" : "Data controller"} <strong>{monitoring.controller}</strong>.{" "}
+        {cs
+          ? "O přístup, opravu, omezení zpracování nebo výmaz můžeš požádat na"
+          : "To request access, correction, restriction or deletion, contact"}{" "}
+        <a href={`mailto:${monitoring.contactEmail}`}>{monitoring.contactEmail}</a>.
+      </p>
+      {reference && (
+        <p className="crazy-chat-transcript-reference">
+          {cs ? "Číslo posledního přepisu" : "Latest transcript reference"}{" "}
+          <code>{reference}</code>.{" "}
+          {cs
+            ? "Ulož si ho, pokud chceš správce kontaktovat po skončení konverzace."
+            : "Save this reference if you want to contact the controller after the conversation ends."}
+        </p>
+      )}
+      {!withdrawal &&
+        (decision === "undecided" || decision === "declined" || decision === "unavailable") && (
+          <>
+            {hasMessages && (
+              <p>
+                {cs
+                  ? "Souhlas začne novou konverzaci. Předchozí zprávy se do přepisu nepřidají."
+                  : "Giving consent starts a new conversation. Earlier messages will not be added to the transcript."}
+              </p>
+            )}
+            <div className="crazy-chat-consent-actions">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  monitoring.choose(true);
+                  close();
+                }}
+              >
+                {cs ? "Povolit přepis" : "Allow transcript"}
+              </button>
+              {decision === "undecided" && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    monitoring.choose(false);
+                    close();
+                  }}
+                >
+                  {cs ? "Pokračovat bez přepisu" : "Continue without a transcript"}
+                </button>
+              )}
+            </div>
+          </>
+        )}
+      {(decision === "accepted" || decision === "recording") && (
+        <div className="crazy-chat-consent-actions">
+          <button
+            type="button"
+            disabled={busy && decision === "accepted"}
+            onClick={() => void monitoring.withdraw()}
+          >
+            {cs ? "Odvolat souhlas" : "Withdraw consent"}
+          </button>
+        </div>
+      )}
+      {decision === "accepted" && (
+        <p role="status">
+          {cs
+            ? "Přepis se povolí při odeslání první zprávy."
+            : "Consent will be applied when you send the first message."}
+        </p>
+      )}
+      {decision === "recording" && (
+        <p role="status">{cs ? "Přepis je povolený." : "Transcripts are enabled."}</p>
+      )}
+      {decision === "declined" && !withdrawal && (
+        <p role="status">{cs ? "Přepis je vypnutý." : "Transcripts are off."}</p>
+      )}
+      {decision === "unavailable" && (
+        <p role="status">
+          {cs
+            ? "Přepis se nepodařilo zapnout. Chat pokračuje bez přepisu."
+            : "Transcripts could not be enabled. You can continue chatting without a transcript."}
+        </p>
+      )}
+      {withdrawal === "pending" && (
+        <p role="status">
+          {cs ? "Ověřuji výmaz přepisu…" : "Confirming transcript deletion…"}
+        </p>
+      )}
+      {withdrawal === "unconfirmed" && (
+        <>
+          <p role="alert">
+            {cs
+              ? "Výmaz se nepodařilo potvrdit. Nové zprávy se do přepisu neukládají. Zkus výmaz znovu nebo napiš správci."
+              : "Deletion could not be confirmed. New messages are excluded from the transcript. Try deletion again or contact the controller."}
+          </p>
+          <div className="crazy-chat-consent-actions">
+            <button type="button" onClick={() => void monitoring.withdraw()}>
+              {cs ? "Zkusit výmaz znovu" : "Retry deletion"}
+            </button>
+          </div>
+        </>
+      )}
+      {withdrawal === "confirmed" && (
+        <p role="status">
+          {cs
+            ? "Souhlas je odvolaný a přepis této relace byl vymazán."
+            : "Consent was withdrawn and the transcript for this session was deleted."}
+        </p>
+      )}
+      <p>
+        {cs
+          ? "Se stížností se můžeš obrátit na Úřad pro ochranu osobních údajů."
+          : "You can lodge a complaint with the Czech Office for Personal Data Protection."}
+      </p>
+    </>
+  );
+}
+
 /** Shells place these beside their close action; clearing and closing stay separate. */
 export function CrazyTypkaChatActions({
   state,
@@ -818,7 +1128,9 @@ export function CrazyTypkaChatActions({
         >
           <ChatActionIcon kind="info" />
         </summary>
-        <div className="crazy-chat-info-content">
+        <div className={monitoring?.noticeVersion === CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION
+          ? "crazy-chat-info-content crazy-chat-info-with-consent"
+          : "crazy-chat-info-content"}>
           <strong>
             {monitoring
               ? cs
@@ -837,12 +1149,26 @@ export function CrazyTypkaChatActions({
             {cs
               ? "Zprávy a kontext této konverzace může zpracovat OpenAI. Ostatní hráči ji nevidí. AI si pamatuje jen několik posledních výměn v krátké relaci."
               : "OpenAI may process messages and the context of this conversation. Other players cannot see it. AI remembers only a few recent exchanges in a short session."}
-            {!monitoring &&
+            {(!monitoring ||
+              monitoring.noticeVersion === CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION) &&
               (cs
                 ? " Neposílej hesla ani osobní údaje."
                 : " Do not send passwords or personal data.")}
           </p>
-          {monitoring && (
+          {monitoring?.noticeVersion === CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION && (
+            <TranscriptConsent
+              monitoring={monitoring}
+              locale={locale}
+              busy={state.busy}
+              hasMessages={state.messages.length > 0}
+              close={() => {
+                if (!info.current) return;
+                info.current.open = false;
+                info.current.querySelector("summary")?.focus();
+              }}
+            />
+          )}
+          {monitoring?.noticeVersion === CRAZY_TYPKA_MONITORING_NOTICE_VERSION && (
             <>
               <p>
                 {cs
@@ -880,10 +1206,12 @@ export function CrazyTypkaChatActions({
         aria-label={actionLabel}
         title={actionLabel}
         disabled={
-          !state.messages.length &&
-          !state.busy &&
-          !state.draft &&
-          state.recovery === "none"
+          (monitoring?.noticeVersion === CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION &&
+            monitoring.withdrawal === "pending") ||
+          (!state.messages.length &&
+            !state.busy &&
+            !state.draft &&
+            state.recovery === "none")
         }
         onClick={() => void (state.busy ? state.cancel() : state.reset())}
       >
@@ -897,19 +1225,35 @@ export function CrazyTypkaChat({
   state,
   locale,
   variant = "default",
+  interactionActive = true,
+  visible = true,
+  expanded = false,
 }: {
   state: CrazyTypkaState;
   locale: Locale;
-  variant?: "default" | "compact";
+  variant?: "default" | "compact" | "embedded";
+  interactionActive?: boolean;
+  visible?: boolean;
+  expanded?: boolean;
 }) {
   const id = useId();
   const log = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const followLatest = useRef(true);
-  useEffect(() => {
-    if (log.current && followLatest.current)
-      log.current.scrollTop = log.current.scrollHeight;
-  }, [state.messages]);
+  const scrollAnchor = useRef<{ id: string; offset: number; top: number } | null>(null);
+  useLayoutEffect(() => {
+    const element = log.current;
+    if (!element || !visible) return;
+    if (followLatest.current) element.scrollTop = element.scrollHeight;
+    else if (scrollAnchor.current) {
+      const saved = scrollAnchor.current;
+      const row = [...element.querySelectorAll<HTMLElement>("[data-ai-message]")]
+        .find(item => item.dataset.aiMessage === saved.id);
+      element.scrollTop = row
+        ? element.scrollTop + row.getBoundingClientRect().top - element.getBoundingClientRect().top - saved.offset
+        : saved.top;
+    }
+  }, [state.messages, visible, expanded]);
   useEffect(() => {
     if (composer.current) fitCrazyTypkaComposer(composer.current);
   }, [state.draft, variant]);
@@ -933,12 +1277,20 @@ export function CrazyTypkaChat({
   }, []);
   const cs = locale === "cs";
   const enabled = state.availability === "enabled";
-  const compact = variant === "compact";
+  const compact = variant !== "default";
+  const embedded = variant === "embedded";
+  const withdrawing =
+    state.monitoring?.noticeVersion === CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION &&
+    state.monitoring.withdrawal === "pending";
   const canSend =
-    enabled && !state.busy && state.recovery === "none" && !!state.draft.trim();
+    enabled &&
+    !state.busy &&
+    !withdrawing &&
+    state.recovery === "none" &&
+    !!state.draft.trim();
   return (
     <section
-      className={compact ? "crazy-chat crazy-compact" : "crazy-chat"}
+      className={embedded ? "crazy-chat crazy-compact crazy-embedded" : compact ? "crazy-chat crazy-compact" : "crazy-chat"}
       aria-labelledby={`${id}-title`}
     >
       <header className="crazy-heading">
@@ -1002,22 +1354,37 @@ export function CrazyTypkaChat({
             : "Changing sources starts a new topic. Earlier messages remain visible."}
         </p>
       )}
+      {state.notice === "transcript-session-ended" && (
+        <p className="crazy-disclosure" role="status">
+          {cs
+            ? "Další zprávy pokračují v nové relaci bez přepisu. Dřívější zprávy zůstávají viditelné v tomto okně."
+            : "New messages continue in a new session without a transcript. Earlier messages remain visible in this window."}
+        </p>
+      )}
       {state.messages.length > 0 ? (
         <div
           ref={log}
           className="crazy-log"
           role="log"
-          aria-live="polite"
+          aria-live={embedded && !interactionActive ? "off" : "polite"}
           aria-label={cs ? "Konverzace s AI" : "AI conversation"}
           onScroll={(event) => {
+            if (!visible) return;
             const target = event.currentTarget;
             followLatest.current =
               target.scrollHeight - target.scrollTop - target.clientHeight < 32;
+            const top = target.getBoundingClientRect().top;
+            const anchor = [...target.querySelectorAll<HTMLElement>("[data-ai-message]")]
+              .find(row => row.getBoundingClientRect().bottom > top);
+            if (anchor?.dataset.aiMessage) scrollAnchor.current = {
+              id: anchor.dataset.aiMessage, offset: anchor.getBoundingClientRect().top - top, top: target.scrollTop,
+            };
           }}
         >
           {state.messages.map((message) => (
             <article
               key={message.id}
+              data-ai-message={message.id}
               className={`crazy-message ${message.role}`}
             >
               <strong>
@@ -1218,7 +1585,7 @@ export function CrazyTypkaChat({
           <button
             type="button"
             className="secondary"
-            disabled={!enabled || state.busy}
+            disabled={!enabled || state.busy || withdrawing}
             onClick={() => {
               void state.retry();
               composer.current?.focus();
@@ -1269,7 +1636,7 @@ export function CrazyTypkaChat({
           disabled={!enabled}
           onChange={(event) => state.setDraft(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Escape" && state.draftReply) {
+            if (!embedded && event.key === "Escape" && state.draftReply) {
               event.preventDefault();
               event.stopPropagation();
               state.clearReply();

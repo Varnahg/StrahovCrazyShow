@@ -195,6 +195,7 @@ function fixture(
       beam: boolean;
       shadow: boolean;
       points: number;
+      pointIds: number[];
       quality: string;
       instant: number;
       profile: unknown;
@@ -403,6 +404,7 @@ function fixture(
         beam: beam.light.isEnabled(),
         shadow: beam.light.shadowEnabled,
         points: streets.filter((l) => l.isEnabled()).length,
+        pointIds: streets.filter((l) => l.isEnabled()).map(l => l.uniqueId),
         quality: game.quality,
         instant: game.timeOverride,
         profile: game.profile,
@@ -522,6 +524,15 @@ test("low WebGPU actual Game prepares two car variants before original13 and sub
     assert.equal(s.car, false);
     assert.equal(s.parked, true);
     assert.equal(s.beam, false);
+  }
+  // The unrestricted reference still runs both requests in Low. Check the
+  // actual selected lamps and native Standard/PBR effects for both torch states.
+  for (const torchState of ["off", "on"]) {
+    const one = f.stages.get(`night-1-${torchState}`)!;
+    const two = f.stages.get(`night-2-${torchState}`)!;
+    assert.equal(one.pointIds.length, 1);
+    assert.deepEqual(one.pointIds, two.pointIds);
+    one.effects.forEach((effect, i) => assert.equal(effect, two.effects[i]));
   }
   const before = f.counts().programs;
   for (const n of [0, 1])
@@ -701,11 +712,19 @@ test("final restore applies latest quality/time/profile before accepted readines
   );
 });
 
-test("WebGPU preparation includes the actual FAR helper in all41 stages and all3 quality passes", async t => {
+test("locked WebGPU startup prepares every reachable light combination with the actual FAR helper", async t => {
   const f=fixture(t,"medium",true,true), requested={...f.requested};
   const result=await f.finish(f.startAllQualities());
-  assert.equal(result.status,"complete");assert.equal(result.stages.length,41);
-  assert.deepEqual(result.qualities.map((q:any)=>[q.quality,q.stageCount]),[["low",15],["high",13],["medium",13]]);
+  assert.equal(result.status,"complete");assert.equal(result.stages.length,39);
+  assert.deepEqual(result.qualities.map((q:any)=>[q.quality,q.stageCount]),[["low",13],["high",13],["medium",13]]);
+  for (const quality of ["low", "medium", "high"]) {
+    const stages = result.stages.filter((s: any) => s.passQuality === quality).map((s: any) => s.stage);
+    for (const torch of ["off", "on"]) {
+      assert.ok(stages.includes(`night-1-${torch}`));
+      assert.equal(stages.includes(`night-2-${torch}`), quality !== "low");
+    }
+    assert.equal(stages.at(-1), "restore");
+  }
   for(const entry of result.stages){
     const frames=f.grassFrames.filter(frame=>frame.stage===entry.stage&&frame.quality===entry.passQuality&&frame.enabled&&frame.drawn&&frame.ready&&frame.count===1);
     assert.ok(frames.length>=2,`${entry.passQuality}/${entry.stage} has two actual ready FAR draws`);

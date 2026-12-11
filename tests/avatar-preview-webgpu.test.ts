@@ -5,6 +5,7 @@ import { Script, createContext } from "node:vm";
 import ts from "typescript";
 import { NullEngine } from "@babylonjs/core/Engines/nullEngine";
 import { WebGPUEngine } from "@babylonjs/core/Engines/webgpuEngine.pure";
+import { WebGPUTimestampQuery } from "@babylonjs/core/Engines/WebGPU/webgpuTimestampQuery";
 import type { AbstractEngine } from "@babylonjs/core/Engines/abstractEngine";
 import { DEFAULT_AVATAR } from "../shared/types";
 import { WebGpuInitializationError } from "../client/render-fallback";
@@ -20,7 +21,6 @@ function pinnedEndFrame(onFlush: () => void, onSubmit: () => void) {
   const state = {
     _endCurrentRenderPass: noop, _debugPopBeforeEndOfEncoder: noop,
     _debugPushAfterStartOfEncoder: noop, _snapshotRendering: { endFrame: noop },
-    _timestampQuery: { endFrame: noop, startFrame: noop },
     _uploadEncoder: encoder(), _renderEncoder: encoder(), _commandBuffers: [],
     _device: { queue: { submit: onSubmit }, createCommandEncoder: encoder },
     _uploadEncoderDescriptor: {}, _renderEncoderDescriptor: {},
@@ -35,7 +35,9 @@ function pinnedEndFrame(onFlush: () => void, onSubmit: () => void) {
       return WebGPUEngine.prototype.flushFramebuffer.call(this as unknown as WebGPUEngine, fromEnd);
     },
   };
-  return () => WebGPUEngine.prototype.endFrame.call(state as unknown as WebGPUEngine);
+  const engine = state as unknown as WebGPUEngine;
+  engine._timestampQuery = new WebGPUTimestampQuery(engine, engine._device, engine._bufferManager);
+  return () => WebGPUEngine.prototype.endFrame.call(engine);
 }
 
 function deferred<T>() {

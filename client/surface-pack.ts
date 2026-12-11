@@ -10,6 +10,7 @@ import type { Observer } from "@babylonjs/core/Misc/observable";
 import manifest from "../shared/data/assets/surfaces-manifest.json";
 import terrainManifest from "../shared/data/assets/terrain-materials-manifest.json";
 import { campusSurfaceArt, CampusSurfaceArtPlugin } from "./cinematic-art";
+import { registerDrapedGroundMaterial } from "./draped-ground-order";
 import {
   GroundCoverMaterialPlugin,
   GROUND_SOIL_RESPONSE,
@@ -262,6 +263,7 @@ export class SurfacePack {
     this.originals.set(material, original);
     this.dryAlbedos.set(material, material.albedoColor.clone());
     this.fresh.add(material);
+    registerDrapedGroundMaterial(original, material);
     return material;
   }
 

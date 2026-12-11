@@ -7,14 +7,17 @@ import {
   MAX_DIAGNOSTICS_RECORD_BYTES,
   MAX_DIAGNOSTICS_RECORDS,
   diagnosticsByteLength,
+  diagnosticsBundlePath,
   isDiagnosticsKind,
   sanitizeDiagnosticsData,
+  sanitizeDiagnosticsRecordData,
   sanitizeDiagnosticsText,
   type DiagnosticsBatch,
   type DiagnosticsData,
   type DiagnosticsRecord,
 } from "../shared/session-diagnostics";
 import type { RenderIncidentSnapshot } from "./render-incident-profile";
+import { HitchEventLoop } from "./hitch-event-loop";
 
 const ENDPOINT = "/api/diagnostics/session";
 const MAX_QUEUE_BYTES = 1024 * 1024;
@@ -110,6 +113,7 @@ interface FrameWindow {
   context: DiagnosticsData;
   contextAtMs: number;
   afterVisibilityChange: boolean;
+  hitchDetailsLimited: { ordinary: number; severe: number };
 }
 
 function browserEnvironment(): DiagnosticsEnvironment {
@@ -148,6 +152,24 @@ function safeDuration(value: number | null): number | null {
   return value !== null && Number.isFinite(value) && value >= 0
     ? round(value)
     : null;
+}
+
+function scriptSource(source: string | undefined, origin: string | undefined) {
+  if (!source || !origin) return { source: null, sourceCategory: null };
+  try {
+    const url = new URL(source, origin);
+    if (url.origin !== origin) return { source: null, sourceCategory: "other-origin" };
+    const path = diagnosticsBundlePath(url.pathname);
+    if (!path) return { source: null, sourceCategory: "same-origin" };
+    const bundle = path.startsWith("/assets/index-")
+      ? "app"
+      : path.startsWith("/assets/game-")
+        ? "game"
+        : "babylon";
+    return { source: path, sourceCategory: bundle + "-bundle" };
+  } catch {
+    return { source: null, sourceCategory: null };
+  }
 }
 
 function technicalError(error: unknown): DiagnosticsData {
@@ -200,6 +222,8 @@ export class SessionDiagnostics {
   private afterVisibilityChange = false;
   private eventWindowAt = 0;
   private eventsInWindow = 0;
+  private detectedEngineHitches = 0;
+  private engineHitchUpdates = 0;
   private resourcesInWindow = 0;
   private resourceSummary: {
     count: number;
@@ -210,6 +234,8 @@ export class SessionDiagnostics {
   } | null = null;
   private hitchWindowAt = 0;
   private hitchesInWindow = 0;
+  private severeHitchesInWindow = 0;
+  private readonly hitchEventLoop = new HitchEventLoop();
 
   constructor(environment: DiagnosticsEnvironment = browserEnvironment()) {
     this.environment = environment;
@@ -233,23 +259,31 @@ export class SessionDiagnostics {
     this.id = this.environment.makeSessionId();
     const now = this.environment.now();
     this.lastFlushAt = now;
+    this.hitchEventLoop.reset(now);
+    const browserOrigin = this.environment.window?.performance?.timeOrigin;
     this.event("session-start", {
       startedAtUTC: new Date(this.environment.wallNow()).toISOString(),
-      timeOrigin: this.environment.wallNow() - now,
+      timeOrigin:
+        browserOrigin !== undefined && Number.isFinite(browserOrigin)
+          ? browserOrigin
+          : this.environment.wallNow() - now,
       automatic: true,
       frameTiming: "frameMs=preceding interval; cpuMs/phases=current Game callback through labels",
       callbackTiming:
         "previousCallbackCpuMs/TailMs align with frameMs; prior Game callback through recorder/HUD, excluding caller engine work, asynchronous work and presentation; null=unpaired",
-      gpuTiming:
-        "gpuMs=newly available asynchronous query; may describe an earlier frame",
+      gpuTiming: "gpuMs=newly available asynchronous query; may describe an earlier frame",
       tailPolicy:
         "1s or 48KiB triggered sequential drain; bounded memory; best-effort 60KiB lifecycle tail; abrupt crashes/offline may lose unsaved records",
       userAgent: this.environment.window?.navigator.userAgent,
       language: this.environment.window?.navigator.language,
-      hardwareConcurrency:
-        this.environment.window?.navigator.hardwareConcurrency,
+      hardwareConcurrency: this.environment.window?.navigator.hardwareConcurrency,
     });
     this.installBrowserObservers();
+    const pulse = this.environment.setInterval(
+      () => this.hitchEventLoop.tick(this.environment.now()),
+      32,
+    );
+    this.cleanup.push(() => this.environment.clearInterval(pulse));
     this.timer = this.environment.setInterval(() => this.tick(), 1000);
     void this.flush();
   }
@@ -280,14 +314,25 @@ export class SessionDiagnostics {
     if (now - this.eventWindowAt >= 1000) {
       this.eventWindowAt = now;
       this.eventsInWindow = 0;
+      this.detectedEngineHitches = 0;
+      this.engineHitchUpdates = 0;
       this.resourcesInWindow = 0;
     }
-    const limitReached =
-      kind === "session-end" || kind === "pagehide"
-        ? false
-        : kind === "resource-timing"
-          ? ++this.resourcesInWindow > 256
-          : ++this.eventsInWindow > 100;
+    let limitReached = false;
+    if (kind === "hitch-engine") {
+      const engineStage = data && typeof data === "object"
+        ? Object.getOwnPropertyDescriptor(data, "stage")?.value
+        : undefined;
+      // Intervals over 100 ms can begin at most ten times per second. Old GPU
+      // tickets can settle together when a delayed browser callback returns.
+      if (engineStage === "detected") limitReached = ++this.detectedEngineHitches > 10;
+      else if (engineStage === "gpu-update") limitReached = ++this.engineHitchUpdates > 26;
+      else limitReached = true;
+    } else if (kind === "resource-timing") {
+      limitReached = ++this.resourcesInWindow > 256;
+    } else if (kind !== "session-end" && kind !== "pagehide") {
+      limitReached = ++this.eventsInWindow > 100;
+    }
     if (limitReached) {
       // The report treats missing sequences as barriers. Without this reserved
       // sequence it could join rooms before the later recording-gap is emitted.
@@ -305,6 +350,7 @@ export class SessionDiagnostics {
     this.contextAt = -Infinity;
     this.previousFrame = null;
     this.previousFrameCpuMs = null;
+    this.hitchEventLoop.reset(this.environment.now());
   }
 
   private completedCallbackCpu(frame: DiagnosticFrame): number | null {
@@ -373,6 +419,7 @@ export class SessionDiagnostics {
       context: this.sampledContext,
       contextAtMs: this.contextAt,
       afterVisibilityChange: this.afterVisibilityChange,
+      hitchDetailsLimited: { ordinary: 0, severe: 0 },
     });
     this.afterVisibilityChange = false;
     windowFrames.toMs = intervalEndMs;
@@ -397,6 +444,7 @@ export class SessionDiagnostics {
     if (now - this.hitchWindowAt >= 1000) {
       this.hitchWindowAt = now;
       this.hitchesInWindow = 0;
+      this.severeHitchesInWindow = 0;
     }
     if (frame.renderWork) {
       for (const [name, duration] of Object.entries(frame.renderWork.cpuMs)) {
@@ -414,28 +462,46 @@ export class SessionDiagnostics {
           (windowFrames.renderCounters[name] ?? 0) + count;
       }
     }
-    if (frame.frameMs >= 50 && this.hitchesInWindow++ < 4) {
-      this.event("frame-hitch", {
-        frameMs: round(frame.frameMs),
-        intervalStartMs: Math.max(0, intervalEndMs - frame.frameMs),
-        intervalEndMs,
-        recordedAtMs: now,
-        currentCpuStartMs: frame.frameStartedAtMs ?? null,
-        previousFrame: this.previousFrame && frame.previousCallback
-          ? { ...this.previousFrame, callbackCpuMs, callbackTailMs }
-          : this.previousFrame,
-        previousContext,
-        previousContextAgeMs: Number.isFinite(previousContextAt)
-          ? now - previousContextAt
-          : null,
-        currentCpuMs: safeDuration(frame.cpuMs),
-        currentGpuMs: safeDuration(frame.gpuMs),
-        currentPhases: phases,
-        currentRenderWork: frame.renderWork,
-        context: this.sampledContext,
-        visibility: this.visibility(),
-        afterVisibilityChange: windowFrames.afterVisibilityChange,
-      });
+    if (frame.frameMs >= 50) {
+      const severe = frame.frameMs >= 100;
+      const accepted = severe ? this.severeHitchesInWindow++ < 10 : this.hitchesInWindow++ < 4;
+      if (!accepted) windowFrames.hitchDetailsLimited[severe ? "severe" : "ordinary"]++;
+      else {
+        const eventLoop =
+          severe && callbackRawCpuMs !== null && frame.previousCallback
+            ? this.hitchEventLoop.interval(
+                frame.previousCallback.frameStartedAtMs + callbackRawCpuMs,
+                intervalEndMs,
+              )
+            : null;
+        this.enqueue(
+          "frame-hitch",
+          {
+            frameMs: round(frame.frameMs),
+            intervalStartMs: Math.max(0, intervalEndMs - frame.frameMs),
+            intervalEndMs,
+            recordedAtMs: now,
+            currentCpuStartMs: frame.frameStartedAtMs ?? null,
+            previousFrame:
+              this.previousFrame && frame.previousCallback
+                ? { ...this.previousFrame, callbackCpuMs, callbackTailMs }
+                : this.previousFrame,
+            previousContext,
+            previousContextAgeMs: Number.isFinite(previousContextAt)
+              ? now - previousContextAt
+              : null,
+            currentCpuMs: safeDuration(frame.cpuMs),
+            currentGpuMs: safeDuration(frame.gpuMs),
+            currentPhases: phases,
+            currentRenderWork: frame.renderWork,
+            context: this.sampledContext,
+            visibility: this.visibility(),
+            afterVisibilityChange: windowFrames.afterVisibilityChange,
+            ...(severe ? { eventLoop } : {}),
+          },
+          now,
+        );
+      }
     }
     this.previousFrame = {
       frameStartedAtMs: frame.frameStartedAtMs,
@@ -469,7 +535,7 @@ export class SessionDiagnostics {
       seq: this.sequence++,
       atMs: Math.max(0, round(now)),
       kind,
-      data: sanitizeDiagnosticsData(data),
+      data: sanitizeDiagnosticsRecordData(kind, data),
     };
     const bytes = diagnosticsByteLength(record);
     if (bytes > MAX_DIAGNOSTICS_RECORD_BYTES) {
@@ -784,6 +850,7 @@ export class SessionDiagnostics {
       this.afterVisibilityChange = reason !== "start";
       this.previousFrame = null;
       this.previousFrameCpuMs = null;
+      this.hitchEventLoop.reset(this.environment.now());
       this.event("browser-state", {
         reason,
         visibility: this.visibility(),
@@ -887,12 +954,26 @@ export class SessionDiagnostics {
               blockingDuration?: number;
               renderStart?: number;
               styleAndLayoutStart?: number;
+              firstUIEventTimestamp?: number;
+              styleDuration?: number;
+              layoutDuration?: number;
+              paintTime?: number;
+              presentationTime?: number | null;
               scripts?: {
+                startTime?: number;
+                executionStart?: number;
+                pauseDuration?: number;
                 sourceURL?: string;
-                sourceFunctionName?: string;
                 sourceCharPosition?: number;
+                sourceLine?: number;
+                sourceColumn?: number;
+                invokerType?: string;
+                invoker?: string;
+                windowAttribution?: string;
                 duration?: number;
                 forcedStyleAndLayoutDuration?: number;
+                forcedStyleDuration?: number;
+                forcedLayoutDuration?: number;
               }[];
             };
             this.event(type, {
@@ -901,13 +982,33 @@ export class SessionDiagnostics {
               blockingDuration: detail.blockingDuration,
               renderStart: detail.renderStart,
               styleAndLayoutStart: detail.styleAndLayoutStart,
+              firstUIEventTimestamp: detail.firstUIEventTimestamp,
+              styleDuration: detail.styleDuration,
+              layoutDuration: detail.layoutDuration,
+              paintTime: detail.paintTime,
+              presentationTime: detail.presentationTime,
+              scriptCount: detail.scripts?.length,
               scripts: detail.scripts?.slice(0, 8).map((script) => ({
-                source: script.sourceURL,
-                function: script.sourceFunctionName,
+                ...scriptSource(script.sourceURL, target?.location?.origin),
+                invokerType: script.invokerType,
+                invokerCategory:
+                  script.invoker === "FrameRequestCallback"
+                    ? "animation-frame"
+                    : script.invoker === "TimerHandler:setTimeout" ||
+                        script.invoker === "TimerHandler:setInterval"
+                      ? "timer"
+                      : null,
+                windowAttribution: script.windowAttribution,
                 position: script.sourceCharPosition,
+                sourceLine: script.sourceLine,
+                sourceColumn: script.sourceColumn,
+                startTime: script.startTime,
+                executionStart: script.executionStart,
                 duration: script.duration,
-                forcedStyleAndLayoutDuration:
-                  script.forcedStyleAndLayoutDuration,
+                pauseDuration: script.pauseDuration,
+                forcedStyleDuration: script.forcedStyleDuration,
+                forcedLayoutDuration: script.forcedLayoutDuration,
+                forcedStyleAndLayoutDuration: script.forcedStyleAndLayoutDuration,
               })),
             });
           }
@@ -970,6 +1071,7 @@ export class SessionDiagnostics {
     void this.flush(true);
     this.currentState = "stopped";
     this.environment.clearInterval(this.timer);
+    this.hitchEventLoop.reset();
     for (const cleanup of this.cleanup.splice(0)) cleanup();
   }
 }

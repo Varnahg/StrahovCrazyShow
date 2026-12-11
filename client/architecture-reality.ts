@@ -277,6 +277,17 @@ export function planFacadeOpenings(
   );
 }
 
+function compactFacadeIndices(indices: number[]) {
+  let usesBoundary = false;
+  for (const index of indices) {
+    if (index > 65535) return new Uint32Array(indices);
+    if (index === 65535) usesBoundary = true;
+  }
+  // The pinned WebGPU backend selects uint32 above 65535, while WebGL2
+  // promotes the all-ones value too. Keep this rare exact maximum native.
+  return usesBoundary ? indices : new Uint16Array(indices);
+}
+
 class Batch {
   positions: number[] = [];
   normals: number[] = [];
@@ -286,6 +297,8 @@ class Batch {
   constructor(
     readonly name: string,
     readonly material: Material,
+    readonly compactAttributes: boolean,
+    readonly worldSpaceUvs: boolean,
   ) {}
   surface(a: Point, b: Point, c: Point, d: Point, outward: Point) {
     const { normal, uv } = metricFacadeFrame(a, b, c, outward);
@@ -335,10 +348,11 @@ class Batch {
     const mesh = new Mesh(this.name, scene),
       vd = new VertexData();
     vd.positions = this.positions;
-    vd.normals = this.normals;
-    vd.uvs = this.uvs;
-    vd.indices = this.indices;
-    if (this.colors) vd.colors = this.colors;
+    vd.normals = this.compactAttributes ? new Float32Array(this.normals) : this.normals;
+    // Both roof LODs expose the original world X/4 and Z/4 until GPU upload.
+    vd.uvs = this.compactAttributes && !this.worldSpaceUvs ? new Float32Array(this.uvs) : this.uvs;
+    vd.indices = this.compactAttributes ? compactFacadeIndices(this.indices) : this.indices;
+    if (this.colors) vd.colors = this.compactAttributes ? new Float32Array(this.colors) : this.colors;
     vd.applyToMesh(mesh);
     // This builder explicitly emits counterclockwise triangles with outward
     // normals. Babylon's default RH mesh orientation is clockwise; leaving it
@@ -793,6 +807,8 @@ export function buildArchitectureReality(context: {
         b = new Batch(
           `reality ${building.id} ${far ? "far" : "near"} ${material.name}`,
           material,
+          !far && context.authoredDetail !== "highest",
+          material === palette.roof,
         );
         map.set(material, b);
       }

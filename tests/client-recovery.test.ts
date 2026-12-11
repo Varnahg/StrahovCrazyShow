@@ -10,6 +10,7 @@ import { sessionDiagnostics } from "../client/session-diagnostics";
 import { sanitizeDiagnosticsData } from "../shared/session-diagnostics";
 import { initPhysics, Simulation } from "../shared/simulation";
 import {
+  FIXED_DT,
   PredictionHistory,
   SnapshotBuffer,
   type Authority,
@@ -663,6 +664,108 @@ test("marked recovery remains an authoritative hard restore outside pending with
   assert.equal(c.game.orbiting, true);
   assert.ok(c.game.keys.has("KeyW"));
   c.dispose();
+});
+
+test("13 sender timers during a 486 ms render gap service the actual held-input timeline and Rapier steps", (t) => {
+  const documentBefore = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", { configurable: true, value: { hidden: false, hasFocus: () => true } });
+  t.after(() => { if (documentBefore) Object.defineProperty(globalThis, "document", documentBefore); else Reflect.deleteProperty(globalThis, "document"); });
+  function run(enabled: boolean, fresh = true) {
+    const c = context(), server = new Simulation(), actor = server.add("server");
+    t.after(() => { c.dispose(); server.dispose(); });
+    const queue = new TimelineInputQueue(1, 100), initial = c.actor.capture();
+    actor.restore(initial);
+    const packet = (at: number) => c.doors.withAuthority({ ...queue.frontier(), time: 10000 + at, state: actor.capture() });
+    c.game.reconcile({ ...packet(0), resync: true }, 0);
+    c.game.keys = new Set(["KeyW"]); c.game.yaw = 0;
+    const sent: number[] = [], recovery: string[] = [];
+    let callbackFlushes = 0, drains = 0, now = 0, tick = 0, latest: Authority | null = null, receivedAt = 0;
+    c.game.onInput = input => { assert.equal(queue.push(input, now), "accepted"); sent.push(input.seq); };
+    c.game.onInputFrame = () => { callbackFlushes++; };
+    c.game.onAction = action => { recovery.push(action); return true; };
+    c.game.onBeforeInputFrame = () => {
+      drains++;
+      if (latest) { c.game.reconcile(latest, receivedAt); latest = null; }
+    };
+    c.game.advanceSimulation(0, 0);
+    const initialInputs = sent.length;
+    Object.assign(c.game, {lastNetworkFrameEndMs: 0});
+    for (now = 1; now <= 486; now++) {
+      while ((tick + 1) * 1000 / 60 <= now) {
+        tick++;
+        const step = queue.consume(100 + tick, { vehicle: false, yaw: 0 });
+        actor.step(step.input, FIXED_DT); server.tick(10000 + tick * 1000 / 60);
+        if (fresh && tick % 3 === 0) { latest = packet(tick * 1000 / 60); receivedAt = now; }
+      }
+      if (enabled && now <= 455 && now % 35 === 0) c.game.serviceNetworkDuringFrameGap(now);
+    }
+    assert.equal(callbackFlushes, 1, "timer servicing never calls the render-frame flush hook");
+    assert.equal(new Set(sent).size, sent.length);
+    assert.deepEqual(recovery, []);
+    const gap = {produced:sent.length - initialInputs, drains, idle:queue.diagnostics(486).idleTicks, newest:sent.at(-1)!};
+    if (enabled && fresh) {
+      c.game.serviceNetworkDuringFrameGap(486);
+      const position = {...c.actor.position}, count = sent.length, seq = c.game.seq;
+      c.game.advanceSimulation(0.1, 486);
+      assert.deepEqual({...c.actor.position}, position); assert.equal(sent.length, count); assert.equal(c.game.seq, seq);
+      // The room can deliver an epoch barrier between real render callbacks.
+      // Drain it before making controls; nothing from epoch 1 may be resent.
+      const newEpochInputs: number[] = [];
+      c.game.onInput = input => { assert.equal(input.inputEpoch, 2); newEpochInputs.push(input.seq); };
+      c.game.onBeforeInputFrame = () => {
+        const tickBase = queue.frontier().tick;
+        assert(c.game.reconcile(c.doors.withAuthority({ ...packet(620), inputEpoch: 2, inputTickBase: tickBase,
+          tick: tickBase, ack: 0, receivedSeq: 0, resync: true }), 620));
+      };
+      c.game.serviceNetworkDuringFrameGap(620);
+      assert(newEpochInputs.length > 0);
+      assert.equal(new Set(newEpochInputs).size,newEpochInputs.length);
+    }
+    return gap;
+  }
+  const original = run(false), serviced = run(true), noMoreAuthority = run(true, false);
+  t.diagnostic(JSON.stringify({original,serviced,noMoreAuthority}));
+  assert.equal(original.produced, 0); assert.equal(original.drains, 0);
+  assert.ok(serviced.produced >= 20, JSON.stringify(serviced));
+  assert.ok(serviced.idle < original.idle - 15);
+  assert.equal(serviced.drains, 12, "first of the 13 ticks remains below the two-interval threshold");
+  assert.ok(noMoreAuthority.produced < serviced.produced);
+  assert.ok(noMoreAuthority.newest < serviced.newest);
+});
+
+test("healthy frame rates do not service the gap; background, modal and destroyed lifecycles must rearm on a new frame", (t) => {
+  const c = context(); t.after(() => c.dispose());
+  const doc = {hidden:false, focused:true, hasFocus() {return this.focused;}};
+  const previous = Object.getOwnPropertyDescriptor(globalThis,"document");
+  Object.defineProperty(globalThis,"document",{configurable:true,value:doc});
+  t.after(() => { if (previous) Object.defineProperty(globalThis,"document",previous); else Reflect.deleteProperty(globalThis,"document"); });
+  let drains=0, advances=0;
+  c.game.onBeforeInputFrame=()=>{drains++;};
+  c.game.advanceSimulation=(dt,_now,source)=>{assert.equal(dt,0);assert.equal(source,"timer");advances++;};
+  for(const hz of [30,60,144]){
+    for(let timer=0;timer<1000;timer+=1000/30){
+      Object.assign(c.game,{lastNetworkFrameEndMs:Math.floor(timer/(1000/hz))*(1000/hz)});
+      c.game.serviceNetworkDuringFrameGap(timer);
+    }
+  }
+  for(const flag of ["disposed","rendererFailed","uiModal","graphicsApplying","benchmark","respawnPending"]){
+    Object.assign(c.game,{[flag]:true,lastNetworkFrameEndMs:0});c.game.serviceNetworkDuringFrameGap(100);
+    Object.assign(c.game,{[flag]:false});c.game.serviceNetworkDuringFrameGap(140);
+  }
+  for(const flag of ["ready","network"]){
+    Object.assign(c.game,{[flag]:false,lastNetworkFrameEndMs:0});c.game.serviceNetworkDuringFrameGap(100);
+    Object.assign(c.game,{[flag]:true});c.game.serviceNetworkDuringFrameGap(140);
+  }
+  for(const hidden of [false,true]){
+    Object.assign(doc,{hidden,focused:false});Object.assign(c.game,{lastNetworkFrameEndMs:0});c.game.serviceNetworkDuringFrameGap(100);
+    Object.assign(doc,{hidden:false,focused:true});c.game.serviceNetworkDuringFrameGap(140);
+  }
+  assert.equal(drains,0);assert.equal(advances,0);
+  Object.assign(c.game,{lastNetworkFrameEndMs:200});c.game.serviceNetworkDuringFrameGap(275);
+  assert.equal(drains,1);assert.equal(advances,1);
+  c.game.onBeforeInputFrame=()=>{c.game.ready=false;};
+  c.game.serviceNetworkDuringFrameGap(310);
+  assert.equal(advances,1,"a renderer retired while draining must not advance afterward");
 });
 
 test("a render stall preserves held controls, bounds recovery requests and resumes only future ticks", (t) => {

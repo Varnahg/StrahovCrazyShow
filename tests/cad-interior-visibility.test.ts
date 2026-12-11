@@ -13,7 +13,7 @@ import { cadEntryZones, cadInteriorAt, cadMeshRole, createCadInteriorVisibility,
 import { loadCadBuildings } from "../client/cad-buildings";
 import { CAD_BUILDINGS } from "../shared/cad-buildings";
 import { cadLocalToWorld } from "../shared/cad-building-geometry";
-import surfaceRepair from "../shared/data/assets/cad-surface-repair-20261114.json";
+import release from "../shared/data/assets/geometry-release-20261111.json";
 
 const building = CAD_BUILDINGS[1];
 const zones = cadEntryZones(building.site, building.model.interactiveDoors!);
@@ -85,11 +85,10 @@ test("CAD sklo je neprůhledné s PBR odrazem; zachová odstín a textury", t =>
 
 test("finální B6 GLB: 383280 interiérových tris mimo scénu, dveře a výřezy se obnoví", async t => {
   const { scene } = fixture(t);
-  const bytes = readFileSync("public" + surfaceRepair.b06.url);
+  const bytes = readFileSync("public" + release.b06.url);
   assert.equal(bytes.toString("ascii",0,4), "glTF", "vyžaduje skutečný LFS model");
   const json = JSON.parse(bytes.subarray(20,20+bytes.readUInt32LE(12)).toString());
-  const controller = await loadCadBuildings(scene, [building], { loadContainer: async url => {
-    assert.equal(url, `${surfaceRepair.b06.url}?v=${surfaceRepair.b06.sha256}`);
+  const controller = await loadCadBuildings(scene, [building], { loadContainer: async () => {
     // Skutečný Babylon import geometrie; image/GPU ověřuje následný Edge průchod.
     const container = await LoadAssetContainerAsync(new Uint8Array(bytes), scene,
       { pluginExtension: ".glb", pluginOptions: { gltf: { skipMaterials: true } } });

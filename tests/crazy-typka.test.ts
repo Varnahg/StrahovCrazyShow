@@ -1070,6 +1070,7 @@ import {
 } from "../server/crazy-typka";
 import {
   CRAZY_TYPKA_MONITORING_NOTICE_VERSION,
+  CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION,
   isCrazyTypkaResponse,
   isCrazyTypkaSession,
   isCrazyTypkaChatResponse,
@@ -2299,7 +2300,9 @@ test("monitoring records a new informed session exactly once per finalized respo
       assert.equal((await session(bad)).status, 400);
 
     const eligible = { monitoringNoticeVersion: notice.noticeVersion };
-    const token = (await session(eligible)).body.token;
+    const { body: legacySession } = await session(eligible);
+    const token = legacySession.token;
+    assert.equal(legacySession.monitoringTranscriptReference, undefined);
     const first = { token, requestSeq: 1, message: "Ahoj", locale: "cs" };
     const final = await f.send("/api/ai/chat", first);
     assert.equal(final.status, 200);
@@ -2354,6 +2357,150 @@ test("unconfigured monitoring and an unavailable monitor leave AI responses usab
     } finally {
       await f.service.close();
     }
+  }
+});
+
+const transcriptNotice = {
+  noticeVersion: CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION,
+  controller: "Správce testovací hry",
+  contactEmail: "privacy@example.test",
+} as const;
+
+test("database transcripts require current explicit consent and a registered conversation", async () => {
+  type Monitor = NonNullable<CrazyTypkaServiceOptions["monitoring"]>;
+  const records: Parameters<Monitor["enqueue"]>[0][] = [];
+  const registrations: [string, number][] = [];
+  const instant = Date.parse("2026-11-13T12:00:00Z");
+  let failRegistration = false;
+  const f = fixture({
+    now: () => instant,
+    monitoring: {
+      notice: transcriptNotice,
+      enqueue: (record) => records.push(record),
+      consent: {
+        async register(id, at) {
+          if (failRegistration) throw new Error("private database detail");
+          registrations.push([id, at]);
+        },
+        async withdraw() {},
+      },
+    },
+  });
+  const session = (body: unknown) => f.send("/api/ai/session", body);
+  const chat = (token: string) => f.send("/api/ai/chat", {
+    token, requestSeq: 1, message: "Ahoj", locale: "cs",
+  });
+  try {
+    assert.deepEqual((await f.send("/api/ai/status", undefined, "GET")).body, {
+      enabled: true, monitoring: transcriptNotice,
+    });
+    for (const body of [
+      {},
+      { monitoringNoticeVersion: CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION },
+      { monitoringConsentVersion: CRAZY_TYPKA_MONITORING_NOTICE_VERSION },
+    ]) {
+      const issued = await session(body);
+      assert.equal(issued.status, 201);
+      assert.notEqual(issued.body.monitoringConsentAccepted, true);
+      assert.equal(issued.body.monitoringTranscriptReference, undefined);
+      assert.equal((await chat(issued.body.token)).status, 200);
+    }
+    assert.equal(registrations.length, 0);
+    assert.equal(records.length, 0);
+    assert.equal((await session({
+      monitoringNoticeVersion: CRAZY_TYPKA_MONITORING_NOTICE_VERSION,
+      monitoringConsentVersion: CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION,
+    })).status, 400);
+
+    const optIn = { monitoringConsentVersion: CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION };
+    const issued = await session(optIn);
+    assert.equal(issued.status, 201);
+    assert.equal(issued.body.monitoringConsentAccepted, true);
+    assert.equal(registrations.length, 1);
+    assert.equal(issued.body.monitoringTranscriptReference, registrations[0][0]);
+    assert.equal(registrations[0][1], instant);
+    const answer = await chat(issued.body.token);
+    assert.equal(answer.status, 200);
+    assert.deepEqual((await chat(issued.body.token)).body, answer.body);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].conversationId, registrations[0][0]);
+    assert.deepEqual(records[0].answer, answer.body);
+
+    failRegistration = true;
+    const unavailable = await session(optIn);
+    assert.equal(unavailable.status, 201);
+    assert.equal(unavailable.body.monitoringConsentAccepted, false);
+    assert.equal(unavailable.body.monitoringTranscriptReference, undefined);
+    assert.equal((await chat(unavailable.body.token)).status, 200);
+    assert.equal(records.length, 1);
+  } finally {
+    await f.service.close();
+  }
+});
+
+test("withdrawal stops capture before deletion and can retry with the active bearer", async () => {
+  const records: string[] = [];
+  let startDeletion!: () => void;
+  const deletionStarted = new Promise<void>((resolve) => { startDeletion = resolve; });
+  let failDeletion!: (reason: Error) => void;
+  const firstDeletion = new Promise<void>((_, reject) => { failDeletion = reject; });
+  void firstDeletion.catch(() => {});
+  let instant = Date.parse("2026-11-13T12:00:00Z");
+  let registeredId: string | undefined;
+  let deleteCalls = 0;
+  const f = fixture({
+    now: () => instant,
+    monitoring: {
+      notice: transcriptNotice,
+      enqueue: (record) => records.push(record.conversationId),
+      consent: {
+        async register(id) { registeredId = id; },
+        async withdraw(id) {
+          assert.equal(id, registeredId);
+          if (++deleteCalls === 1) {
+            startDeletion();
+            await firstDeletion;
+          }
+        },
+      },
+    },
+  });
+  const endpoint = "/api/ai/consent/withdraw";
+  try {
+    assert.equal((await f.send(endpoint)).status, 401);
+    const issued = await f.send("/api/ai/session", {
+      monitoringConsentVersion: CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION,
+    });
+    const { token } = issued.body;
+    const auth = { authorization: `Bearer ${token}` };
+    assert.equal((await f.send(endpoint, {}, "POST", { ...auth, "content-length": "2" })).status, 400);
+    const chat = (requestSeq: number, message: string) => f.send("/api/ai/chat", {
+      token, requestSeq, message, locale: "cs",
+    });
+    assert.equal((await chat(1, "Ahoj")).status, 200);
+    assert.deepEqual(records, [registeredId]);
+    const withdrawing = f.send(endpoint, undefined, "POST", auth);
+    await deletionStarted;
+    const duplicate = f.send(endpoint, undefined, "POST", auth);
+    assert.equal((await chat(2, "Kde najdu pravidla kolejí?")).status, 200);
+    assert.deepEqual(records, [registeredId]);
+    failDeletion(new Error("private database detail"));
+    for (const result of await Promise.all([withdrawing, duplicate])) {
+      assert.equal(result.status, 503);
+      assert.deepEqual(result.body, { error: "unavailable" });
+    }
+    assert.equal(deleteCalls, 1);
+    assert.equal((await f.send(endpoint, undefined, "POST", auth)).status, 204);
+    assert.equal((await f.send(endpoint, undefined, "POST", auth)).status, 204);
+    assert.equal(deleteCalls, 2);
+    assert.equal((await chat(3, "A kde najdu další informace?")).status, 200);
+    assert.deepEqual(records, [registeredId]);
+    instant = issued.body.expiresAt;
+    assert.equal((await f.send(endpoint, undefined, "POST", auth)).status, 401);
+    assert.equal(deleteCalls, 2);
+  } finally {
+    failDeletion(new Error("fixture cleanup"));
+    await f.service.close();
   }
 });
 test("client history/roles and invalid messages are rejected before provider calls", async () => {

@@ -15,6 +15,10 @@ concurrency:
 jobs:
   feedback-browser:
     runs-on: ubuntu-24.04
+    container:
+      # Match the Chromium binaries and system libraries to the locked Playwright.
+      image: mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
+      options: --ipc=host
     timeout-minutes: 15
     steps:
       - name: Checkout source
@@ -32,7 +36,5 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Run focused feedback CPU tests
         run: pnpm exec tsx --test tests/feedback-outbox.test.ts tests/feedback-form.test.ts
-      - name: Install matching Chromium and system dependencies
-        run: pnpm exec playwright install --with-deps chromium
       - name: Run real React and native IndexedDB browser regression
         run: pnpm exec tsx scripts/feedback-browser.ts

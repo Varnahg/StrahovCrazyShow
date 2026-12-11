@@ -42,6 +42,183 @@ async function fixture(t: TestContext) {
   return directory;
 }
 
+test("driving hitch joins the previous callback to late browser observations and the matching GPU result", async (t) => {
+  const directory = await fixture(t);
+  const path = join(directory, id + ".jsonl");
+  const bounds = { intervalStartMs: 100, intervalEndMs: 415, rendererId: "game-1", sourceEngineFrameId: 7 };
+  await writeFile(path, row(0, [
+    record(0, "browser-capabilities", { longtask: true, longAnimationFrame: true }, 0),
+    record(1, "frame-hitch", {
+      frameMs: 315, visibility: "visible", context: { speed: -4, vehicle: true },
+      previousFrame: { frameStartedAtMs: 100, callbackCpuMs: 29 },
+      intervalEndMs: 415, eventLoop: { deliveries: 6, maxSilenceMs: 40, complete: true },
+    }, 420),
+    record(2, "hitch-engine", { ...bounds, stage: "detected", afterEngineMs: 280, next: { rafStartMs: 413 }, gpu: { status: "pending" } }, 425),
+    record(3, "longtask", { startTime: 120, duration: 50 }, 440),
+    record(4, "long-animation-frame", { startTime: 120, duration: 310, renderStart: 414,
+      scripts: [{ startTime: 121, duration: 20 }, { startTime: 135, duration: 20 }, { duration: 300 }] }, 450),
+    record(5, "hitch-engine", { ...bounds, sourceEngineFrameId: 8, stage: "gpu-update", gpu: { status: "wrong-frame" } }, 460),
+    record(6, "hitch-engine", { ...bounds, stage: "gpu-update", gpu: { status: "ready", hostSubmittedAtMs: [130], passes: [{durationMs: 3}] } }, 475),
+    record(7, "tree-detail-prepared", { worker: false, prepareStartedAtMs: 125, prepareMs: 10 }, 480),
+    record(8, "tree-detail-prepared", { worker: true, prepareStartedAtMs: 135, prepareMs: 50 }, 490),
+    record(9, "session-end", {}, 500),
+  ]));
+  const result = await summarizeDiagnosticFiles([path]);
+  const [hitch] = result.worstSampledDrivingIntervals;
+  assert.equal(hitch.afterCallbackMs, 286);
+  assert.equal(hitch.afterEngineMs, 280);
+  assert.equal(hitch.reportedLongTaskMs, 41);
+  assert.equal(hitch.timedScriptSpanMs, 26);
+  assert.equal(hitch.gpu.status, "ready");
+  assert.equal(hitch.longestMeasuredGpuPassMs, 3);
+  assert.equal(hitch.lastObservedSubmitToNextRafMs, 283);
+  assert.equal(hitch.observedMainTreePrepareMs, 6);
+  assert.deepEqual(hitch.renderStartsMs, [414]);
+});
+
+test("older driving logs retain real host gaps without attributing them to GPU, timers or JS", async (t) => {
+  const path = join(await fixture(t), id + ".jsonl");
+  await writeFile(path, row(0, [record(0, "frame-hitch", {
+    frameMs: 200, visibility: "visible", context: { speed: 2, vehicle: true },
+    intervalEndMs: 300, previousFrame: { frameStartedAtMs: 100, callbackCpuMs: 21 },
+  })]));
+  const [hitch] = (await summarizeDiagnosticFiles([path])).worstSampledDrivingIntervals;
+  assert.equal(hitch.afterCallbackMs, 179);
+  for (const field of ["afterEngineMs", "reportedLongTaskMs", "timedScriptSpanMs", "gpu", "eventLoop"])
+    assert.equal(hitch[field], null);
+  assert.equal(hitch.gpuClock, null);
+  assert.equal(hitch.sourceRaf.status, "unavailable-host-boundaries");
+  assert.equal(hitch.conditions.scope, "unknown");
+});
+
+test("previous Babylon rAF, reported presentation and GPU clocks retain their independent scopes", async (t) => {
+  const directory = await fixture(t);
+  const path = join(directory, id + ".jsonl");
+  const bounds = {
+    intervalStartMs: 100, intervalEndMs: 400, sourceEngineFrameId: 7, nextEngineFrameId: 8, rendererId: 2,
+    previous: { rafStartMs: 99, engineBeginMs: 99, gameStartMs: 100, gameEndMs: 128.5, engineEndMs: 129, rafEndMs: 130 },
+    next: { rafStartMs: 399, gameStartMs: 400 },
+  };
+  const rendering = { graphicsApplying: false, settingsRevision: 1, quality: "medium", renderScale: 1 };
+  const script = {
+    source: "/assets/babylon-FKMsTNbu.js", sourceCategory: "babylon-bundle", position: 318086,
+    invokerType: "user-callback", invokerCategory: "animation-frame", windowAttribution: "self",
+    startTime: 98.9, duration: 31.2,
+  };
+  const loaf = { startTime: 92, duration: 39, scripts: [script], paintTime: 132, presentationTime: 450 };
+  const pair = { submitId: 91, passIndex: 0, scope: "main", status: "positive", beginNs: "90071992547409930", endNs: "90071992551409930" };
+  const gpu = {
+    epoch: 3, status: "ready", reason: "ordered-readback", submitIds: [91], hostSubmittedAtMs: [128.8],
+    passes: [{ submitId: 91, scope: "main", passIndex: 0, durationMs: 4, mapDeliveryMs: 42 }],
+    droppedPasses: 0, expectedPasses: 2, validPairs: 2,
+    coverageComplete: true, passSumMs: 4, passSpanMs: 6, pairs: [pair,
+      { ...pair, scope: "rtt", passIndex: 1, status: "equal", beginNs: "90071992553409930", endNs: "90071992553409930" }],
+  };
+  const gap = record(3, "frame-hitch", {
+    visibility: "visible", previousContext: { rendering }, context: { speed: -4, vehicle: true, rendering },
+    frameMs: 300, intervalEndMs: 400, previousFrame: { frameStartedAtMs: 100, callbackCpuMs: 28.5 },
+  }, 415);
+  const fixed = [
+    record(0, "browser-state", { visibility: "visible", focused: true }, 20),
+    record(1, "hitch-engine", { ...bounds, stage: "detected", gpu: { epoch: 3, submitIds: [91] } }, 400),
+    record(2, "network-correction", { correctionMetres: 2, delivery: { callbackReceivedAtMs: 392, reconcileStartedAtMs: 402 } }, 403),
+    gap,
+    record(4, "long-animation-frame", { ...loaf, startTime: 131, duration: 311, paintTime: 443, presentationTime: 455,
+      scripts: [{ ...script, startTime: 399, duration: 40 }] }, 458),
+    record(5, "long-animation-frame", { ...loaf, scripts: [{ ...script, source: "/assets/game-FKMsTNbu.js" }] }, 460),
+  ];
+  async function analyze(observation: object, receipt: object, more: unknown[] = [], detected = fixed[1]) {
+    await writeFile(path, row(0, [fixed[0], detected, ...fixed.slice(2),
+      record(6, "long-animation-frame", observation, 461),
+      record(7, "hitch-engine", { ...bounds, stage: "gpu-update", gpu: receipt }, 462), ...more]));
+    return (await summarizeDiagnosticFiles([path])).worstSampledDrivingIntervals[0];
+  }
+  const h = await analyze(loaf, gpu);
+  assert.equal(h.sourceRaf.seq, 6);
+  assert.equal(h.sourceRaf.source, script.source);
+  assert.equal(h.sourceRaf.position, script.position);
+  assert.equal(h.sourceRaf.paintToPresentationMs, 318);
+  assert.equal(h.sourceRaf.presentationMinusNextRafMs, 51);
+  assert.equal(h.sourceRaf.presentationStatus, "reported-after-next-raf");
+  assert.equal(h.conditions.scope, "focused-stable");
+  assert.equal(h.hostTiming, "mostly-outside-raf");
+  assert.deepEqual(h.hostSegments, { gameMs: 28.5, gameEndToRafEndMs: 1.5, rafEndToNextRafMs: 269, nextRafToGameMs: 1 });
+  assert.equal(h.networkInRafGap.events[0].callbackInside, true);
+  assert.equal(h.networkInRafGap.events[0].reconcileInside, false);
+  assert.equal(h.gpuClock.passSpanMs, 6);
+  assert.equal(h.gpuClock.passSumMs, 4);
+  assert.equal(h.gpuSpanScope, "span-at-most-half-host-interval");
+  assert.deepEqual(h.deliveryBound, {
+    lastSubmitId: 91, mapDeliveryMs: 42, latestDeliveryMs: 171, waitAfterReadbackAtLeastMs: 228,
+  });
+  const delayed = await analyze(loaf, { ...gpu, passes: [{ ...gpu.passes[0], mapDeliveryMs: 310 }] });
+  assert.equal(delayed.deliveryBound.waitAfterReadbackAtLeastMs, 0);
+  const laterSubmit = await analyze(loaf, { ...gpu, submitIds: [91,92], hostSubmittedAtMs: [128.8,128.9] }, [],
+    record(1, "hitch-engine", { ...bounds, stage: "detected", gpu: { epoch: 3, submitIds: [91,92] } }, 400));
+  assert.equal(laterSubmit.engineMatch, "matched");
+  assert.equal(laterSubmit.deliveryBound, null);
+  for (const altered of [
+    { ...script, duration: 29 }, { ...script, startTime: 97.9, duration: 32.2 },
+    { ...script, invokerCategory: "timer" }, { ...script, windowAttribution: "other" },
+    { ...script, source: "/assets/babylon-FKMsTNbu.js?extra" }, { ...script, position: null },
+    { ...script, endTime: 140 },
+  ]) {
+    const result = await analyze({ ...loaf, scripts: [altered] }, gpu);
+    assert.equal(result.sourceRaf.status, "no-source-match");
+  }
+  const ambiguous = await analyze(loaf, gpu, [record(8, "long-animation-frame", loaf, 463)]);
+  assert.equal(ambiguous.sourceRaf.status, "ambiguous");
+  const truncated = await analyze({ ...loaf, scriptCount: 2, omittedScripts: 1 }, gpu);
+  assert.equal(truncated.sourceRaf.status, "incomplete-script-list");
+  const conflictingTimes = await analyze({ ...loaf, presentationTime: 126 }, gpu);
+  assert.equal(conflictingTimes.sourceRaf.presentationStatus, "inconsistent-times");
+  assert.equal(conflictingTimes.sourceRaf.paintToPresentationMs, null);
+  const hidden = await analyze(loaf, gpu, [record(8, "browser-state", { visibility: "visible", focused: false }, 280)]);
+  assert.equal(hidden.conditions.scope, "excluded-focus-settings-or-benchmark");
+  const applying = await analyze(loaf, gpu, [record(8, "visual-settings-request", {}, 300)]);
+  assert.equal(applying.conditions.scope, "excluded-focus-settings-or-benchmark");
+  const conflict = await analyze(loaf, { ...gpu, epoch: 5 });
+  assert.equal(conflict.engineMatch, "conflicting-gpu-identity");
+  assert.equal(conflict.gpuClock, null);
+  const unavailable = await analyze(loaf, { ...gpu, validPairs: 1, expectedPasses: 2, pairs: [pair],
+    coverageComplete: false, passSpanMs: null });
+  assert.equal(unavailable.gpuClock.status, "partial");
+  assert.equal(unavailable.gpuClock.passSumMs, 4);
+  assert.equal(unavailable.gpuClock.passSpanMs, null);
+  assert.equal(unavailable.deliveryBound, null);
+  const historyOnly = await analyze(loaf, { ...gpu, validPairs: 0, expectedPasses: 1,
+    pairs: [{ ...pair, beginNs: null, endNs: null, status: "unavailable" }],
+    passes: [{ submitId: 91, scope: "main", passIndex: 0, durationMs: 4 }],
+    coverageComplete: false, passSpanMs: null });
+  assert.equal(historyOnly.gpuClock.passSumMs, 4);
+  assert.equal(historyOnly.gpuClock.passSpanMs, null);
+  const zeroPass = await analyze(loaf, { ...gpu, validPairs: 1, expectedPasses: 1,
+    pairs: [{ ...pair, beginNs: "223", endNs: "223", status: "equal" }], passSumMs: 0, passSpanMs: 0 });
+  assert.equal(zeroPass.gpuClock.passSpanMs, 0);
+  assert.equal(zeroPass.deliveryBound, null);
+  const mappedEqual = await analyze(loaf, { ...gpu, validPairs: 1, expectedPasses: 1, passes: [],
+    pairs: [{ ...pair, beginNs: "223", endNs: "223", status: "equal", mapDeliveryMs: 42 }],
+    passSumMs: 0, passSpanMs: 0 });
+  assert.equal(mappedEqual.deliveryBound.waitAfterReadbackAtLeastMs, 228);
+  const disagreeingClock = await analyze(loaf, { ...gpu,
+    pairs: [{ ...pair, mapDeliveryMs: 50 }, gpu.pairs[1]] });
+  assert.equal(disagreeingClock.deliveryBound, null);
+  const invalidHardware = await analyze(loaf, { ...gpu, validPairs: 0, expectedPasses: 1,
+    pairs: [{ ...pair, beginNs: "2", endNs: "0", status: "zero-end" }], passSumMs: null, passSpanMs: null });
+  assert.equal(invalidHardware.gpuClock.status, "all-pairs-reported");
+  assert.equal(invalidHardware.gpuClock.validPairs, 0);
+  assert.equal(invalidHardware.gpuClock.passSpanMs, null);
+  const noPresentation = await analyze({ ...loaf, presentationTime: null }, gpu);
+  assert.equal(noPresentation.sourceRaf.status, "matched");
+  assert.equal(noPresentation.sourceRaf.paintToPresentationMs, null);
+  for (const change of [{ passSumMs: 40 }, { passSpanMs: 60 },
+    { pairs: [pair, pair] }, { pairs: [{ ...pair, beginNs: "18446744073709551616" }] }]) {
+    const invalid = await analyze(loaf, { ...gpu, ...change });
+    assert.equal(invalid.gpuClock.status, "inconsistent");
+    assert.equal(invalid.gpuSpanScope, "unavailable");
+  }
+});
+
 test("report computes global percentiles from raw intervals, separating hidden frames", async (t) => {
   const directory = await fixture(t),
     path = join(directory, id + ".jsonl");
@@ -1147,6 +1324,8 @@ test("formatter accepts a stored legacy report without serverClock and does not 
   await writeFile(path, row(0, [record(0, "session-end", {})]));
   const legacy = await summarizeDiagnosticFiles([path]);
   delete legacy.serverClock;
+  delete legacy.drivingIntervalCoverage;
+  legacy.worstSampledDrivingIntervals = [{ seq: 1, intervalMs: 120, toMs: 200 }];
   const before = JSON.stringify(legacy);
   assert.match(
     formatDiagnosticsReport({ sessions: [legacy], warnings: [] }),

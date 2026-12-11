@@ -4,7 +4,10 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { Pool, type QueryResultRow } from "pg";
-import { CRAZY_TYPKA_SPEAKER } from "../shared/crazy-typka.ts";
+import {
+  CRAZY_TYPKA_SPEAKER,
+  CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION,
+} from "../shared/crazy-typka.ts";
 import { createChatMonitorStore, type ChatMonitorTurn } from "../server/chat-monitor-store.ts";
 
 function exchange(conversationId: string, requestSeq: number, completedAt = Date.now()): ChatMonitorTurn {
@@ -86,6 +89,31 @@ test("storage projects only the transcript fields and sanitizes read failures", 
   }
 });
 
+test("withdrawal clears queued exchanges for just the withdrawn conversation", async () => {
+  const withdrawn = randomUUID();
+  const retained = randomUUID();
+  const writes: string[] = [];
+  const store = createChatMonitorStore("unused", {
+    requireConsent: true,
+    pool: {
+      async query<Row extends QueryResultRow>(sql: string, values?: unknown[]) {
+        if (sql.includes("INSERT INTO chat_monitor.exchanges")) writes.push(String(values?.[0]));
+        return { rows: [] as Row[] };
+      },
+      async end() {},
+    },
+  });
+  try {
+    store.enqueue(exchange(withdrawn, 1));
+    store.enqueue(exchange(retained, 1));
+    store.enqueue(exchange(withdrawn, 2));
+    await store.withdrawConsent(withdrawn);
+  } finally {
+    await store.close();
+  }
+  assert.deepEqual(writes, [retained]);
+});
+
 const testDatabase = process.env.CHAT_MONITOR_TEST_DATABASE_URL;
 
 test("PostgreSQL transcript persistence, cursor, read audit, retention and logging fence", {
@@ -146,7 +174,7 @@ test("PostgreSQL transcript persistence, cursor, read audit, retention and loggi
     assert.equal(summary.lastSeenAt.valueOf(), second.completedAt);
 
     const expiredId = randomUUID();
-    await setup.query(`INSERT INTO chat_monitor.conversations VALUES
+    await setup.query(`INSERT INTO chat_monitor.conversations (id, first_seen_at, expires_at) VALUES
       ($1, '2000-01-31T12:45:23Z', '2000-04-30T12:45:23Z')`, [expiredId]);
     await setup.query("INSERT INTO chat_monitor.exchanges VALUES ($1, 1, now(), $2)", [expiredId, Buffer.from("{}")]);
     await setup.query("INSERT INTO chat_monitor.reads (conversation_id, github_id) VALUES ($1, 12345)", [expiredId]);
@@ -160,6 +188,33 @@ test("PostgreSQL transcript persistence, cursor, read audit, retention and loggi
       EXISTS(SELECT FROM chat_monitor.exchanges WHERE conversation_id = $1) AS exchange,
       EXISTS(SELECT FROM chat_monitor.reads WHERE conversation_id = $1) AS audit`, [expiredId]);
     assert.deepEqual(expired.rows, [{ conversation: false, exchange: false, audit: false }]);
+
+    const consentedId = randomUUID();
+    const consentedWriter = createChatMonitorStore(connectionString, { requireConsent: true });
+    stores.push(consentedWriter);
+    await consentedWriter.registerConsent(consentedId, start);
+    consentedWriter.enqueue(exchange(consentedId, 1, start + 1000));
+    await consentedWriter.close();
+    assert.equal(consentedWriter.getDroppedCount(), 0);
+    const consent = await setup.query(`
+      SELECT consented_at, consent_version, count(exchanges.request_seq)::int AS exchanges
+      FROM chat_monitor.conversations
+      JOIN chat_monitor.exchanges ON conversation_id = id
+      WHERE id = $1 GROUP BY id`, [consentedId]);
+    assert.deepEqual(consent.rows, [{
+      consented_at: new Date(start),
+      consent_version: CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION,
+      exchanges: 1,
+    }]);
+    const withdrawal = createChatMonitorStore(connectionString, { requireConsent: true });
+    stores.push(withdrawal);
+    await withdrawal.withdrawConsent(consentedId);
+    withdrawal.enqueue(exchange(consentedId, 2, start + 2000));
+    await withdrawal.close();
+    const afterWithdrawal = await setup.query(`SELECT
+      EXISTS(SELECT FROM chat_monitor.conversations WHERE id = $1) AS conversation,
+      EXISTS(SELECT FROM chat_monitor.exchanges WHERE conversation_id = $1) AS exchange`, [consentedId]);
+    assert.deepEqual(afterWithdrawal.rows, [{ conversation: false, exchange: false }]);
 
     const unsafeUrl = new URL(connectionString);
     unsafeUrl.searchParams.set("options", "-c log_parameter_max_length=-1");

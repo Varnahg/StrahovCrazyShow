@@ -113,6 +113,222 @@ export function diagnosticsByteLength(value: unknown): number {
   return encoder.encode(JSON.stringify(value)).byteLength;
 }
 
+const metric = (v: unknown): number | null =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+const integer = (v: unknown): number | null => (Number.isSafeInteger(v) ? metric(v) : null);
+const objectData = (v: DiagnosticsValue | undefined): DiagnosticsData =>
+  v && typeof v === "object" && !Array.isArray(v) ? v : {};
+const enumValue = (v: unknown, values: readonly string[]): string | null =>
+  typeof v === "string" && values.includes(v) ? v : null;
+// GPU timestamps can exceed Number.MAX_SAFE_INTEGER. Preserve the observed
+// unsigned ticks through both projections without rounding them into equality.
+function timestampTicks(value: unknown): string | null {
+  if (typeof value !== "string" || !/^(?:0|[1-9]\d{0,19})$/.test(value)) return null;
+  return value.length !== 20 || value <= "18446744073709551615" ? value : null;
+}
+const gpuPassScopes = ["main", "rtt", "compute", "frame", "other"];
+const gpuPairStates = [
+  "positive", "equal", "zero-begin", "zero-end", "zero-both", "inverted", "unsafe-duration", "unavailable",
+];
+const timingFields = (data: DiagnosticsData, keys: readonly string[]) =>
+  Object.fromEntries(keys.map((k) => [k, metric(data[k])]));
+const endOf = (start: unknown, length: unknown): number | null => {
+  const startedAt = metric(start);
+  const duration = metric(length);
+  return startedAt === null || duration === null ? null : metric(startedAt + duration);
+};
+
+const invokerTypes = [
+  "classic-script",
+  "module-script",
+  "event-listener",
+  "user-callback",
+  "resolve-promise",
+  "reject-promise",
+];
+const sourceCategories = [
+  "babylon-bundle",
+  "game-bundle",
+  "app-bundle",
+  "same-origin",
+  "other-origin",
+];
+const gpuReasons = [
+  "awaiting-readback",
+  "ordered-readback",
+  "unsupported",
+  "timer-disabled",
+  "no-submit",
+  "no-records",
+  "missing-pairs",
+  "invalid-pairs",
+  "pass-order",
+  "readback-timeout",
+  "epoch-changed",
+  "capacity",
+  "disposed",
+];
+export function diagnosticsBundlePath(value: unknown): string | null {
+  return typeof value === "string" &&
+    /^\/assets\/(?:babylon|game|index)-[A-Za-z0-9_-]{8}\.js$/.test(value)
+    ? value
+    : null;
+}
+
+/** Re-project free-text browser attribution on both sides of the wire. The
+ * raw invoker can contain DOM IDs and user-selected element names or URLs. */
+export function sanitizeDiagnosticsRecordData(kind: string, value: unknown): DiagnosticsData {
+  const data = sanitizeDiagnosticsData(value);
+  if (kind === "longtask")
+    return {
+      ...timingFields(data, ["startTime", "duration"]),
+      endTime: endOf(data.startTime, data.duration),
+    };
+  if (kind === "long-animation-frame") {
+    const rawScripts = Array.isArray(data.scripts) ? data.scripts : null;
+    const scripts =
+      rawScripts?.slice(0, 8).map((item) => {
+        const s = objectData(item);
+        return {
+          ...timingFields(s, [
+            "startTime",
+            "duration",
+            "executionStart",
+            "pauseDuration",
+            "forcedStyleAndLayoutDuration",
+            "forcedStyleDuration",
+            "forcedLayoutDuration",
+          ]),
+          endTime: endOf(s.startTime, s.duration),
+          source: diagnosticsBundlePath(s.source),
+          position: integer(s.position),
+          sourceLine: integer(s.sourceLine),
+          sourceColumn: integer(s.sourceColumn),
+          sourceCategory: enumValue(s.sourceCategory, sourceCategories),
+          invokerType: enumValue(s.invokerType, invokerTypes),
+          invokerCategory: enumValue(s.invokerCategory, ["animation-frame", "timer"]),
+          windowAttribution: enumValue(s.windowAttribution, [
+            "self",
+            "descendant",
+            "ancestor",
+            "same-page",
+            "other",
+          ]),
+        };
+      }) ?? null;
+    const count =
+      rawScripts === null ? null : Math.max(rawScripts.length, integer(data.scriptCount) ?? 0);
+    return {
+      ...timingFields(data, [
+        "startTime",
+        "duration",
+        "renderStart",
+        "styleAndLayoutStart",
+        "firstUIEventTimestamp",
+        "blockingDuration",
+        "styleDuration",
+        "layoutDuration",
+        "paintTime",
+        "presentationTime",
+      ]),
+      endTime: endOf(data.startTime, data.duration),
+      scriptCount: count,
+      omittedScripts: count === null ? null : count - scripts!.length,
+      scripts,
+    };
+  }
+  if (kind === "hitch-engine") {
+    const previous = objectData(data.previous);
+    const next = objectData(data.next);
+    const gpu = objectData(data.gpu);
+    const gameState = (v: unknown) => enumValue(v, ["running", "graphics-applying"]);
+    return {
+      schema: integer(data.schema),
+      stage: enumValue(data.stage, ["detected", "gpu-update"]),
+      rendererId: integer(data.rendererId),
+      sourceEngineFrameId: integer(data.sourceEngineFrameId),
+      nextEngineFrameId: integer(data.nextEngineFrameId),
+      ...timingFields(data, [
+        "intervalStartMs",
+        "intervalEndMs",
+        "intervalMs",
+        "reportedAtMs",
+        "afterGameMs",
+        "afterEngineMs",
+        "outsideRafMs",
+      ]),
+      previous:
+        data.previous == null
+          ? null
+          : {
+              ...timingFields(previous, [
+                "rafStartMs",
+                "rafEndMs",
+                "engineBeginMs",
+                "engineEndMs",
+                "gameStartMs",
+                "gameEndMs",
+              ]),
+              gameState: gameState(previous.gameState),
+            },
+      next:
+        data.next == null
+          ? null
+          : {
+              ...timingFields(next, ["rafStartMs", "engineBeginMs", "gameStartMs"]),
+              gameState: gameState(next.gameState),
+            },
+      gpu:
+        data.gpu == null
+          ? null
+          : {
+              status: enumValue(gpu.status, ["pending", "ready", "partial", "unavailable"]),
+              reason: enumValue(gpu.reason, gpuReasons),
+              epoch: integer(gpu.epoch),
+              submitIds: Array.isArray(gpu.submitIds)
+                ? gpu.submitIds.slice(0, 4).map(integer)
+                : null,
+              hostSubmittedAtMs: Array.isArray(gpu.hostSubmittedAtMs)
+                ? gpu.hostSubmittedAtMs.slice(0, 4).map(metric)
+                : null,
+              expectedPasses: integer(gpu.expectedPasses),
+              receivedPasses: integer(gpu.receivedPasses),
+              droppedPasses: integer(gpu.droppedPasses),
+              ...(Array.isArray(gpu.pairs) ? {
+                coverageComplete: gpu.pairs.length <= 16 && gpu.coverageComplete === true,
+                validPairs: integer(gpu.validPairs),
+                passSumMs: metric(gpu.passSumMs),
+                passSpanMs: metric(gpu.passSpanMs),
+                pairs: gpu.pairs.slice(0, 16).map(item => {
+                  const p = objectData(item);
+                  return {
+                    submitId: integer(p.submitId),
+                    passIndex: integer(p.passIndex),
+                    scope: enumValue(p.scope, gpuPassScopes),
+                    status: enumValue(p.status, gpuPairStates),
+                    beginNs: timestampTicks(p.beginNs),
+                    endNs: timestampTicks(p.endNs),
+                    mapDeliveryMs: metric(p.mapDeliveryMs),
+                  };
+                }),
+              } : {}),
+              passes: Array.isArray(gpu.passes)
+                ? gpu.passes.slice(0, 16).map((item) => {
+                    const p = objectData(item);
+                    return {
+                      submitId: integer(p.submitId),
+                      passIndex: integer(p.passIndex),
+                      scope: enumValue(p.scope, gpuPassScopes),
+                      ...timingFields(p, ["durationMs", "mapDeliveryMs"]),
+                    };
+                  })
+                : null,
+            },
+    };
+  }
+  return data;
+}
+
 export function isDiagnosticsKind(kind: string): boolean {
   return safeKind.test(kind);
 }
@@ -158,7 +374,7 @@ export function validateDiagnosticsBatch(
         seq: candidate.seq,
         atMs: candidate.atMs,
         kind: candidate.kind,
-        data: sanitizeDiagnosticsData(candidate.data),
+        data: sanitizeDiagnosticsRecordData(candidate.kind, candidate.data),
       });
     }
   } catch {

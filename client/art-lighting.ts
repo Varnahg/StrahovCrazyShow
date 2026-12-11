@@ -17,6 +17,7 @@ import type { DirectionalLight } from "@babylonjs/core/Lights/directionalLight";
 import type { HemisphericLight } from "@babylonjs/core/Lights/hemisphericLight";
 import type { PointLight } from "@babylonjs/core/Lights/pointLight";
 import type { Mesh } from "@babylonjs/core/Meshes/mesh";
+import { DriveStreetLightSlot } from "./drive-street-light-slot";
 import {
   createSkyFirstMaterialComparator,
   createSkyFirstOpaqueComparator,
@@ -60,6 +61,7 @@ export interface ArtLightingInput {
   headlightRequested?: boolean;
   /** Actual enabled local sources, e.g. the B6 interior fill. */
   extraPracticalLightSlots?: number;
+  driveStreetSlot?: boolean;
 }
 
 const c = (hex: string) => Color3.FromHexString(hex);
@@ -253,6 +255,7 @@ type LightingState = {
   sampleVisibility: number | undefined;
   nearest: PointLight[];
   streetCapacity: number;
+  driveStreetSlot?: DriveStreetLightSlot;
   windows: StandardMaterial[];
   windowInstant: number;
   windowActivity: number;
@@ -495,8 +498,14 @@ export function applyArtLighting(
       .sort((a, b) => distance(a) - distance(b))
       .slice(0, streetCapacity);
   }
+  let useDriveSlot = false;
+  if (input.driveStreetSlot && context.quality === "low" && headlightActive && !extraSlots && streetCapacity === 1) {
+    state.driveStreetSlot ??= new DriveStreetLightSlot(context.scene);
+    useDriveSlot = state.driveStreetSlot.update(context.lights, state.nearest[0], sample.night * 0.7,
+      context.ambient, context.sun, keyEnabled);
+  } else state.driveStreetSlot?.disable();
   for (const light of context.lights) {
-    const enabled = sample.night > 0.01 && state.nearest.includes(light);
+    const enabled = !useDriveSlot && sample.night > 0.01 && state.nearest.includes(light);
     // Light.setEnabled resyncs every scene mesh even if its state is unchanged.
     if (light.isEnabled(false) !== enabled) light.setEnabled(enabled);
     light.intensity = enabled ? sample.night * 0.7 : 0;

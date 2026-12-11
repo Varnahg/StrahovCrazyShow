@@ -1,6 +1,7 @@
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { Pool, type QueryResultRow } from "pg";
 import {
+  CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION,
   isCrazyTypkaChatResponse,
   isCrazyTypkaRequestSeq,
   type CrazyTypkaChatResponse,
@@ -26,6 +27,8 @@ export type ChatMonitorConversation = {
 };
 export type ChatMonitorStore = {
   enqueue(turn: ChatMonitorTurn): void;
+  registerConsent(conversationId: string, consentedAt: number): Promise<void>;
+  withdrawConsent(conversationId: string): Promise<void>;
   listConversations(options?: { before?: string }): Promise<{
     conversations: ChatMonitorConversation[];
     nextCursor?: string;
@@ -69,6 +72,30 @@ const appendSql = `
   INSERT INTO chat_monitor.exchanges (conversation_id, request_seq, completed_at, payload)
   SELECT id, $3::bigint, $2::timestamptz, $4::bytea FROM conversation
   ON CONFLICT (conversation_id, request_seq) DO NOTHING`;
+
+const registerConsentSql = `
+  INSERT INTO chat_monitor.conversations
+    (id, first_seen_at, expires_at, consented_at, consent_version)
+  VALUES (
+    $1::uuid, $2::timestamptz,
+    (($2::timestamptz AT TIME ZONE 'UTC') + INTERVAL '3 months') AT TIME ZONE 'UTC',
+    $2::timestamptz, ${CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION}
+  )`;
+
+// The parent row must survive until the insert commits. A withdrawal that
+// wins the lock first leaves no parent for this or any later append.
+const appendConsentedSql = `
+  INSERT INTO chat_monitor.exchanges (conversation_id, request_seq, completed_at, payload)
+  SELECT id, $3::bigint, $2::timestamptz, $4::bytea
+  FROM chat_monitor.conversations
+  WHERE id = $1::uuid AND expires_at > statement_timestamp()
+    AND consent_version = ${CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION}
+  FOR KEY SHARE
+  ON CONFLICT DO NOTHING`;
+
+const withdrawConsentSql = `
+  DELETE FROM chat_monitor.conversations
+  WHERE id = $1::uuid AND consent_version = ${CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION}`;
 
 const listSql = `
   WITH page AS (
@@ -154,11 +181,12 @@ function decodeCursor(cursor: string | undefined): [string | null, string | null
 
 export function createChatMonitorStore(
   connectionString: string,
-  options: { pool?: MonitorPool } = {},
+  options: { pool?: MonitorPool; requireConsent?: boolean } = {},
 ): ChatMonitorStore {
   const pool = options.pool ?? createPrivatePool(connectionString);
   pool.on?.("error", () => {}); // Never emit a raw driver error to application logs.
   const queue: ChatMonitorTurn[] = [];
+  const append = options.requireConsent ? appendConsentedSql : appendSql;
   let dropped = 0;
   let writing: Promise<void> | undefined;
   let pruning: Promise<void> | undefined;
@@ -183,7 +211,7 @@ export function createChatMonitorStore(
           const answer: CrazyTypkaChatResponse = { speaker, text, sources, blocks, requestSeq };
           // JSON in bytea also preserves UTF-16 escapes PostgreSQL jsonb cannot represent.
           const payload = Buffer.from(JSON.stringify({ question: turn.question, answer }));
-          await query(appendSql, [turn.conversationId, new Date(turn.completedAt), requestSeq, payload]);
+          await query(append, [turn.conversationId, new Date(turn.completedAt), requestSeq, payload]);
         } catch {
           dropped++;
         }
@@ -229,6 +257,16 @@ export function createChatMonitorStore(
       }
       queue.push(turn);
       writing ??= drain();
+    },
+    async registerConsent(conversationId, consentedAt) {
+      if (closing) throw unavailable();
+      await query(registerConsentSql, [conversationId, new Date(consentedAt)]);
+    },
+    async withdrawConsent(conversationId) {
+      if (closing) throw unavailable();
+      for (let index = queue.length - 1; index >= 0; index--)
+        if (queue[index].conversationId === conversationId) queue.splice(index, 1);
+      await query(withdrawConsentSql, [conversationId]);
     },
     async listConversations({ before } = {}) {
       const cursor = decodeCursor(before);

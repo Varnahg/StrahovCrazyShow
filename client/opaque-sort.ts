@@ -7,6 +7,9 @@ import type { AbstractMesh } from "@babylonjs/core/Meshes/abstractMesh";
 import type { SubMesh } from "@babylonjs/core/Meshes/subMesh";
 import type { Scene } from "@babylonjs/core/scene";
 import { MultiMaterial } from "@babylonjs/core/Materials/multiMaterial";
+import { staticOpaqueRangeEnd } from "./static-opaque-ranges";
+import { createDrapedGroundOrder } from "./draped-ground-order";
+import { packedRangeSelectors } from "./static-packed-ranges.mjs";
 
 /** Read only the public native LOD contract. Calling getLOD while sorting is
  * unsafe: it also pre-activates meshes and can reset the current instance batch.
@@ -86,7 +89,7 @@ export function createSkyFirstMaterialComparator(
   sky: AbstractMesh,
 ) {
   const engine = scene.getEngine();
-  return (a: SubMesh, b: SubMesh) => {
+  const compare = (a: SubMesh, b: SubMesh) => {
     const skyA = a.getMesh() === sky,
       skyB = b.getMesh() === sky;
     if (skyA !== skyB) return skyA ? -1 : 1;
@@ -96,6 +99,18 @@ export function createSkyFirstMaterialComparator(
       drawableTie(a, b)
     );
   };
+  if (!engine.isWebGPU) return compare;
+  const terrain = Object.assign(compare, {
+    prepareDrapedTerrainOrder: createDrapedGroundOrder(scene, compare),
+  });
+  // The terrain callback only reorders existing draws. Indexed range dispatch
+  // is specific to compatibility mode and must stay absent from native bundles.
+  if (!engine.compatibilityMode) return terrain;
+  const indexed = Object.assign(terrain, {
+    getIndexedRangeEnd: (sorted: readonly SubMesh[], first: number) =>
+      staticOpaqueRangeEnd(scene, sorted, first),
+  });
+  return Object.assign(indexed, { chooseVisibleCadRange: packedRangeSelectors(scene, indexed).choose });
 }
 
 /** Sky remains first. Other opaque draws go near to far, using the closest

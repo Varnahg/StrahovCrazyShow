@@ -1,7 +1,11 @@
 import { AuthoredLightPreparation } from "./authored-light-preparation";
 import "./render-shaders";
 import { sessionDiagnostics } from "./session-diagnostics";
+import { authorityDeliveryTiming, type ReceivedAuthority } from "./authority-buffer";
+import { GameplayHitchTiming } from "./gameplay-hitch-timing";
 import type { ProductionPlayback } from "./production-playback";
+import { DriveRenderProfile } from "./drive-render-profile";
+import { SceneFrameMetrics } from "./scene-frame-metrics";
 import { RenderedFrameCapture } from "./rendered-frame-capture";
 import type { FeedbackFrame } from "../shared/feedback";
 import { createEnvironmentProfile } from "./environment-profile";
@@ -16,6 +20,7 @@ import {
   type AcceptedAuthorityDiagnostics,
 } from "./game-diagnostics";
 import { NetworkTimeline, type TimelinePresentation } from "./network-timeline";
+import { INPUT_SEND_INTERVAL_MS } from "./network-input-buffer";
 import type { TimelineInput } from "../shared/input-timeline";
 import { SceneTextureDiagnostics } from "./texture-diagnostics";
 import { StableLightState } from "./stable-light-state";
@@ -28,7 +33,8 @@ import { StartupMaterialReadiness } from "./startup-material-readiness";
 import { arePreparationEffectsReady } from "./strict-material-preparation";
 import { selectLightingPreview } from "./lighting-preview";
 import { getTreeSeasonState } from "../shared/tree-season";
-import treeCatalog from "../shared/data/assets/tree-quarter-rollout-20261113.json";
+import geometryRelease from "../shared/data/assets/geometry-release-20261111.json";
+import quarterTreeCatalog from "../shared/data/assets/tree-quarter-rollout-20261113.json";
 import {
   AvatarPrimitivePool,
   createAvatarRig,
@@ -38,6 +44,7 @@ import { buildWorld } from "./world-renderer";
 import { captureModelReview } from "./model-review";
 import { resolveTerrainReview, resolveTreePilot, terrainReviewPose, terrainReviewIdentity, type TerrainReviewPreset } from "./terrain-review";
 import { captureRenderCostInventory } from "./render-cost";
+import { MeshDrawProfile } from "./mesh-draw-profile";
 import { ProductionMeshTrace } from "./production-mesh-trace";
 import { snapshotBenchmarkDiagnostics } from "./benchmark-snapshot";
 import { EnabledMeshCandidates } from "./active-mesh-candidates";
@@ -172,6 +179,9 @@ import {
   type Authority,
 } from "../shared/netcode";
 
+const treeCatalog = geometryRelease.trees;
+const defaultTreeCatalog = quarterTreeCatalog;
+const MAX_MESH_DRAW_SAMPLES = 64;
 const vectorNear = (a: Vec3, b: Vec3, tolerance: number) =>
   Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z) < tolerance;
 const quaternionNear = (
@@ -355,6 +365,8 @@ export class Game {
   appliedQualityRevision = -1;
   lastCpuFrameMs: number | undefined;
   private completedDiagnosticCallback?: { frameStartedAtMs: number; cpuMs: number };
+  private lastNetworkFrameEndMs?: number;
+  private hitchTiming?: GameplayHitchTiming;
   lastGpuFrameMs: number | undefined;
   lastGpuCounterCount = 0;
   private lastMainPassCounterCount = 0;
@@ -540,6 +552,16 @@ export class Game {
   private readonly environmentProfile: ReturnType<typeof createEnvironmentProfile>;
   private readonly frameLifecycleProfile?: WebGpuFrameLifecycleProfile;
   private readonly productionMeshTrace?: ProductionMeshTrace;
+  private readonly meshDrawMode: "moving" | "stationary" | null;
+  private readonly meshDrawTarget?: { x: number; z: number };
+  private meshDrawProfile?: MeshDrawProfile;
+  private meshDrawSamples = 0;
+  private lastMeshDrawAt = -Infinity;
+  private driveRenderProfile?: DriveRenderProfile;
+  private sceneFrameMetrics?: SceneFrameMetrics;
+  private lastDriveRenderSampleAtMs = -Infinity;
+  private readonly driveStreetSlot = import.meta.env.VITE_DRIVE_STREET_SLOT === "1" &&
+    new URLSearchParams(window.location.search).get("driveStreetSlot") === "1";
   private readonly startupCpuProfile?: WebGpuStartupCpuProfile;
   private readonly syntaxCache?: ShaderSyntaxCache;
   private profiledLightingInstant = 0;
@@ -700,6 +722,7 @@ export class Game {
     this.compilationProfile.setStage("construction");
     this.syntaxCache = new ShaderSyntaxCache(this.engine, {
       createCache: CreateShaderSyntaxCache,
+      allowWebGL2: import.meta.env.VITE_DRIVE_GLSL_CACHE === "1",
       // Controlled comparison first; the experimental cache is not a new preset.
       enabled: ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname) &&
         new URLSearchParams(window.location.search).get("shaderSyntaxCache") === "1",
@@ -719,6 +742,18 @@ export class Game {
     const lifecycleRequests = new URLSearchParams(window.location.search).getAll("profileFrameLifecycle");
     const lifecycleOnly = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(window.location.hostname.toLowerCase()) &&
       lifecycleRequests.length === 1 && lifecycleRequests[0] === "1";
+    const meshDrawParams = new URLSearchParams(window.location.search);
+    const meshDrawRequests = meshDrawParams.getAll("profileMeshDraw");
+    const canProfileMeshDraw = this.engine.isWebGPU && this.engine.compatibilityMode &&
+      ["localhost", "127.0.0.1", "[::1]", "::1"].includes(window.location.hostname.toLowerCase()) &&
+      meshDrawRequests.length === 1;
+    const meshDrawRequest = canProfileMeshDraw ? meshDrawRequests[0] : null;
+    this.meshDrawMode = meshDrawRequest === "1" ? "moving" : meshDrawRequest === "stationary" ? "stationary" : null;
+    const target = meshDrawParams.get("meshDrawAt")?.match(/^(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)$/);
+    if (this.meshDrawMode === "stationary" && target) {
+      const x = Number(target[1]), z = Number(target[2]);
+      if (Number.isFinite(x) && Number.isFinite(z)) this.meshDrawTarget = { x, z };
+    }
     if (this.environmentProfile || lifecycleOnly) {
       let slowWindowAt = -Infinity, slowEvents = 0;
       this.frameLifecycleProfile = new WebGpuFrameLifecycleProfile(this.engine, {
@@ -790,6 +825,8 @@ export class Game {
     // The Petřín skyline is nearly 1 km from the southwest playable corner.
     this.camera.maxZ = 1100;
     this.camera.fov = 0.85;
+    if (sessionDiagnostics.isRecording)
+      this.sceneFrameMetrics = new SceneFrameMetrics(this.scene, this.camera, this.instrumentation.drawCallsCounter);
     this.labels = new ScreenLabels(
       canvas.parentElement!.querySelector("[data-label-layer]")!,
       this.scene,
@@ -874,8 +911,10 @@ export class Game {
     attempt("startup-assets", () => this.disposeStartupAssets());
     attempt("light-preparation", () => this.cancelLightPreparation?.());
     attempt("graphics-application", () => this.graphicsTransition?.dispose());
+    attempt("hitch-timing", () => this.hitchTiming?.dispose());
     attempt("render-loop", () => this.engine.stopRenderLoop());
     attempt("production-mesh-trace", () => this.productionMeshTrace?.dispose());
+    attempt("mesh-draw-measurement", () => this.meshDrawProfile?.dispose());
     attempt("benchmark", () => benchmark?.profile.dispose());
     attempt("held-input", () => this.blur());
     attempt("ui", () => this.onRendererFailure?.(message));
@@ -1049,7 +1088,9 @@ export class Game {
             throw error;
           },
         )),
-        this.trackStartupAsset(loadVegetation(this.scene, { ...(treePilot ? { treePilot } : { treeCatalog }), visualFeatures: this.getEffectiveVisualSettings().features })),
+        this.trackStartupAsset(loadVegetation(this.scene, { ...(treePilot ? { treePilot } : {
+          treeCatalog: import.meta.env.VITE_GEOMETRY_TREE_OVERRIDE === "1" ? treeCatalog : defaultTreeCatalog,
+        }), visualFeatures: this.getEffectiveVisualSettings().features })),
         this.trackStartupAsset(loadCar(this.scene).then(
           (value) => {
             if (!this.disposed && !this.rendererFailed) this.canvas.dataset.carStage = "ready";
@@ -1236,6 +1277,10 @@ export class Game {
     this.applyDoorSnapshot(this.network ? this.doorTimeline?.currentSnapshot() ?? null : this.guestDoors.snapshot());
     this.canvas.dataset.bootStage = "ready";
     this.installSkyDiagnostics();
+    if (sessionDiagnostics.isRecording) {
+      this.hitchTiming = new GameplayHitchTiming(this.engine, this.renderHealth.rendererId,
+        data => sessionDiagnostics.event("hitch-engine", data), () => sessionDiagnostics.isRecording);
+    }
     this.engine.runRenderLoop(() => this.frame());
   }
   /** Visible controls for reproducible render isolation in a separate local QA
@@ -1591,7 +1636,8 @@ export class Game {
         });
     }
   }
-  reconcile(packet: Authority, receivedAt = performance.now()): boolean {
+  reconcile(packet: Authority, receivedAt = performance.now(), delivery?: ReceivedAuthority): boolean {
+    const applyStartedAt = delivery && sessionDiagnostics.isRecording ? performance.now() : undefined;
     if (this.disposed || !this.ready || packet.tick < this.lastAuthorityTick) return false;
     const authoritativeDoors = this.network && CAD_DOOR_DEFINITIONS.length
       ? packet.doorWorldEpoch === this.doorTimeline?.identity.worldEpoch && Number.isSafeInteger(packet.doorRevision)
@@ -1744,6 +1790,8 @@ export class Game {
     if (packet.resync) this.diagnosticNetwork.resyncs++;
     if (packet.resync || error >= 0.35)
       sessionDiagnostics.event("network-correction", {
+        ...(delivery?.packet === packet && applyStartedAt !== undefined
+          ? { delivery: authorityDeliveryTiming(delivery, applyStartedAt) } : {}),
         resync: !!packet.resync,
         respawn: !!packet.respawn,
         correctionMetres: measuredCorrection,
@@ -2287,6 +2335,7 @@ export class Game {
     if (!this.disposed && !this.rendererFailed) this.engine.resize();
   };
   private clearHeldInput() {
+    this.lastNetworkFrameEndMs = undefined;
     this.keys.clear();
     this.orbiting = false;
     this.pointerPress = undefined;
@@ -2316,7 +2365,7 @@ export class Game {
   };
   keyDown = (e: KeyboardEvent) => {
     if (textEntryTarget(e.target) || e.defaultPrevented) return;
-    if (this.uiModal && (e.target as Element | null)?.closest?.(".player-chat-dialog")) return;
+    if (this.uiModal && (e.target as Element | null)?.closest?.("[data-player-chat]")) return;
     if (!this.ready) return;
     if (!e.repeat && ["KeyM", "KeyJ", "KeyG", "Escape"].includes(e.code)) {
       e.preventDefault();
@@ -2687,11 +2736,29 @@ export class Game {
     );
   }
 
-  advanceSimulation(dt: number, now: number) {
+  private canServiceNetworkGap() {
+    return this.network && this.ready && !this.disposed && !this.rendererFailed && !this.uiModal &&
+      !this.graphicsApplying && !this.benchmark && !this.respawnPending;
+  }
+
+  /** The existing input sender timer can still run when Chromium defers rendering.
+   * Keep the same authoritative clock/sequence and leave render dt to the actual frame. */
+  serviceNetworkDuringFrameGap(now: number) {
+    if (this.lastNetworkFrameEndMs === undefined || now - this.lastNetworkFrameEndMs < 2 * INPUT_SEND_INTERVAL_MS) return;
+    if (!this.canServiceNetworkGap() || document.hidden || !document.hasFocus()) {
+      this.lastNetworkFrameEndMs = undefined;
+      return;
+    }
+    this.onBeforeInputFrame?.();
+    if (this.lastNetworkFrameEndMs !== undefined && this.canServiceNetworkGap())
+      this.advanceSimulation(0, now, "timer");
+  }
+
+  advanceSimulation(dt: number, now: number, source: "frame" | "timer" = "frame") {
     if (this.network && CAD_DOOR_DEFINITIONS.length && (!this.doorTimeline?.initialized || this.doorTimeline.needsResync ||
       this.doorTimeline.revisionAt(this.doorInputTickBase + this.seq) === null)) {
       this.accumulator = 0;
-      this.requestDoorResync();
+      if (source === "frame") this.requestDoorResync();
       return;
     }
     if (this.respawnPending) {
@@ -2748,7 +2815,7 @@ export class Game {
       } else {
         this.accumulator = 0;
         if (
-          result.reason !== "no-authority" &&
+          source === "frame" && result.reason !== "no-authority" &&
           now - this.lastTimelineRecoveryAt >= 1000
         ) {
           this.lastTimelineRecoveryAt = now;
@@ -2769,7 +2836,7 @@ export class Game {
         this.accumulator -= FIXED_DT;
       }
     }
-    this.onInputFrame?.();
+    if (source === "frame") this.onInputFrame?.();
   }
 
   private updateNetworkPresentation(presentation: TimelinePresentation) {
@@ -2829,6 +2896,7 @@ export class Game {
 
   /** Diagnostic lifetime is a connection, independently of prediction identity. */
   resetDiagnosticContext(): void {
+    this.lastNetworkFrameEndMs = undefined;
     this.productionPlayback?.reset();
     this.completedDiagnosticCallback = undefined;
     this.lastAuthorityNetwork = null;
@@ -2893,6 +2961,14 @@ export class Game {
       },
       viewport: { width: this.canvas.clientWidth, height: this.canvas.clientHeight },
       renderResolution: { width: this.engine.getRenderWidth(), height: this.engine.getRenderHeight() },
+      renderedScene: this.graphicsApplying ? undefined :
+        this.sceneFrameMetrics?.snapshot(this.feedbackFrameId, this.feedbackRenderCompletedAtMs),
+      cadInteriorVisibility: this.cadBuildings?.visibility.map(stats => ({ ...stats })),
+      treeGeometry: this.vegetation ? {
+        enabledPotentialTriangles: this.vegetation.stats.activeTreeTriangles,
+        lodInstanceCounts: this.vegetation.stats.treeDetailCounts?.slice(),
+        loadedMeshes: this.vegetation.stats.loadedTreeMeshes,
+      } : undefined,
       network: this.diagnosticNetworkContext(),
     };
   };
@@ -2946,6 +3022,7 @@ export class Game {
       moon,
       atmosphere: this.skyWeather.atmosphere,
       headlightRequested: this.car.isEnabled(),
+      driveStreetSlot: this.driveStreetSlot && !this.engine.isWebGPU && this.actor.vehicle && zoneAt(pos) === "outside",
       extraPracticalLightSlots:
         Number(this.b6Reality?.interiorLightEnabled ?? false) +
         Number(flashlightOn && !!self && !this.actor.vehicle),
@@ -3016,6 +3093,7 @@ export class Game {
   }
   private prepareLighting(render: () => void, pipelines?: Pick<WebGpuPipelinePreparation, "isReady">) {
     if (!this.engine.isWebGPU) return this.prepareLightingVariants(render, pipelines, { timeoutMs: 60_000 });
+    const startupMsPerQuality = 120_000;
     // Manual modes prepare only their selected state, including Ultra's 50%.
     if (this.adaptive.preferences && this.adaptive.preferences.mode !== "auto") {
       this.preparingRenderQuality = true;
@@ -3025,7 +3103,7 @@ export class Game {
         this.appliedQualityRevision = requested.revision;
       };
       restore();
-      return this.prepareLightingVariants(render, pipelines, { timeoutMs: 60_000, restoreQuality: restore })
+      return this.prepareLightingVariants(render, pipelines, { timeoutMs: startupMsPerQuality, restoreQuality: restore })
         .finally(() => { this.preparingRenderQuality = false; });
     }
     const isDisposed = () => this.disposed || this.rendererFailed || this.scene.isDisposed;
@@ -3069,7 +3147,7 @@ export class Game {
       restore: restoreQuality,
       isDisposed,
       now: () => performance.now(),
-    });
+    }, startupMsPerQuality);
   }
   private prepareLightingVariants(
     render: () => void,
@@ -3109,6 +3187,7 @@ export class Game {
     const includeDayPointVariants = this.engine.isWebGPU;
     const day = includeDayPointVariants ? selectLightingPreview("day").instant! : null;
     const includeLowVehicleVariants = this.engine.isWebGPU && this.quality === "low";
+    const streetLightLimit = () => this.quality === "low" ? 1 : 2;
     const authoredPreparation = includeLowVehicleVariants ? new AuthoredLightPreparation(this.scene) : undefined;
     let stopAuthoredPreparation: (() => void) | undefined;
     const restoreAuthoredPreparation = () => {
@@ -3218,7 +3297,7 @@ export class Game {
         ).length;
         const count = Math.min(
           streetCount,
-          this.quality === "low" ? 1 : 2,
+          streetLightLimit(),
           Math.max(0, 4 - nonStreet),
         );
         const distance = (light: PointLight) =>
@@ -3256,6 +3335,9 @@ export class Game {
       batchSize: this.engine.isWebGPU ? 512 : undefined,
       includeDayPointVariants,
       includeLowVehicleVariants,
+      // Startup holds this quality until its restore. A request for two lamps
+      // in Low selects the same nearest lamp as a request for one.
+      nightStreetLightLimit: this.engine.isWebGPU && this.preparingRenderQuality ? streetLightLimit() : undefined,
       apply: (stage) => {
         if (readiness && readiness.stage !== stage) {
           readiness.stage = stage; readiness.lastGate = readiness.mesh = readiness.material = null;
@@ -3308,6 +3390,10 @@ export class Game {
       render,
       run: (callback) => this.engine.runRenderLoop(callback),
       stop: (callback) => this.engine.stopRenderLoop(callback),
+      scheduleChecks: this.engine.isWebGPU ? undefined : (callback) => {
+        const timer = window.setTimeout(callback, 0);
+        return () => window.clearTimeout(timer);
+      },
       onDispose: (callback) => {
         this.cancelLightPreparation = callback;
         const observer = this.scene.onDisposeObservable.add(callback);
@@ -3545,9 +3631,62 @@ export class Game {
     const avatarsEnded = performance.now();
     return { pos, self, time, cameraLight: localView.cameraLight, worldEnded, avatarsEnded };
   }
+  private renderWithMeshDrawSample(frameStarted: number, priorFrameMs: number, position: Vec3) {
+    const sinceLastSample = frameStarted - this.lastMeshDrawAt;
+    const followsLongFrame = priorFrameMs >= 100;
+    const stationary = this.meshDrawMode === "stationary";
+    const nearStop = Math.abs(this.actor.speed) < 0.7;
+    const sampleInterval = followsLongFrame ? (stationary ? 150 : 250) : 1000;
+    const target = this.meshDrawTarget;
+    if (this.meshDrawSamples >= MAX_MESH_DRAW_SAMPLES || sinceLastSample < sampleInterval ||
+      !this.actor.vehicle || stationary !== nearStop ||
+      (target && Math.hypot(position.x - target.x, position.z - target.z) > 8) ||
+      !document.hasFocus() || !sessionDiagnostics.isRecording) {
+      this.scene.render();
+      return;
+    }
+
+    const setupStartedAtMs = performance.now();
+    const profiler = this.meshDrawProfile ??= new MeshDrawProfile(this.scene);
+    this.lastMeshDrawAt = frameStarted;
+    const sample = ++this.meshDrawSamples;
+    profiler.beginFrame(followsLongFrame ? "after-long-frame" : "interval");
+    const renderStartedAtMs = performance.now();
+    let renderMs: number | undefined;
+    try {
+      this.scene.render();
+      renderMs = performance.now() - renderStartedAtMs;
+    } finally {
+      const report = profiler.endFrame();
+      const snapshotEndedAtMs = performance.now();
+      if (sample === MAX_MESH_DRAW_SAMPLES) {
+        // Babylon defers each observer removal with a timer. Leave the paused
+        // observers for scene teardown instead of scheduling them in this frame.
+        profiler.beginFrame(null);
+      }
+      // On failure the original render exception continues through the normal handler.
+      if (report && renderMs !== undefined) {
+        if (stationary) {
+          const name = `Strahov mesh draw #${sample}`;
+          performance.measure(name, { start: renderStartedAtMs, duration: renderMs });
+          performance.clearMeasures(name);
+        }
+        sessionDiagnostics.event("mesh-draw-profile", {
+          ...report, sample, frameStartedAtMs: frameStarted, renderStartedAtMs, renderMs, priorFrameMs,
+          setupMs: renderStartedAtMs - setupStartedAtMs,
+          snapshotMs: snapshotEndedAtMs - renderStartedAtMs - renderMs,
+          rendererId: this.renderHealth.rendererId, quality: this.quality,
+          position: { x: position.x, y: position.y, z: position.z },
+          mode: this.meshDrawMode, speed: this.actor.speed, cameraYaw: this.yaw,
+        });
+      }
+    }
+  }
+
   frame() {
     if (!this.ready || this.disposed) return;
     const frameStarted = performance.now();
+    this.hitchTiming?.gameStart(frameStarted, this.graphicsApplying ? "graphics-applying" : "running");
     const visible = !document.hidden;
     this.productionPlayback?.frame(frameStarted, visible && !this.graphicsApplying);
     this.onBeforeInputFrame?.();
@@ -3606,10 +3745,31 @@ export class Game {
     const environmentEnded = performance.now();
     this.benchmark?.profile.beginFrame();
     // All beam, street, interior and celestial shadow states are final here.
-    this.gltfLightBudget.prepareFrame();
-    this.stableLights.update();
-    if (this.productionMeshTrace) this.productionMeshTrace.render(frameStarted, rawFrameMs, pos);
-    else this.scene.render();
+    if (import.meta.env.VITE_DRIVE_RENDER_TRACE === "1" && !this.engine.isWebGPU && sessionDiagnostics.isRecording) {
+      const profile = this.driveRenderProfile ??= new DriveRenderProfile(this.scene,
+        (this.engine as unknown as { _gl?: WebGL2RenderingContext })._gl, undefined,
+        import.meta.env.VITE_DRIVE_DRAW_TRACE === "1", import.meta.env.VITE_DRIVE_LIGHT_TRACE === "1");
+      const lightWork = this.stableLights.stats;
+      const { visits, revisions, sorts } = lightWork;
+      const data = profile.run(() => this.gltfLightBudget.prepareFrame(), () => this.stableLights.update(), () => this.scene.render());
+      const slow = data.totalMs >= 45;
+      if (slow || data.linkedPrograms || data.lightTransition || data.endedAtMs - this.lastDriveRenderSampleAtMs >= 2000) {
+        this.lastDriveRenderSampleAtMs = data.endedAtMs;
+        sessionDiagnostics.event("drive-render-breakdown", { ...data, frameStartedAtMs: frameStarted, slow,
+          ...(import.meta.env.VITE_DRIVE_LIGHT_TRACE === "1" ? {
+            stableLightWork: { visits: lightWork.visits - visits, revisions: lightWork.revisions - revisions,
+              sorts: lightWork.sorts - sorts, meshes: this.scene.meshes.length },
+            position: { x: pos.x, y: pos.y, z: pos.z }, vehicle: this.actor.vehicle,
+          } : {}),
+        });
+      }
+    } else {
+      this.gltfLightBudget.prepareFrame();
+      this.stableLights.update();
+      if (this.productionMeshTrace) this.productionMeshTrace.render(frameStarted, rawFrameMs, pos);
+      else if (this.meshDrawMode && visible) this.renderWithMeshDrawSample(frameStarted, rawFrameMs, pos);
+      else this.scene.render();
+    }
     this.feedbackFrameId++;
     this.feedbackRenderCompletedAtMs = performance.now();
     const engineWork = this.benchmark?.profile.endFrame();
@@ -3845,7 +4005,11 @@ export class Game {
     this.finishDiagnosticCallback(frameStarted);
   }
   private finishDiagnosticCallback(frameStarted: number) {
-    this.lastCpuFrameMs = performance.now() - frameStarted;
+    const endedAt = performance.now();
+    if (this.network) this.lastNetworkFrameEndMs =
+      this.canServiceNetworkGap() && !document.hidden && document.hasFocus() ? endedAt : undefined;
+    this.hitchTiming?.gameEnd(endedAt);
+    this.lastCpuFrameMs = endedAt - frameStarted;
     if (sessionDiagnostics.isRecording && !this.disposed) {
       // The next frame can pair this endpoint with its preceding interval.
       // Reuse one record; SessionDiagnostics copies only validated primitives.
@@ -3856,6 +4020,7 @@ export class Game {
   }
   dispose() {
     if (this.disposed) return;
+    this.hitchTiming?.dispose();
     this.feedbackCapture?.dispose();
     this.graphicsTransition?.dispose();
     this.disposed = true;
@@ -3886,6 +4051,7 @@ export class Game {
     if (document.pointerLockElement === this.canvas) document.exitPointerLock();
     this.engine.stopRenderLoop();
     this.productionMeshTrace?.dispose();
+    this.meshDrawProfile?.dispose();
     this.startupCpuProfile?.dispose();
     this.syntaxCache?.dispose();
     this.stableLights.dispose();

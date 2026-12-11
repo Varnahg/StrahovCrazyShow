@@ -62,9 +62,9 @@ function fixture(t: import("node:test").TestContext) {
   caster.material = new StandardMaterial("actual receiver", scene);
   caster.metadata = { depthCaster: "opaque" };
   const stableLights = new StableLightState(scene);
-  let now = 0,
-    loop: (() => void) | undefined,
-    timer: (() => void) | undefined;
+  let now = 0, nextTimer = 0;
+  let loop: (() => void) | undefined;
+  const timers = new Map<number, { callback: () => void; delay: number }>();
   let effectsReady = true,
     draws = 0,
     readyCalls = 0;
@@ -87,12 +87,13 @@ function fixture(t: import("node:test").TestContext) {
     performance: { now: () => now },
     document: { hidden: false, addEventListener() {}, removeEventListener() {} },
     window: {
-      setTimeout(callback: () => void) {
-        timer = callback;
-        return 1;
+      setTimeout(callback: () => void, delay: number) {
+        const id = ++nextTimer;
+        timers.set(id, { callback, delay });
+        return id;
       },
-      clearTimeout() {
-        timer = undefined;
+      clearTimeout(id: number) {
+        timers.delete(id);
       },
     },
   });
@@ -261,7 +262,9 @@ function fixture(t: import("node:test").TestContext) {
     },
     timeout(atMs = 30001) {
       now = atMs;
-      timer?.();
+      const deadline = [...timers.values()].find(({ delay }) => delay > 0);
+      assert.ok(deadline, "watchdog and mesh-check tasks have separate lifetimes");
+      deadline.callback();
     },
     observeRender(callback: () => void) { observeRender = callback; },
     effects(value: boolean) {
@@ -274,7 +277,7 @@ function fixture(t: import("node:test").TestContext) {
       return readyCalls;
     },
     get hasTimer() {
-      return !!timer;
+      return timers.size > 0;
     },
   };
 }

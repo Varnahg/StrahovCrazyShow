@@ -11,7 +11,13 @@ export type TreeDetailInput = {
   groups?: { key: string; bank: TreeClusterBank; ranks: readonly number[] };
 };
 export type DetailParts = (ReturnType<typeof decodeTreePrototype>[number] & { clusterKey?: string; seasonPlan?: TreeSeasonGeometryPlan })[];
-export type PreparedTreeDetail = { parts: DetailParts; prepareMs: number; seasonPlanMs: number };
+export type PreparedTreeDetail = {
+  parts: DetailParts;
+  /** Epoch-relative start, since a dedicated worker has its own time origin. */
+  prepareStartedAtEpochMs: number;
+  prepareMs: number;
+  seasonPlanMs: number;
+};
 
 /** Wait for both owned transfers even on failure, then prepare the exact
  * same validated geometry in either execution context. */
@@ -45,7 +51,9 @@ export async function prepareTreeDetail(input: TreeDetailInput, read: ReadAsset,
     part.seasonPlan = createTreeSeasonGeometryPlan(part.indices, part.colors);
     part.indices = part.seasonPlan.indices;
   }
-  return { parts, prepareMs: performance.now() - started, seasonPlanMs: performance.now() - seasonStarted };
+  const finished = performance.now();
+  return { parts, prepareStartedAtEpochMs: performance.timeOrigin + started,
+    prepareMs: finished - started, seasonPlanMs: finished - seasonStarted };
 }
 
 /** Multiple accessors can be views of the same GLB. Transfer each buffer once. */

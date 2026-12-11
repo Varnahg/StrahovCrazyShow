@@ -1,7 +1,41 @@
 import type { Authority } from "../shared/netcode";
 import { validTimelineAuthority } from "../shared/input-timeline";
 
-export type ReceivedAuthority = { packet: Authority; receivedAt: number };
+type ReceiptFrontier = Pick<Authority, "inputEpoch" | "inputTickBase" | "tick" | "ack"> & {
+  receivedAt: number;
+};
+
+export type ReceivedAuthority = {
+  packet: Authority;
+  receivedAt: number;
+  path: "barrier" | "bootstrap-barrier" | "latest";
+  previous: ReceiptFrontier | null;
+  lastBarrier: ReceiptFrontier | null;
+  supersededOrdinary: number;
+  firstSupersededAt: number | null;
+};
+
+/** Both endpoints use performance.now(). The first is entry to the Colyseus
+ * message callback. It does not measure TCP receipt or browser task delay. */
+export function authorityDeliveryTiming(receipt: ReceivedAuthority, reconcileStartedAt: number) {
+  const { receivedAt, previous, lastBarrier } = receipt;
+  const gap = (end: number, start: number | null) =>
+    start !== null && Number.isFinite(end) && end >= start ? end - start : null;
+  return {
+    path: receipt.path,
+    callbackReceivedAtMs: receivedAt,
+    reconcileStartedAtMs: reconcileStartedAt,
+    callbackToReconcileMs: gap(reconcileStartedAt, receivedAt),
+    previousAcceptedCallbackGapMs: gap(receivedAt, previous?.receivedAt ?? null),
+    previousAcceptedEpoch: previous?.inputEpoch ?? null,
+    previousAcceptedTick: previous?.tick ?? null,
+    previousBarrierCallbackGapMs: gap(receivedAt, lastBarrier?.receivedAt ?? null),
+    previousBarrierEpoch: lastBarrier?.inputEpoch ?? null,
+    previousBarrierTick: lastBarrier?.tick ?? null,
+    supersededOrdinary: receipt.supersededOrdinary,
+    supersededCallbackSpanMs: gap(receivedAt, receipt.firstSupersededAt),
+  };
+}
 export type AuthorityOffer =
   | { kind: "rejected"; reason: "invalid" | "stale" | "disposed" }
   | { kind: "queued"; replaced: boolean }
@@ -12,10 +46,8 @@ export type AuthorityOffer =
  * never defer a respawn marker into the replaceable ordinary slot. */
 export class AuthorityBuffer {
   private latest: ReceivedAuthority | null = null;
-  private frontier: Pick<
-    Authority,
-    "inputEpoch" | "inputTickBase" | "tick" | "ack"
-  > | null = null;
+  private frontier: ReceiptFrontier | null = null;
+  private lastBarrier: ReceiptFrontier | null = null;
   private disposed = false;
   private received = 0;
   private superseded = 0;
@@ -60,12 +92,20 @@ export class AuthorityBuffer {
       inputTickBase: packet.inputTickBase,
       tick: packet.tick,
       ack: packet.ack,
+      receivedAt,
     };
     this.received++;
-    const authority = { packet, receivedAt };
+    const pending = this.latest;
+    const authority: ReceivedAuthority = {
+      packet, receivedAt, path: barrier ? "barrier" : "latest",
+      previous, lastBarrier: this.lastBarrier,
+      supersededOrdinary: pending ? pending.supersededOrdinary + 1 : 0,
+      firstSupersededAt: pending?.firstSupersededAt ?? pending?.receivedAt ?? null,
+    };
     if (barrier) {
       if (this.latest) this.superseded++;
       this.latest = null;
+      this.lastBarrier = this.frontier;
       this.barriers++;
       return { kind: "barrier", authority };
     }
@@ -86,6 +126,7 @@ export class AuthorityBuffer {
   reset(): void {
     this.latest = null;
     this.frontier = null;
+    this.lastBarrier = null;
   }
   dispose(): void {
     this.reset();

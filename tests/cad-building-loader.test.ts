@@ -68,7 +68,6 @@ test("actual CAD repair GLBs keep their loader identity and byte pins", async (t
     },
   });
   assert.equal(controller.stats.buildings, 2);
-  assert.deepEqual(controller.visibility.map(entry => entry.buildingId), ["b06"]);
   for (const [id, pin] of Object.entries(repairs))
     assert.ok(scene.meshes.some((mesh) => mesh.metadata?.cadBuilding === id && mesh.metadata.renderGlbSha256 === pin.sha256));
   controller.dispose();

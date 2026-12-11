@@ -148,12 +148,24 @@ export type CrazyTypkaErrorResponse = {
   requestSeq?: number;
   retryAfterSeconds?: number;
 };
-export type CrazyTypkaSession = { token: string; expiresAt: number };
+export type CrazyTypkaSession = {
+  token: string;
+  expiresAt: number;
+  monitoringConsentAccepted?: boolean;
+  monitoringTranscriptReference?: unknown;
+};
 export const CRAZY_TYPKA_MONITORING_NOTICE_VERSION = 1;
-export type CrazyTypkaMonitoringNotice = Readonly<{
-  noticeVersion: typeof CRAZY_TYPKA_MONITORING_NOTICE_VERSION;
-  privacyUrl: string;
-}>;
+export const CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION = 2;
+export type CrazyTypkaMonitoringNotice =
+  | Readonly<{
+      noticeVersion: typeof CRAZY_TYPKA_MONITORING_NOTICE_VERSION;
+      privacyUrl: string;
+    }>
+  | Readonly<{
+      noticeVersion: typeof CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION;
+      controller: string;
+      contactEmail: string;
+    }>;
 export type CrazyTypkaErrorCode =
   | "unavailable"
   | "origin-rejected"
@@ -237,8 +249,20 @@ export function isCrazyTypkaStatus(
 export function isCrazyTypkaMonitoringNotice(
   value: unknown,
 ): value is CrazyTypkaMonitoringNotice {
+  if (!record(value)) return false;
+  if (value.noticeVersion === CRAZY_TYPKA_TRANSCRIPT_CONSENT_VERSION) {
+    return (
+      hasOnlyKeys(value, ["noticeVersion", "controller", "contactEmail"]) &&
+      short(value.controller, 160) &&
+      value.controller.trim() === value.controller &&
+      !/[\u0000-\u001f\u007f]/.test(value.controller) &&
+      short(value.contactEmail, 254) &&
+      /^[A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*@[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\.[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)+$/.test(
+        value.contactEmail,
+      )
+    );
+  }
   if (
-    !record(value) ||
     value.noticeVersion !== CRAZY_TYPKA_MONITORING_NOTICE_VERSION ||
     !short(value.privacyUrl, 1000) ||
     !value.privacyUrl.startsWith("https://") ||
@@ -261,7 +285,15 @@ export function isCrazyTypkaSession(
     /^[a-f0-9]{64}$/.test(value.token) &&
     typeof value.expiresAt === "number" &&
     Number.isSafeInteger(value.expiresAt) &&
-    value.expiresAt > 0
+    value.expiresAt > 0 &&
+    (value.monitoringConsentAccepted === undefined ||
+      typeof value.monitoringConsentAccepted === "boolean")
+  );
+}
+export function isCrazyTypkaTranscriptReference(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
   );
 }
 function isLegacyCrazyTypkaSource(

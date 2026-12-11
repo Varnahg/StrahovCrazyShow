@@ -23,7 +23,7 @@ const SESSION_ID = "0b8c490b-1740-4aba-8a1c-f36d0b28108a";
 function fixture(hostname = "localhost") {
   let now = 100;
   let failures = 0;
-  let callback: (() => void) | undefined;
+  const callbacks = new Map<number, () => void>();
   let cleared = false;
   const posts: DiagnosticsBatch[] = [];
   const bodies: string[] = [];
@@ -32,11 +32,12 @@ function fixture(hostname = "localhost") {
     now: () => now,
     wallNow: () => 1_700_000_000_000 + now,
     makeSessionId: () => SESSION_ID,
-    setInterval: (next) => {
-      callback = next;
-      return 1;
+    setInterval: (next, ms) => {
+      callbacks.set(ms, next);
+      return ms;
     },
-    clearInterval: () => {
+    clearInterval: (handle) => {
+      callbacks.delete(Number(handle));
       cleared = true;
     },
     fetch: (async (url, init) => {
@@ -73,7 +74,9 @@ function fixture(hostname = "localhost") {
     time: (next: number) => {
       now = next;
     },
-    tick: () => callback?.(),
+    tick: () => callbacks.get(1000)?.(),
+    pulse: () => callbacks.get(32)?.(),
+    timers: () => [...callbacks.keys()],
     fail: (count: number) => {
       failures = count;
     },
@@ -569,6 +572,175 @@ test("a hitch attributes the preceding interval to previous work and bounds cost
   assert.ok(
     f.records().filter((record) => record.kind === "frame-hitch").length <= 4,
   );
+  f.recorder.dispose();
+});
+
+test("severe hitches retain a separate bounded budget and count task deliveries strictly after the previous callback", async () => {
+  const f = fixture();
+  f.recorder.start();
+  await settle();
+  assert.deepEqual(
+    f.timers().sort((a, b) => a - b),
+    [32, 1000],
+  );
+  function record(start: number, ms: number, previous?: number) {
+    f.time(start + 10);
+    f.recorder.recordFrame(
+      {
+        frameStartedAtMs: start,
+        frameMs: ms,
+        cpuMs: 10,
+        gpuMs: null,
+        phases: { render: 8 },
+        previousCallback:
+          previous === undefined ? undefined : { frameStartedAtMs: previous, cpuMs: 10 },
+      },
+      () => ({}),
+    );
+  }
+  record(1000, 16);
+  for (let i = 1; i <= 5; i++) record(1000 + 50 * i, 50, 1000 + 50 * (i - 1));
+  for (let i = 0; i < 101; i++) f.recorder.event("storm", { i });
+  for (const ms of [1260, 1290, 1322, 1354]) {
+    f.time(ms);
+    f.pulse();
+  }
+  for (let i = 1; i <= 5; i++) record(1250 + 120 * i, 120, 1250 + 120 * (i - 1));
+  f.recorder.resetFrameContext();
+  await f.recorder.flush();
+  const h = f.records().filter((r) => r.kind === "frame-hitch");
+  assert.equal(h.filter((r) => r.data.frameMs === 50).length, 4);
+  const large = h.filter((r) => r.data.frameMs === 120);
+  assert.equal(large.length, 5);
+  assert.deepEqual(large[0].data.eventLoop, {
+    fromMs: 1260,
+    toMs: 1370,
+    complete: true,
+    deliveries: 3,
+    maxSilenceMs: 32,
+  });
+  assert.deepEqual(f.records().find((r) => r.kind === "frame-window")?.data.hitchDetailsLimited, {
+    ordinary: 1,
+    severe: 0,
+  });
+  f.recorder.dispose();
+  assert.equal(f.timers().length, 0);
+});
+
+test("engine receipt bursts and severe interval reports stay bounded independently of normal events", async () => {
+  const f = fixture();
+  f.recorder.start();
+  await settle();
+  f.time(2000);
+  for (let i = 0; i < 100; i++) f.recorder.event("storm", { i });
+  for (let i = 0; i < 12; i++) {
+    f.recorder.event("hitch-engine", { stage: "detected", sourceEngineFrameId: i });
+    f.recorder.recordFrame({ frameMs: 200, cpuMs: 12, gpuMs: null, phases: {} }, () => ({}));
+  }
+  for (let i = 0; i < 30; i++) {
+    f.recorder.event("hitch-engine", { stage: "gpu-update", sourceEngineFrameId: i });
+  }
+  f.recorder.resetFrameContext();
+  await f.recorder.flush();
+  const engine = f.records().filter((r) => r.kind === "hitch-engine");
+  assert.equal(engine.filter((r) => r.data.stage === "detected").length, 10);
+  assert.equal(engine.filter((r) => r.data.stage === "gpu-update").length, 26);
+  assert.equal(f.recorder.status().droppedByReason.eventRate, 6);
+  assert.equal(f.records().filter((r) => r.kind === "frame-hitch").length, 10);
+  assert.deepEqual(f.records().find((r) => r.kind === "frame-window")?.data.hitchDetailsLimited, {
+    ordinary: 0,
+    severe: 2,
+  });
+  f.recorder.dispose();
+});
+
+test("LoAF reports exact frame/script clocks, bounded script coverage and only non-identifying attribution", async () => {
+  const f = fixture(),
+    win = Object.assign(new EventTarget(), {
+      navigator: {},
+      performance: { timeOrigin: 12345.25 },
+      location: { origin: "http://localhost:4301" },
+    });
+  f.environment.window = win as unknown as Window;
+  let callback!: PerformanceObserverCallback;
+  class Observer {
+    static supportedEntryTypes = ["long-animation-frame"];
+    constructor(cb: PerformanceObserverCallback) {
+      callback = cb;
+    }
+    observe() {}
+    disconnect() {}
+  }
+  f.environment.observer = Observer as unknown as typeof PerformanceObserver;
+  f.recorder.start();
+  await settle();
+  const detailed = {
+    startTime: 210.125,
+    duration: 108.25,
+    renderStart: 315.125,
+    styleAndLayoutStart: 317.25,
+    firstUIEventTimestamp: 0,
+    blockingDuration: 0,
+    paintTime: 318.375,
+    scripts: Array.from({ length: 10 }, (_, i) => ({
+      sourceURL: i
+        ? "https://customer.example/Private"
+        : "http://localhost:4301/assets/game-Aa92bZ_1.js?token=Private",
+      sourceFunctionName: "Private function",
+      invoker: "DIV#Private.onclick",
+      invokerType: "event-listener",
+      windowAttribution: "self",
+      sourceCharPosition: 0,
+      sourceLine: 37,
+      startTime: 211.25 + i,
+      duration: 8.5,
+      executionStart: 0,
+      pauseDuration: 0,
+      forcedStyleAndLayoutDuration: 0,
+    })),
+  };
+  callback(
+    {
+      getEntries: () => [detailed, { startTime: 320, duration: 60 }],
+    } as unknown as PerformanceObserverEntryList,
+    {} as PerformanceObserver,
+  );
+  await f.recorder.flush();
+  assert.equal(f.records().find((r) => r.kind === "session-start")?.data.timeOrigin, 12345.25);
+  const [a, b] = f
+    .records()
+    .filter((r) => r.kind === "long-animation-frame")
+    .map((r) => r.data);
+  assert.equal(a.endTime, 318.375);
+  assert.equal(a.presentationTime, null);
+  assert.equal(a.paintTime, 318.375);
+  assert.equal(a.firstUIEventTimestamp, 0);
+  assert.equal(a.scriptCount, 10);
+  assert.equal(a.omittedScripts, 2);
+  assert(Array.isArray(a.scripts));
+  assert.equal(a.scripts.length, 8);
+  assert.deepEqual(a.scripts[0], {
+    startTime: 211.25,
+    duration: 8.5,
+    endTime: 219.75,
+    executionStart: 0,
+    pauseDuration: 0,
+    forcedStyleAndLayoutDuration: 0,
+    forcedStyleDuration: null,
+    forcedLayoutDuration: null,
+    position: 0,
+    sourceLine: 37,
+    sourceColumn: null,
+    source: "/assets/game-Aa92bZ_1.js",
+    sourceCategory: "game-bundle",
+    invokerType: "event-listener",
+    invokerCategory: null,
+    windowAttribution: "self",
+  });
+  assert.equal(b.scriptCount, null);
+  assert.equal(b.scripts, null);
+  assert.equal(b.renderStart, null);
+  assert.doesNotMatch(JSON.stringify(a), /Private|localhost|customer|function|token=/);
   f.recorder.dispose();
 });
 
