@@ -11,6 +11,7 @@ import {TERRAIN_PATCH} from "../shared/terrain-patches";
 import { chunkStaticMesh } from "./static-submesh-chunks";
 import { enableStaticOpaqueRanges } from "./static-opaque-ranges";
 import { registerDrapedGround } from "./draped-ground-order";
+import { compactGroundIndices } from "./ground-budget-geometry";
 import {
   createTerrainTiles,
   terrainMeshData,
@@ -68,10 +69,14 @@ export function buildTerrain(context: {
   scene: Scene;
   rects: GroundRect[];
   bounds: GroundBounds;
+  compactGround?: boolean;
 }) {
   const tiles = createTerrainTiles(context.rects, context.bounds);
   const mesh = new Mesh("source-dmr5g-terrain", context.scene);
-  applyTerrainData(mesh, terrainMeshData(tiles));
+  const data = terrainMeshData(tiles);
+  if (context.compactGround)
+    data.indices = compactGroundIndices(data.positions, data.normals, data.indices, "terrain");
+  applyTerrainData(mesh, data);
   mesh.material = authoredSurface(
     context.scene,
     "terrain:soil-grass-base",

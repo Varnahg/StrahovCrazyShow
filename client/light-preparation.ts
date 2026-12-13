@@ -1,6 +1,6 @@
 /** Startup-only preparation of actual scene variants. No physics or input. */
 export type LightPreparationStage =
-  | `vehicle-${0 | 1}`
+  | `vehicle-${0 | 1 | 2}`
   | "current-off"
   | "current-on"
   | `night-${0 | 1 | 2}-${"off" | "on"}`
@@ -86,8 +86,8 @@ export type LightPreparationOptions = {
   batchMs?: number;
   /** Existing spawn presentation with zero/one mapped POINT, OFF and ON. */
   includeDayPointVariants?: boolean;
-  /** Real low-quality vehicle SPOT, without its shadow, before player variants. */
-  includeLowVehicleVariants?: boolean;
+  /** Real vehicle SPOT and each available street-light count, before player variants. */
+  vehicleStreetLightLimit?: 1 | 2;
   /** Set when the caller locks the physical street-light limit for this pass. */
   nightStreetLightLimit?: 1 | 2;
 };
@@ -120,9 +120,9 @@ export function prepareLightVariants(
   const playerStages: readonly LightPreparationStage[] = options.includeDayPointVariants
     ? [...nightStages.slice(0, -1), "day-0-off", "day-0-on", "day-1-off", "day-1-on", "restore"]
     : nightStages;
-  const stages: readonly LightPreparationStage[] = options.includeLowVehicleVariants
-    ? ["vehicle-0", "vehicle-1", ...playerStages]
-    : playerStages;
+  const stages: readonly LightPreparationStage[] = options.vehicleStreetLightLimit === 2
+    ? ["vehicle-0", "vehicle-1", "vehicle-2", ...playerStages]
+    : options.vehicleStreetLightLimit === 1 ? ["vehicle-0", "vehicle-1", ...playerStages] : playerStages;
   const started = options.now();
   const timeout = Math.max(1, options.timeoutMs ?? 30_000);
   const batchSize = Math.max(1, Math.floor(options.batchSize ?? 128));

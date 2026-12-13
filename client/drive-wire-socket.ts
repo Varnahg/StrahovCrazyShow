@@ -1,4 +1,9 @@
+import { NetworkInbox } from "./network-planner-bridge";
+import type { NetworkTimeline } from "./network-timeline";
+import type { PlannerSample } from "./network-planner";
+
 type RelayEvent =
+  | { kind: "inbox" }
   | { kind: "open" }
   | { kind: "message"; data: string | ArrayBuffer; receivedAtMs: number }
   | { kind: "sent"; bytes: number }
@@ -12,37 +17,90 @@ export class DriveWireSocket extends EventTarget {
   readonly workerRelay = true;
   readonly url: string;
   binaryType: BinaryType = "arraybuffer";
-  readyState = 0;
+  private state = 0;
+  // The SDK tests isOpen synchronously. Do not wait for a queued close event
+  // to stop the input sender when the worker already lost the transport.
+  get readyState() { return this.state === 1 && this.inbox?.closed ? 2 : this.state; }
   bufferedAmount = 0;
   onopen?: ((event: Event) => void) | null;
   onmessage?: ((event: MessageEvent) => void) | null;
   onerror?: ((event: Event) => void) | null;
   onclose?: ((event: CloseEvent) => void) | null;
   private readonly worker: Worker;
+  private readonly inbox?: NetworkInbox;
+  private observed?: NetworkTimeline;
+  private currentReceipt?: number;
+  private unbind?: ()=>void;
+  private rescued=0;
+  private maxDelay=0;
+
+  get receiptMs() {return this.inbox?.active ? this.currentReceipt : undefined;}
+  get scheduler() {
+    return this.inbox && {...this.inbox.snapshot(),rescued:this.rescued,maxDelay:this.maxDelay};
+  }
+
+  serviceInput(timeline: NetworkTimeline, until: number) {
+    const inbox=this.inbox;
+    if(!inbox || this.readyState!==1) return;
+    if (this.observed!==timeline) {
+      this.unbind?.();
+      const generation=inbox.reset();
+      const post=(sample:PlannerSample)=>{
+        try {this.worker.postMessage({kind:"planner",generation,sample});}
+        catch {this.unbind?.();}
+      };
+      this.observed=timeline;
+      this.unbind=()=>{
+        if(timeline.observePlan===post)timeline.observePlan=undefined;
+        this.observed=undefined;
+        this.unbind=undefined;
+        inbox.reset();
+      };
+      timeline.observePlan=post;
+      post({kind:"seed",state:timeline.plannerState()});
+    }
+    if (inbox.active)inbox.drain((data,stamp)=>{
+      this.rescued++;
+      this.deliver(data,stamp);
+    },performance.timeOrigin+until);
+  }
+
+  private deliver(data:string|ArrayBuffer,receivedAtMs:number) {
+    if(this.readyState!==1)return;
+    const received=receivedAtMs-performance.timeOrigin;
+    const now=performance.now();
+    this.currentReceipt=received>=0 && received<=now ? received : undefined;
+    if(this.currentReceipt!==undefined)this.maxDelay=Math.max(this.maxDelay,now-this.currentReceipt);
+    try {
+      const message=Object.assign(new MessageEvent("message",{data}),{workerReceivedAtMs:receivedAtMs});
+      this.emit(message,this.onmessage);
+    } finally { this.currentReceipt=undefined; }
+  }
 
   constructor(url: string | URL, protocols?: string | string[], makeWorker = () =>
-    new Worker(new URL("./drive-wire-socket.worker.ts", import.meta.url), { type: "module" })) {
+    new Worker(new URL("./drive-wire-socket.worker.ts", import.meta.url), { type: "module" }),
+    mode?: "active" | "shadow") {
     super();
     // The SDK first tries its Node constructor overload, then the browser overload.
     if (protocols !== undefined && typeof protocols !== "string" && !Array.isArray(protocols))
       throw new TypeError("Expected WebSocket subprotocols");
     this.url = String(url);
+    if(mode)this.inbox=new NetworkInbox();
     this.worker = makeWorker();
     this.worker.onmessage = (event: MessageEvent<RelayEvent>) => {
       const row = event.data;
       switch (row.kind) {
         case "open":
           if (this.readyState !== 0) return;
-          this.readyState = 1;
+          this.state = 1;
           this.emit(new Event("open"), this.onopen);
+          break;
+        case "inbox":
+          this.inbox?.drain((data,stamp)=>this.deliver(data,stamp));
           break;
         case "message":
           try {
-            if (this.readyState === 1) {
-              const message = Object.assign(new MessageEvent("message", { data: row.data }),
-                { workerReceivedAtMs: row.receivedAtMs });
-              this.emit(message, this.onmessage);
-            }
+            this.deliver(row.data,row.receivedAtMs);
           } finally {
             this.worker.postMessage({ kind: "consumed", bytes: typeof row.data === "string" ? row.data.length : row.data.byteLength });
           }
@@ -64,7 +122,8 @@ export class DriveWireSocket extends EventTarget {
     };
     this.worker.onerror = failed;
     this.worker.onmessageerror = failed;
-    this.worker.postMessage({ kind: "connect", url: this.url, protocols });
+    this.worker.postMessage({ kind: "connect", url: this.url, protocols,
+      ...(this.inbox ? {inbox:this.inbox.buffer,activate:mode==="active"} : {}) });
   }
 
   private emit<T extends Event>(event: T, listener?: ((event: T) => void) | null) {
@@ -74,7 +133,9 @@ export class DriveWireSocket extends EventTarget {
 
   private finish(init: CloseEventInit) {
     if (this.readyState === 3) return;
-    this.readyState = 3;
+    this.unbind?.();
+    this.state = 3;
+    this.bufferedAmount = 0;
     this.worker.terminate();
     this.emit(new CloseEvent("close", init), this.onclose);
   }
@@ -91,10 +152,25 @@ export class DriveWireSocket extends EventTarget {
 
   close(code?: number, reason?: string) {
     if (this.readyState >= 2) return;
-    this.readyState = 2;
+    this.unbind?.();
+    this.state = 2;
     this.worker.postMessage({ kind: "close", code, reason });
   }
 }
 
 export const DriveWebSocket = typeof Worker !== "undefined" && typeof location !== "undefined" &&
   new URLSearchParams(location.search).get("driveWireWorker") === "1" ? DriveWireSocket : globalThis.WebSocket;
+
+// Only the explicitly built, isolated loopback preview imports this constructor.
+// The SDK still owns every message, reconnect, codec and outbound sequence.
+export function selectInputSocket(mode: string | null) {
+  if ((mode!=="active" && mode!=="shadow") || typeof Worker==="undefined" ||
+      typeof SharedArrayBuffer==="undefined" || !globalThis.crossOriginIsolated ||
+      !["127.0.0.1","localhost","[::1]"].includes(location.hostname))return globalThis.WebSocket;
+  return class extends DriveWireSocket {
+    constructor(url:string|URL, protocols?:string|string[]) {
+      super(url,protocols,undefined,mode as "active"|"shadow");
+    }
+  };
+}
+export const InputWebSocket=selectInputSocket(typeof location==="undefined"?null:new URLSearchParams(location.search).get("inputPlanner"));

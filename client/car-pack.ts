@@ -11,6 +11,7 @@ import { ShaderLanguage } from "@babylonjs/core/Materials/shaderLanguage";
 import sourceManifest from "../shared/data/assets/vehicles-manifest.json";
 import geometryRelease from "../shared/data/assets/geometry-release-20261111.json";
 import { CarShadowProxyPack } from "./car-shadow-proxy";
+import { parkedCarShellGeometry } from "./parked-car-shell";
 import { disableZeroWeightCarClearCoat } from "./car-material-budget";
 import {
   CAR_PAINT_COLOR_BUFFER,
@@ -56,6 +57,8 @@ export class CarPack {
   private basePaint?: PBRMaterial;
   private instancePaintColor?: Color3;
   private shadowProxies?: CarShadowProxyPack;
+  private parkingShell?: Map<string, Part>;
+  private parkingVariants = new Map<Mesh, Part>();
   private constructor(private readonly scene: Scene) {
     this.root = new TransformNode("shared campus hatchback templates", scene);
     this.root.metadata = {
@@ -305,8 +308,54 @@ export class CarPack {
     this.configureFamily(family);
     return family;
   }
-  createRig(entityId: string, colour?: string, lightingEnabled = true): CarRig {
+  private createParkingShell() {
+    const far = this.templates.get("far")!;
+    const geometry = parkedCarShellGeometry(far.keys());
+    const parts = new Map<string, Part>();
+    try {
+      for (const [key, original] of far) {
+        const source = new Mesh("hatchback template:budget:" + key, this.scene);
+        parts.set(key, { ...original, source });
+        source.parent = this.root;
+        source.isVisible = false;
+        source.isPickable = false;
+        source.sideOrientation = original.source.sideOrientation;
+        source.material = original.source.material;
+        source.metadata = { ...original.source.metadata, lod: "budget" };
+        geometry.get(key)!.applyToMesh(source);
+        // The FAR PBR material already has the paint plugin. Only register
+        // the additional geometry's instance stream on this new source.
+        if (this.instancePaintColor && source.material?.metadata?.vehiclePaint) {
+          source.registerInstancedBuffer(CAR_PAINT_COLOR_BUFFER, 4);
+          source.instancedBuffers[CAR_PAINT_COLOR_BUFFER] = carPaintColor(this.instancePaintColor);
+        }
+      }
+      return parts;
+    } catch (error) {
+      for (const { source } of parts.values()) source.dispose(false, false);
+      throw error;
+    }
+  }
+  private parkedPart(original: Part) {
+    const base = this.parkingShell!.get(original.key)!;
+    if (base.source.material === original.source.material) return base;
+    // Dark lenses and non-instanced paint palettes share the shell buffers.
+    let variant = this.parkingVariants.get(original.source);
+    if (!variant) {
+      const source = base.source.clone("parked shell:" + original.source.name, this.root, true)!;
+      source.material = original.source.material;
+      source.metadata = { ...base.source.metadata };
+      source.isVisible = false;
+      variant = { ...base, source };
+      this.parkingVariants.set(original.source, variant);
+    }
+    return variant;
+  }
+  createRig(
+    entityId: string, colour?: string, lightingEnabled = true, lod: "adaptive" | "far" | "budget" = "adaptive",
+  ): CarRig {
     if (this.disposed) throw new Error("Hatchback pack is disposed");
+    if (lod === "budget") this.parkingShell ??= this.createParkingShell();
     const root = new TransformNode("vehicle:" + entityId, this.scene);
     root.id = entityId;
     root.metadata = {
@@ -326,13 +375,15 @@ export class CarPack {
       pivot.metadata = { kind: "vehicle-wheel", entityId, wheelIndex: index };
       return pivot;
     });
-    const dark = lightingEnabled ? undefined : this.lightsOff().get("near")!;
+    const level = lod === "adaptive" ? "near" : "far";
+    const dark = lightingEnabled ? undefined : this.lightsOff().get(level)!;
     const visibleParts = [];
-    for (const original of this.family(colour).get("near")!.values()) {
-      const part = dark?.get(original.key)?.source.material?.metadata
+    for (const original of this.family(colour).get(level)!.values()) {
+      const selected = dark?.get(original.key)?.source.material?.metadata
         ?.vehicleLensRole
         ? dark.get(original.key)!
         : original;
+      const part = lod === "budget" ? this.parkedPart(selected) : selected;
       const mesh = part.source.createInstance(entityId + ":" + part.key);
       if (
         this.instancePaintColor &&
@@ -389,6 +440,8 @@ export class CarPack {
     this.containers = [];
     this.templates.clear();
     this.variants.clear();
+    this.parkingShell?.clear();
+    this.parkingVariants.clear();
   }
 }
 

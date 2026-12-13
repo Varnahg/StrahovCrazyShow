@@ -124,6 +124,17 @@ export function appendOutdoorArtifactBox(
   collision = true,
   lod: "both" | "near" = "both",
 ) {
+  appendOutdoorArtifactBoxFaces(parts, box, material, lod, false);
+  if (collision) colliders.push(box);
+}
+
+function appendOutdoorArtifactBoxFaces(
+  parts: OutdoorArtifactPart[],
+  box: OutdoorArtifactCollider,
+  material: OutdoorArtifactMaterial,
+  lod: "both" | "near",
+  topOnly: boolean,
+) {
   const part: OutdoorArtifactPart = {
     artifactId: box.artifactId,
     material,
@@ -138,52 +149,51 @@ export function appendOutdoorArtifactBox(
     x = box.w / 2,
     y = box.h / 2,
     z = box.d / 2;
-  const faces = [
-    [
-      [-x, -y, z],
-      [x, -y, z],
-      [x, y, z],
-      [-x, y, z],
-    ],
-    [
-      [x, -y, -z],
-      [-x, -y, -z],
-      [-x, y, -z],
-      [x, y, -z],
-    ],
-    [
-      [x, -y, z],
-      [x, -y, -z],
-      [x, y, -z],
-      [x, y, z],
-    ],
-    [
-      [-x, -y, -z],
-      [-x, -y, z],
-      [-x, y, z],
-      [-x, y, -z],
-    ],
-    [
-      [-x, y, z],
-      [x, y, z],
-      [x, y, -z],
-      [-x, y, -z],
-    ],
-    [
-      [-x, -y, -z],
-      [x, -y, -z],
-      [x, -y, z],
-      [-x, -y, z],
-    ],
+  const top = [
+    [-x, y, z],
+    [x, y, z],
+    [x, y, -z],
+    [-x, y, -z],
   ];
-  const normals = [
-    [0, 0, 1],
-    [0, 0, -1],
-    [1, 0, 0],
-    [-1, 0, 0],
-    [0, 1, 0],
-    [0, -1, 0],
-  ];
+  const faces = topOnly
+    ? [top]
+    : [
+        [
+          [-x, -y, z],
+          [x, -y, z],
+          [x, y, z],
+          [-x, y, z],
+        ],
+        [
+          [x, -y, -z],
+          [-x, -y, -z],
+          [-x, y, -z],
+          [x, y, -z],
+        ],
+        [
+          [x, -y, z],
+          [x, -y, -z],
+          [x, y, -z],
+          [x, y, z],
+        ],
+        [
+          [-x, -y, -z],
+          [-x, -y, z],
+          [-x, y, z],
+          [-x, y, -z],
+        ],
+        top,
+        [
+          [-x, -y, -z],
+          [x, -y, -z],
+          [x, -y, z],
+          [-x, -y, z],
+        ],
+      ];
+  const upward = [0, 1, 0];
+  const normals = topOnly
+    ? [upward]
+    : [[0, 0, 1], [0, 0, -1], [1, 0, 0], [-1, 0, 0], upward, [0, -1, 0]];
   for (let face = 0; face < faces.length; face++) {
     const normal = normals[face];
     for (const vertex of faces[face]) {
@@ -210,7 +220,6 @@ export function appendOutdoorArtifactBox(
     part.uvs.push(0, 0, 1, 0, 1, 1, 0, 1);
   }
   parts.push(part);
-  if (collision) colliders.push(box);
 }
 
 /** Thin infill has no appreciable side silhouette. Two faces retain correct
@@ -329,6 +338,23 @@ export function buildOutdoorArtifactPlan(): OutdoorArtifactPlan {
     const base = groundHeight(artifact.x, artifact.z),
       c = Math.cos(artifact.yaw),
       s = Math.sin(artifact.yaw);
+    const worldBox = (
+      x: number,
+      y: number,
+      z: number,
+      w: number,
+      h: number,
+      d: number,
+    ): OutdoorArtifactCollider => ({
+      artifactId: artifact.id,
+      x: artifact.x + x * c + z * s,
+      y: base + y,
+      z: artifact.z - x * s + z * c,
+      w,
+      h,
+      d,
+      yaw: artifact.yaw,
+    });
     const box = (
       material: OutdoorArtifactMaterial,
       x: number,
@@ -343,19 +369,20 @@ export function buildOutdoorArtifactPlan(): OutdoorArtifactPlan {
       appendOutdoorArtifactBox(
         parts,
         colliders,
-        {
-          artifactId: artifact.id,
-          x: artifact.x + x * c + z * s,
-          y: base + y,
-          z: artifact.z - x * s + z * c,
-          w,
-          h,
-          d,
-          yaw: artifact.yaw,
-        },
+        worldBox(x, y, z, w, h, d),
         material,
         collision,
         lod,
+      );
+    };
+    // The groove sits over the solid wood deck. Keep its original visible top.
+    const groove = (y: number, z: number, w: number, d: number) => {
+      appendOutdoorArtifactBoxFaces(
+        parts,
+        worldBox(0, y, z, w, 0.002, d),
+        "outdoor-dark-metal",
+        "near",
+        true,
       );
     };
     // Shared ground-rooted furniture support for benches and picnic tables.
@@ -380,17 +407,7 @@ export function buildOutdoorArtifactPlan(): OutdoorArtifactPlan {
       for (const x of [-width * 0.36, width * 0.36])
         support(x, 0, 0.09, 0.42, 0.42);
       for (const z of [-0.12, 0, 0.12])
-        box(
-          "outdoor-dark-metal",
-          0,
-          0.511,
-          z,
-          width - 0.04,
-          0.002,
-          0.013,
-          false,
-          "near",
-        );
+        groove(0.511, z, width - 0.04, 0.013);
       if (artifact.tags.backrest !== "no") {
         for (const y of [0.65, 0.81, 0.97])
           box("outdoor-wood", 0, y, -0.235, width, 0.125, 0.06);
@@ -411,17 +428,7 @@ export function buildOutdoorArtifactPlan(): OutdoorArtifactPlan {
         box("outdoor-dark-metal", x, 0.3, 0, 0.1, 0.075, 1.6);
       }
       for (const z of [-0.19, 0, 0.19])
-        box(
-          "outdoor-dark-metal",
-          0,
-          0.821,
-          z,
-          width - 0.04,
-          0.002,
-          0.012,
-          false,
-          "near",
-        );
+        groove(0.821, z, width - 0.04, 0.012);
     } else if (artifact.kind === "waste-basket") {
       box("outdoor-dark-metal", 0, 0.43, 0, 0.44, 0.7, 0.4);
       box("outdoor-black", 0, 0.785, 0, 0.36, 0.015, 0.32, false);

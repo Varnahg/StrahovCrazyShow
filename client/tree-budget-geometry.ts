@@ -1,0 +1,319 @@
+import type { DetailParts } from "./tree-detail-prepare";
+
+type Part = DetailParts[number];
+type Point = [number, number, number];
+type Tube = {
+  start: number;
+  capStart: number;
+  end: number;
+  sides: number;
+  centers: Point[];
+  openBase: boolean;
+  parent?: { tube: Tube; ring: number };
+  keep: Set<number>;
+};
+
+/** Source tubes are exported as strips of indexed quads, then triangulated
+ * end caps. The bare model shares seam vertices and caps the tip only.
+ * The exported vertex order and the choice of quad diagonal may vary. */
+function readTubes({ indices, positions, uvs }: Part) {
+  const tubes: Tube[] = [];
+  for (let start = 0; start < indices.length;) {
+    let sides = 1;
+    while (start + 6 * sides < indices.length &&
+      indices[start + 6 * sides] === indices[start + 6 * sides - 5]) sides++;
+    if (sides < 3 || sides > 24) return;
+    const stride = 6 * sides;
+    const openBase = indices[start] === indices[start + stride - 5];
+    let sections = 1;
+    while (start + stride * sections < indices.length &&
+      uvs[indices[start + stride * sections] * 2 + 1] !== uvs[indices[start + stride * sections + 2] * 2 + 1] &&
+      indices[start + stride * sections] === indices[start + stride * (sections - 1) + 5]) sections++;
+    const capStart = start + stride * sections;
+    const end = capStart + (openBase ? 3 : 6) * (sides - 2);
+    if (end > indices.length) return;
+    const centers: Point[] = [];
+    for (let ring = 0; ring <= sections; ring++) {
+      const offset = ring === sections ? start + stride * (ring - 1) + 5 : start + stride * ring;
+      const center: Point = [0, 0, 0];
+      for (let side = 0; side < sides; side++) {
+        const vertex = indices[offset + 6 * side] * 3;
+        for (let axis = 0; axis < 3; axis++) center[axis] += positions[vertex + axis] / sides;
+      }
+      centers.push(center);
+    }
+    const tube: Tube = { start, capStart, end, sides, centers, openBase, keep: new Set([0, sections]) };
+    for (const candidate of tubes) {
+      const ring = candidate.centers.findIndex(point =>
+        Math.abs(point[0] - centers[0][0]) < 1e-5 && Math.abs(point[1] - centers[0][1]) < 1e-5 &&
+        Math.abs(point[2] - centers[0][2]) < 1e-5);
+      if (ring >= 0) {
+        tube.parent = { tube: candidate, ring };
+        break;
+      }
+    }
+    tubes.push(tube);
+    start = end;
+  }
+  return tubes;
+}
+
+function bounds(part: Part) {
+  const low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
+  const extremes = new Uint32Array(6);
+  for (let i = 0; i < part.indices.length; i++) {
+    const vertex = part.indices[i] * 3;
+    for (let axis = 0; axis < 3; axis++) {
+      const value = part.positions[vertex + axis];
+      if (value < low[axis]) { low[axis] = value; extremes[axis] = i; }
+      if (value > high[axis]) { high[axis] = value; extremes[axis + 3] = i; }
+    }
+  }
+  return { low, high, extremes };
+}
+
+function connectRings(part: Part, tube: Tube, rings: number[], output: number[]) {
+  const stride = tube.sides * 6;
+  for (let ring = 1; ring < rings.length; ring++) {
+    const from = tube.start + rings[ring - 1] * stride;
+    const to = tube.start + (rings[ring] - 1) * stride;
+    for (let side = 0; side < stride; side += 6) {
+      const a = part.indices[from + side], b = part.indices[from + side + 1];
+      const c = part.indices[to + side + 4], d = part.indices[to + side + 5];
+      output.push(a, b, c, a, c, d);
+    }
+  }
+}
+
+function distantWood(part: Part, tubes: Tube[], extremes: Uint32Array): Part {
+  const trunk = tubes[0];
+  const retained = new Set([trunk]);
+  // Keep the exact trunk. Reduce only the longitudinal sampling of its limbs.
+  for (const tube of tubes) if (tube.parent?.tube === trunk || tube.openBase) {
+    retained.add(tube);
+    tube.keep.add(Math.floor(tube.centers.length / 2));
+    if (tube.openBase) {
+      // These authored branches meet partway along the supporting segment.
+      // Keep both end segments intact on this small, permanently bare model.
+      tube.keep.add(1);
+      tube.keep.add(tube.centers.length - 2);
+    }
+  }
+  for (const index of extremes) {
+    const tube = tubes.find(candidate => index < candidate.end)!;
+    retained.add(tube);
+    const section = Math.floor((index - tube.start) / (6 * tube.sides));
+    if (section + 1 < tube.centers.length) {
+      tube.keep.add(section);
+      tube.keep.add(section + 1);
+    }
+  }
+  // A retained twig also needs every parent and the original attachment ring.
+  // Set iteration visits ancestors added during this traversal.
+  for (const tube of retained) if (tube !== trunk && !tube.openBase) {
+    if (!tube.parent) return part;
+    retained.add(tube.parent.tube);
+    tube.parent.tube.keep.add(tube.parent.ring);
+  }
+  const input = part.indices, output = Array.from(input.subarray(0, trunk.end));
+  for (const tube of tubes) if (tube !== trunk && retained.has(tube)) {
+    const rings = [...tube.keep].sort((a, b) => a - b);
+    connectRings(part, tube, rings, output);
+    output.push(...input.subarray(tube.capStart, tube.end));
+  }
+  return { ...part, indices: part.indices instanceof Uint16Array ? new Uint16Array(output) : new Uint32Array(output) };
+}
+
+/** Some authored branches join between rings. For those two source models
+ * use the nearest actual main limb, keeping the original terminal position. */
+function supportingLimb(tubes: Tube[], owner: Tube) {
+  const trunk = tubes[0];
+  let limb = owner;
+  while (limb.parent && limb.parent.tube !== trunk) limb = limb.parent.tube;
+  if (limb.parent) return limb;
+  const [x, y, z] = limb.centers[0];
+  let nearest: Tube | undefined, distance = Infinity;
+  for (const candidate of tubes) {
+    const primary = candidate.parent?.tube === trunk ||
+      (trunk.openBase && candidate !== trunk && candidate.sides > 3);
+    if (!primary) continue;
+    for (const center of candidate.centers) {
+      const d = (x - center[0]) ** 2 + (y - center[1]) ** 2 + (z - center[2]) ** 2;
+      if (d < distance) { nearest = candidate; distance = d; }
+    }
+  }
+  return nearest;
+}
+
+/** A horizon branch retains its source collar and a middle cross-section,
+ * then tapers to the actual extreme of the branch's original twig network. */
+function horizonWood(part: Part, tubes: Tube[], extremes: Uint32Array): Part {
+  const trunk = tubes[0], last = trunk.centers.length - 1;
+  const rings = new Set([0, 1, last]);
+  if (last > 12) rings.add(Math.floor(last / 2));
+  const endpoints = new Map<Tube, Set<number>>();
+  for (const offset of extremes) {
+    const owner = tubes.find(tube => offset < tube.end)!;
+    if (owner === trunk) {
+      const ring = Math.floor(offset / (6 * trunk.sides));
+      if (ring < last) { rings.add(ring); rings.add(ring + 1); }
+      continue;
+    }
+    const limb = supportingLimb(tubes, owner);
+    if (!limb || limb.centers.length < 3) return part;
+    if (limb.parent) rings.add(limb.parent.ring);
+    const tips = endpoints.get(limb) ?? new Set<number>();
+    tips.add(part.indices[offset]);
+    endpoints.set(limb, tips);
+  }
+  const output: number[] = [];
+  connectRings(part, trunk, [...rings].sort((a, b) => a - b), output);
+  output.push(...part.indices.subarray(trunk.capStart, trunk.end));
+  for (const [limb, tips] of endpoints) {
+    const middle = Math.floor(limb.centers.length / 2);
+    connectRings(part, limb, [0, middle], output);
+    const ring = limb.start + middle * limb.sides * 6;
+    for (const tip of tips) for (let side = 0; side < limb.sides; side++) {
+      const offset = ring + side * 6;
+      output.push(part.indices[offset], part.indices[offset + 1], tip);
+    }
+  }
+  // Avoid uploading a third copy of the complete bark buffer for these few
+  // rings. Attribute bytes still belong to the exact source corner.
+  const remap = new Map<number, number>();
+  const indices = Uint16Array.from(output, vertex => {
+    if (!remap.has(vertex)) remap.set(vertex, remap.size);
+    return remap.get(vertex)!;
+  });
+  const compact = (source: Float32Array, width: number) => {
+    const result = new Float32Array(remap.size * width);
+    for (const [vertex, index] of remap) {
+      for (let i = 0; i < width; i++) result[index * width + i] = source[vertex * width + i];
+    }
+    return result;
+  };
+  return { ...part, indices, positions: compact(part.positions, 3),
+    normals: compact(part.normals, 3), uvs: compact(part.uvs, 2) };
+}
+
+// Interleaved coordinate bits order nearby cards together in all three axes.
+// The remainder modulo the original count uniquely identifies the source card.
+const spread = Uint16Array.from({ length: 32 }, (_, i) =>
+  (i & 1) | ((i & 2) << 2) | ((i & 4) << 4) | ((i & 8) << 6) | ((i & 16) << 8));
+
+function spatialCards(part: Part) {
+  const count = part.indices.length / 6;
+  if (!Number.isInteger(count) || !part.colors) throw Error("Tree budget expects photographic quads with ranks");
+  const { low, high, extremes } = bounds(part);
+  const protectedCards = new Set(Array.from(extremes, index => Math.floor(index / 6)));
+  const order = new Float64Array(count - protectedCards.size);
+  const scale = low.map((x, axis) => 31 / Math.max(high[axis] - x, 1e-6));
+  let write = 0;
+  for (let card = 0; card < count; card++) {
+    if (part.indices[card * 6] !== part.indices[card * 6 + 3] ||
+      part.indices[card * 6 + 2] !== part.indices[card * 6 + 4])
+      throw Error("Unexpected FAR card topology");
+    if (protectedCards.has(card)) continue;
+    const first = part.indices[card * 6] * 3, opposite = part.indices[card * 6 + 2] * 3;
+    let cell = 0;
+    for (let axis = 0; axis < 3; axis++) {
+      const center = (part.positions[first + axis] + part.positions[opposite + axis]) * .5;
+      cell |= spread[Math.round((center - low[axis]) * scale[axis])] << axis;
+    }
+    order[write++] = cell * count + card;
+  }
+  order.sort();
+  return { count, low, high, protectedCards, order };
+}
+
+/** One representative keeps the original card plane, UV island, normals and
+ * seasonal rank. Its area approximates its local group's total projected mass.
+ * The six boundary cards stay exact and interior groups stay inside the crown. */
+function groupedFoliage(part: Part, spatial: ReturnType<typeof spatialCards>, target: number): Part {
+  const { count, low, high, protectedCards, order } = spatial;
+  if (count <= target) return part;
+  const groups = Math.max(1, target - protectedCards.size);
+  const cards = groups + protectedCards.size;
+  const positions = new Float32Array(cards * 12), normals = new Float32Array(cards * 12);
+  const uvs = new Float32Array(cards * 8), colors = new Float32Array(cards * 16);
+  const indices = cards * 4 <= 65536 ? new Uint16Array(cards * 6) : new Uint32Array(cards * 6);
+  let next = 0;
+  const emit = (card: number, scale: number) => {
+    const start = card * 6;
+    const corners = [part.indices[start], part.indices[start + 1], part.indices[start + 2], part.indices[start + 5]];
+    const base = next * 4;
+    for (let axis = 0; axis < 3; axis++) {
+      let minimum = Infinity, maximum = -Infinity;
+      for (const vertex of corners) {
+        const value = part.positions[vertex * 3 + axis];
+        minimum = Math.min(minimum, value);
+        maximum = Math.max(maximum, value);
+      }
+      const center = (minimum + maximum) * .5;
+      const factor = Math.min(scale, (high[axis] - low[axis]) / Math.max(maximum - minimum, 1e-8));
+      const half = (maximum - minimum) * .5 * factor;
+      const moved = Math.max(low[axis] + half, Math.min(high[axis] - half, center));
+      for (let i = 0; i < 4; i++) {
+        const j = corners[i] * 3 + axis;
+        positions[(base + i) * 3 + axis] = moved + (part.positions[j] - center) * factor;
+        normals[(base + i) * 3 + axis] = part.normals[j];
+      }
+    }
+    for (let i = 0; i < 4; i++) {
+      const j = corners[i];
+      uvs[(base + i) * 2] = part.uvs[j * 2];
+      uvs[(base + i) * 2 + 1] = part.uvs[j * 2 + 1];
+      const color = (base + i) * 4;
+      colors[color] = colors[color + 1] = colors[color + 2] = 1;
+      colors[color + 3] = part.colors![j * 4 + 3];
+    }
+    indices.set([base, base + 1, base + 2, base, base + 2, base + 3], next++ * 6);
+  };
+  for (const card of protectedCards) emit(card, 1);
+  for (let i = 0; i < groups; i++) {
+    const begin = Math.floor(i * order.length / groups);
+    const end = Math.floor((i + 1) * order.length / groups);
+    // Overlapping photographed leaves cover less than the sum of their areas.
+    // The projected full-crown masks from the catalogue use a 0.9 linear fit.
+    emit(order[Math.floor((begin + end) / 2)] % count, .9 * Math.sqrt(end - begin));
+  }
+  return { ...part, positions, normals, uvs, colors, indices };
+}
+
+/** The complete streamed catalogue gives every source its own root-local model.
+ * The three levels are prepared once, before exposure to the scene and seasonal plan. */
+export function budgetTreeGeometry(parts: DetailParts): DetailParts {
+  const result: DetailParts = [];
+  for (const part of parts) {
+    if (part.lod !== 2) throw Error("Tree budget requires a complete FAR source");
+    let horizon: Part, far: Part, near: Part;
+    if (part.role === "wood") {
+      // Detach small wood accessors from the GLB backing store. In particular
+      // a conifer must not retain its original full foliage through a bark view.
+      near = { ...part, positions: part.positions.slice(), normals: part.normals.slice(),
+        uvs: part.uvs.slice(), indices: part.indices.slice() };
+      const tubes = readTubes(near);
+      if (tubes?.length) {
+        const { extremes } = bounds(near);
+        far = distantWood(near, tubes, extremes);
+        horizon = horizonWood(near, tubes, extremes);
+      } else {
+        far = horizon = near;
+      }
+    } else {
+      const cards = spatialCards(part);
+      // A sublinear share accommodates the 4k–34k card range of these sources.
+      // With the full programme of 110 crowns it leaves room for nearby upgrades.
+      const target = Math.max(8, Math.ceil(Math.sqrt(cards.count) * .85));
+      horizon = groupedFoliage(part, cards, Math.max(8, Math.ceil(target * 0.28)));
+      far = groupedFoliage(part, cards, target);
+      near = groupedFoliage(part, cards, target * 5);
+    }
+    result.push(
+      { ...horizon, lod: 2, name: part.name + ":budget-horizon" },
+      { ...far, lod: 1, name: part.name + ":budget-far" },
+      { ...near, lod: 0, name: part.name + ":budget-near" },
+    );
+  }
+  return result;
+}

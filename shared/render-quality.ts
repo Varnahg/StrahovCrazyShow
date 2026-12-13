@@ -1,4 +1,6 @@
 /** Render-only budgets. They never change collisions, presence or server ticks. */
+export const MAIN_SCENE_TRIANGLE_LIMIT = 500_000;
+
 export type RenderQuality = "low" | "medium" | "high";
 export type RenderQualityMode = "auto" | "ultra" | "custom" | RenderQuality;
 export type RenderTargetFps = 60 | 120 | 144;

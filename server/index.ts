@@ -32,6 +32,7 @@ import { ServerDoorInteractions } from "./door-interactions";
 import { SPAWN } from "../shared/world";
 import { groundHeight } from "../shared/terrain";
 import { vehicleExitAllowed } from "../shared/vehicle";
+import { FleetPublisher } from "./vehicle-replication";
 import { makeDemoEvents, dateKey } from "../shared/events";
 import type { ChatSendResult, Player, Profile } from "../shared/types";
 import { getWeather } from "./weather";
@@ -114,6 +115,7 @@ class StrahovRoom extends Room {
   // Inputs arrive in 30 packets/s; this cap also bounds otherwise unknown messages.
   maxMessagesPerSecond = 150;
   motionEncoder = new MotionEncoder();
+  private readonly fleet = new FleetPublisher();
   sim = new Simulation();
   inputQueues = new Map<string, TimelineInputQueue>();
   connections = new Map<string, Client>();
@@ -133,6 +135,18 @@ class StrahovRoom extends Room {
       2 * (q.w * q.y + q.x * q.z),
       1 - 2 * (q.y * q.y + q.x * q.x),
     );
+  }
+  private publishCar(car: Simulation["car"]) {
+    if (car !== this.sim.car) {
+      this.fleet.changed(car);
+      return;
+    }
+    this.broadcast("car", {
+      ...this.carPosition,
+      yaw: this.carYaw,
+      parked: car.parked,
+      state: car.capture(),
+    });
   }
   emoteExpiry = new Map<string, number>();
   private readonly accountCheckpoints = new Map<string, Checkpoint>();
@@ -357,13 +371,12 @@ class StrahovRoom extends Room {
       this.safe(c, () => {
         const p = store.players.get(c.auth.id)!,
           a = this.sim.actors.get(p.id)!;
+        const queue = this.inputQueues.get(p.id);
+        if (!queue) return;
         if (!a.vehicle && p.zone !== "outside")
           throw new Error("Auto je dostupné pouze venku.");
-        if (
-          !a.vehicle &&
-          Math.hypot(p.x - this.carPosition.x, p.z - this.carPosition.z) > 5
-        )
-          throw new Error("Dojdi k autu.");
+        const car = a.vehicle ? a.car : this.sim.nearestCar(a.position);
+        if (!car) throw new Error("Dojdi k autu.");
         if (a.vehicle) {
           if (!vehicleExitAllowed(a.speed))
             throw new Error("Nejdřív zastav auto.");
@@ -373,17 +386,16 @@ class StrahovRoom extends Room {
           a.setVehicle(false);
           a.setPosition(exit);
         } else {
-          if ([...this.sim.actors.values()].some((q) => q.vehicle))
+          if (car.driverId !== null || !car.parked)
             throw new Error("Auto právě používá jiný hráč.");
-          a.setVehicle(true);
+          a.setVehicle(true, car.id);
         }
-        p.vehicle = a.vehicle;
-        this.broadcast("car", {
-          ...this.carPosition,
-          yaw: this.carYaw,
-          parked: !a.vehicle,
-          state: this.sim.car.capture(),
-        });
+        // A vehicle boolean alone cannot distinguish two rapid consecutive
+        // entries. Retire queued and in-flight inputs of the previous owner.
+        this.resetInputEpoch(p.id, queue);
+        synchronizePlayer(p,a,queue.ack);
+        this.publishCar(car);
+        this.sendAuthority(c);
         this.broadcastPresence();
       }),
     );
@@ -397,7 +409,10 @@ class StrahovRoom extends Room {
           tick: this.simulationClock.tick,
           time: this.simulationClock.time,
         });
-        if (!recovery) return;
+        if (!recovery) {
+          c.send("respawn-unavailable", {});
+          return;
+        }
         recovery.authority.resyncReason = "respawn";
         recovery.authority.network = this.captureNetworkDiagnostics(queue);
         recovery.authority.doorRevision = this.doorInteractions.revision;
@@ -409,13 +424,10 @@ class StrahovRoom extends Room {
         c.userData?.ownerAuthorityWindow?.sent("barrier", recovery.authority.inputEpoch, recovery.authority.tick,
           recovery.authority.doorWorldEpoch, recovery.authority.doorRevision);
         production?.authority("respawn");
-        if (recovery.carRecovered)
-          this.broadcast("car", {
-            ...this.carPosition,
-            yaw: this.carYaw,
-            parked: this.sim.car.parked,
-            state: this.sim.car.capture(),
-          });
+        if (recovery.carRecovered && recovery.authority.state.vehicleState) {
+          const restored = this.sim.cars.get(recovery.authority.state.vehicleState.id);
+          if (restored) this.publishCar(restored);
+        }
         this.broadcastPresence();
       }),
     );
@@ -676,7 +688,7 @@ class StrahovRoom extends Room {
     client.send("car", {
       ...this.carPosition,
       yaw: this.carYaw,
-      parked: ![...this.sim.actors.values()].some((a) => a.vehicle),
+      parked: this.sim.car.parked,
       state: this.sim.car.capture(),
     });
     this.broadcastPresence();
@@ -704,6 +716,7 @@ class StrahovRoom extends Room {
         session.savedState = {
           ...session.savedState,
           vehicle: false,
+          vehicleState: undefined,
           position: this.sim.exitPosition(a) || SPAWN,
           speed: 0,
           vertical: 0,
@@ -711,13 +724,9 @@ class StrahovRoom extends Room {
         };
     }
     if (a?.vehicle) {
+      const car = a.car;
       a.setVehicle(false);
-      this.broadcast("car", {
-        ...this.carPosition,
-        yaw: this.carYaw,
-        parked: true,
-        state: this.sim.car.capture(),
-      });
+      this.publishCar(car);
     }
     this.connections.delete(id);
     this.doorInteractions.forgetActor(id);
@@ -945,6 +954,7 @@ class StrahovRoom extends Room {
       time: this.simulationClock.time,
       tick: this.simulationClock.tick,
       car: this.sim.car.capture(),
+      fleet: this.fleet.capture(),
       rows: [...store.players.values()].map((p) => [
         p.id,
         p.x,

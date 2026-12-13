@@ -307,7 +307,7 @@ export function projectLocalBenchmark(value: unknown) {
   };
   result.gpu = projectGpu(raw.gpu);
   if (raw.avatarLod)
-    result.avatarLod = fields(raw.avatarLod, ["near", "medium", "far"]);
+    result.avatarLod = fields(raw.avatarLod, ["near", "medium", "far", "budget"]);
   for (const key of ["triangles", "drawCalls", "grassClumps"])
     if (raw[key] !== undefined) result[key] = number(raw[key]);
   if (raw.triangleCountScope !== undefined)

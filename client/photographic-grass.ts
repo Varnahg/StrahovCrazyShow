@@ -16,8 +16,7 @@ import {
   grassRootSeed,
   grassFocusDistance,
   CANDIDATE_GRASS_LIMITS,
-  CANDIDATE_LOD_TRIANGLES,
-  CANDIDATE_LOD_LEAVES,
+  budgetGrassPack,
   GRASS_LEVELS,
   type CandidateQuality,
   type CandidateLevel,
@@ -165,6 +164,7 @@ export class PhotographicGrass {
     private recipe: SourceGrassRecipe,
     resources?: GrassResources,
     flowers?: GroundFlowers,
+    private readonly triangleLimit?: number,
   ) {
     // Keep the historical, already generous culling fringe where possible.
     // Its spare space must cover actual geometry, wind and the held translation.
@@ -179,12 +179,13 @@ export class PhotographicGrass {
     this.tileCullRadius = Math.max(this.tileCullRadius, Math.SQRT1_2 + this.rootRadius + VEGETATION_TRANSLATION_GUARD);
     this.flowers = flowers;
     if (flowers) this.stats.flowers = flowers.stats;
+    if (triangleLimit !== undefined) this.stats.triangleLimit = triangleLimit;
     if (resources) this.installResources(resources);
     this.disposeObserver = scene.onDisposeObservable.addOnce(() =>
       this.dispose(),
     );
   }
-  static async load(scene: Scene, options: { isEnabled?: () => boolean } = {}) {
+  static async load(scene: Scene, options: { isEnabled?: () => boolean; triangleLimit?: number } = {}) {
     const abort = new AbortController(),
       observer = scene.onDisposeObservable.addOnce(() => abort.abort());
     try {
@@ -201,7 +202,8 @@ export class PhotographicGrass {
         }),
       );
       if (scene.isDisposed) throw Error("Grass scene disposed during loading");
-      const controller = new PhotographicGrass(scene, geometry, material);
+      const pack = options.triangleLimit === undefined ? geometry : budgetGrassPack(geometry);
+      const controller = new PhotographicGrass(scene, pack, material, undefined, undefined, options.triangleLimit);
       try {
         controller.setEnabled(options.isEnabled?.() ?? true);
         // JSON may finish after the owning feature was disabled or retired.
@@ -261,6 +263,13 @@ export class PhotographicGrass {
     }
   }
   private installResources(lease: GrassResources) {
+    // Validate before changing the current owner. A rejected lazy load must
+    // still be retryable after its lease has been released by loadResources.
+    for (const level of GRASS_LEVELS) {
+      const cost = this.pack.levels[level].triangles;
+      if (!Number.isSafeInteger(cost) || cost <= 0 || lease.sources.get(level)?.getTotalIndices() !== cost * 3)
+        throw Error("Grass geometry differs from its declared per-instance triangle count");
+    }
     this.disposeShaderPreparation();
     for (const batch of this.batches.values()) batch.dispose();
     this.batches.clear();
@@ -279,8 +288,11 @@ export class PhotographicGrass {
     this.submittedTriangles = 0;
     this.statsDirty = true;
     this.previousQuality = "";
-    for (const level of GRASS_LEVELS)
-      this.batches.set(level, new PhotoGrassBatch(level, lease));
+    const maximum = Math.min(this.triangleLimit ?? Infinity, CANDIDATE_GRASS_LIMITS.high.triangles);
+    for (const level of GRASS_LEVELS) {
+      const maximumRoots = Math.floor(maximum / this.pack.levels[level].triangles);
+      this.batches.set(level, new PhotoGrassBatch(level, lease, { maximumRoots }));
+    }
     this.stats.textureResolution = lease.textureSize;
     this.stats.textureHeight = lease.textureHeight;
     this.stats.ready = true;
@@ -369,9 +381,10 @@ export class PhotographicGrass {
       limits = CANDIDATE_GRASS_LIMITS[quality],
       time = Number.isFinite(input.time) ? input.time : 0;
     this.flowers?.update({ time, quality, wind: input.wind, focus: input.focus, flowerBloom: input.flowerBloom });
-    const flowerTriangles = this.flowers?.stats.triangles ?? 0,
+    const combinedLimit = Math.min(limits.triangles, this.triangleLimit ?? Infinity),
+      flowerTriangles = this.flowers?.stats.triangles ?? 0,
       flowerBudgetChanged = flowerTriangles !== this.flowerBudget,
-      triangleLimit = limits.triangles - flowerTriangles;
+      triangleLimit = combinedLimit - flowerTriangles;
     this.flowerBudget = flowerTriangles;
     if (this.flowers && this.flowerSubmissionRevision !== this.flowers.submissionRevision) {
       this.flowerSubmissionRevision = this.flowers.submissionRevision;
@@ -396,7 +409,7 @@ export class PhotographicGrass {
     this.wind.focusZ = focus.z;
     this.wind.fadeStart = limits.fadeStart;
     this.wind.fadeEnd = limits.range;
-    this.stats.triangleLimit = limits.triangles;
+    this.stats.triangleLimit = combinedLimit;
     this.stats.drawLimit = limits.draws;
     this.advanceTransitions(time);
     const qualityChanged = quality !== this.previousQuality;
@@ -689,11 +702,12 @@ export class PhotographicGrass {
             distance = Math.hypot(px - eye.x, py - eye.y, pz - eye.z),
             level = projectedLeafLevel(distance, height, fov, previousLevel);
           if (!level) continue;
-          const seed = grassRootSeed(id),
-            score =
-              distance *
-              (0.72 + 0.56 * grassRootSeed(id + 0x6d2b79f5)) *
-              (this.preferredRoots.has(id) ? 0.93 : 1);
+          const seed = grassRootSeed(id);
+          const sample = grassRootSeed(id + 0x6d2b79f5);
+          // A stable, projected-area-weighted subset still covers distant
+          // tiles when the nearest few square metres already fill the cap.
+          const priority = this.triangleLimit === undefined ? 0.72 + 0.56 * sample : Math.sqrt(sample);
+          const score = distance * priority * (this.preferredRoots.has(id) ? 0.93 : 1);
           let candidate = this.workRecords[used];
           if (!candidate) {
             candidate = {
@@ -726,9 +740,9 @@ export class PhotographicGrass {
       }
     let remaining = triangleLimit,
       ranked = 0;
-    while (this.candidates.length && remaining >= CANDIDATE_LOD_TRIANGLES.far) {
+    while (this.candidates.length && remaining >= this.pack.levels.far.triangles) {
       const candidate = this.candidates.pop()!,
-        cost = CANDIDATE_LOD_TRIANGLES[candidate.level];
+        cost = this.pack.levels[candidate.level].triangles;
       if (cost <= remaining) {
         remaining -= cost;
         this.nextSelected.push(candidate);
@@ -757,7 +771,7 @@ export class PhotographicGrass {
     ) {
       const candidate = this.selected[this.vacancyCursor++];
       if (this.roots.has(candidate.id) || !candidate.tile) continue;
-      const cost = CANDIDATE_LOD_TRIANGLES[candidate.level];
+      const cost = this.pack.levels[candidate.level].triangles;
       if (this.submittedTriangles + cost > limit) continue;
       const root = this.freeRoots.pop() ?? {
         id: 0,
@@ -813,7 +827,7 @@ export class PhotographicGrass {
     this.transitions.delete(root);
     this.roots.delete(root.id);
     this.batches.get(root.level)!.remove(root);
-    this.submittedTriangles -= CANDIDATE_LOD_TRIANGLES[root.level];
+    this.submittedTriangles -= this.pack.levels[root.level].triangles;
     this.freeRoots.push(root);
     this.statsDirty = true;
   }
@@ -829,7 +843,7 @@ export class PhotographicGrass {
       const count = batch.roots.length;
       if (count) this.stats.draws++;
       this.stats.instances += count;
-      this.stats.submittedLeaves += count * CANDIDATE_LOD_LEAVES[level];
+      this.stats.submittedLeaves += count * this.pack.levels[level].leafCount;
       this.stats.allocatedInstanceBytes += batch.allocatedBytes;
       for (const root of batch.roots) this.activeTiles.add(root.tileId);
     }

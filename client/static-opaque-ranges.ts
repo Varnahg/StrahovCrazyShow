@@ -1,5 +1,5 @@
 import type { Mesh } from "@babylonjs/core/Meshes/mesh";
-import type { SubMesh } from "@babylonjs/core/Meshes/subMesh";
+import { SubMesh } from "@babylonjs/core/Meshes/subMesh";
 import { Material } from "@babylonjs/core/Materials/material";
 import { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial";
 import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
@@ -13,6 +13,23 @@ const eligible = new WeakSet<Mesh>();
 export function enableStaticOpaqueRanges(mesh: Mesh): void {
   if (staticChunkSource(mesh) && mesh.subMeshes.length > 1)
     eligible.add(mesh);
+}
+
+/** Separate bounds for the original surfaces of one static, opaque owner.
+ * The native queues still choose which parts are visible in each pass. */
+export function partitionStaticPalette(mesh: Mesh, counts: readonly number[]) {
+  if (counts.length < 2 || counts.some(n => !Number.isSafeInteger(n) || n <= 0 || n % 3) ||
+      counts.reduce((total, n) => total + n, 0) !== mesh.getTotalIndices())
+    throw new Error("Invalid static palette ranges");
+  mesh.releaseSubMeshes();
+  let first = 0;
+  for (const count of counts) {
+    const sub = new SubMesh(0, 0, mesh.getTotalVertices(), first, count, mesh);
+    sub.updateBoundingInfo(mesh.getWorldMatrix());
+    first += count;
+  }
+  mesh.metadata.exactStaticSubmeshes = true;
+  eligible.add(mesh);
 }
 
 /** Returns the inclusive last cell in the already sorted native opaque queue. */

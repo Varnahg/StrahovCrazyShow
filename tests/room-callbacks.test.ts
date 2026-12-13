@@ -15,6 +15,7 @@ import { Quaternion, Vector3 } from "@babylonjs/core/Maths/math.vector";
 import { FrameInputBuffer } from "../client/network-input-buffer";
 import {
   AuthorityBuffer,
+  authorityDeliveryTiming,
   type ReceivedAuthority,
 } from "../client/authority-buffer";
 import { NetworkProbe } from "../client/network-probe";
@@ -368,6 +369,11 @@ function pendingFetch() {
 }
 
 class FakeRoom {
+  connection = { isOpen: true };
+  dropCallbacks: ((code: number) => void)[] = [];
+  reconnectCallbacks: (() => void)[] = [];
+  onDrop(cb: (code: number) => void) { this.dropCallbacks.push(cb); }
+  onReconnect(cb: () => void) { this.reconnectCallbacks.push(cb); }
   messages = new Map<string, (data: any) => void>();
   leaveListeners: ((code: number) => void)[] = [];
   errorListeners: ((code: number, message?: string) => void)[] = [];
@@ -437,6 +443,7 @@ function fixture() {
       }),
     },
     authorityBufferRef: { current: new AuthorityBuffer() },
+    socketReceipts: { current: null },
     bootstrapAuthorityRef: { current: null as ReceivedAuthority | null },
     wireTraceRef: { current: null },
     doorConnectionRef: { current: null as DoorConnection | null },
@@ -748,6 +755,7 @@ function payloads(id = "self") {
     events: [{ id: "private-event" }],
     social: { contacts: ["friend"], requests: [], blocked: [], attendance: [] },
     activity: { hunt: ["found-marker"] },
+    "respawn-unavailable": {},
     notice: "multiplayer notice",
     reward: "multiplayer reward",
     car: { id: "campus-car" },
@@ -847,6 +855,18 @@ test("a game installed after welcome inherits the live connection and a guest st
   ui.connectedRef.current = false;
   ui.syncNetworkStage(laterGame);
   assert.equal(laterGame.canvas.dataset.networkStage, "connecting");
+});
+
+test("a full parking area releases only the current pending respawn", () => {
+  const ui=fixture(), room=new FakeRoom();
+  ui.bind(room);
+  room.message("respawn-unavailable",{});
+  assert.ok(ui.effects.includes("game.cancelRespawn"));
+  assert.match(ui.state.notice,/volné místo/);
+  ui.bind(new FakeRoom());
+  const previous=ui.snapshot();
+  room.message("respawn-unavailable",{});
+  assert.equal(ui.snapshot(),previous);
 });
 
 test("leave invalidates before the handshake and all retained callbacks remain inert in menu/guest", () => {
@@ -1148,6 +1168,54 @@ test("current connection failures still reach entry and reconnect feedback", asy
   reconnect.fetches[0].response.reject(new Error("current reconnect failure"));
   await connecting;
   assert.equal(reconnect.state.notice, "Error: current reconnect failure");
+});
+
+test("SDK callback timing stays independent of receipt age across barriers and coalescing", () => {
+  const ui = fixture(), room = new FakeRoom();
+  const ws = { workerRelay: true, receiptMs: 1100, serviceInput() {} };
+  Object.assign(room.connection, { transport: { ws } });
+  ui.bind(room);
+  for (let tick = 1; tick <= 3; tick++) {
+    ui.setClock(2000 + tick);
+    ws.receiptMs = 1100 + tick;
+    room.message("authoritative", { ...payloads().authoritative, tick, ack: tick });
+    if (tick === 2) continue;
+    ui.drainAuthorities();
+    const [, ageAt, delivery] = ui.state["game.reconcile"];
+    assert.equal(ageAt, 1100 + tick);
+    const timing = authorityDeliveryTiming(delivery, 2000 + tick);
+    assert.equal(timing.callbackReceivedAtMs, 2000 + tick);
+    assert.equal(timing.callbackToReconcileMs, 0);
+    if (tick === 3) assert.equal(timing.previousAcceptedCallbackGapMs, 1);
+  }
+});
+
+test("a dropped transport cannot enqueue or replay inputs and needs fresh authority after rejoin", () => {
+  const ui = fixture(), room = new FakeRoom();
+  ui.bind(room);
+  ui.environment.FrameInputBuffer = FrameInputBuffer;
+  ui.inputBuffer.current = null as unknown as FrameInputBuffer;
+  inputBufferScript.runInContext(ui.context);
+  const enqueue = (seq: number) => ui.inputBuffer.current.enqueue({ seq, x:1, z:0, yaw:0, jump:false, vehicle:false });
+  assert.ok(enqueue(1));
+  ui.networkProbeRef.current.poll({ enabled: true, ready: true });
+  assert.notEqual(ui.networkProbeRef.current.snapshot().pendingNonce, null);
+  room.connection.isOpen = false;
+  assert.equal(enqueue(2), false);
+  assert.equal(ui.inputBuffer.current.flush(), 0);
+  room.dropCallbacks.forEach(cb => cb(1006));
+  assert.equal(ui.inputBuffer.current.snapshot().queued, 0);
+  assert.equal(ui.networkProbeRef.current.snapshot().pendingNonce, null);
+  room.connection.isOpen = true;
+  room.reconnectCallbacks.forEach(cb => cb());
+  assert.equal(enqueue(3), false);
+  room.message("authoritative", payloads().authoritative);
+  assert.ok(enqueue(4));
+  assert.equal(ui.inputBuffer.current.flush(), 1);
+  assert.deepEqual(room.sent.filter(([name]) => name === "inputs").map(([,data]) => (data as {seq:number}[])[0].seq), [4]);
+  ui.bind(new FakeRoom());
+  room.dropCallbacks.forEach(cb => cb(1006));
+  assert.ok(ui.connectedRef.current);
 });
 
 test("authority callback rejects stale epoch before acknowledging queued inputs and retains arrival time", () => {

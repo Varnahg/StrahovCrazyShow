@@ -441,12 +441,17 @@ test("actual UI transport gate rejects absent, preparing and failed Game owners"
   })`).runInThisContext();
   const game = { current: null as { ready: boolean; respawnPending: boolean } | null };
   const connectedRef = { current: true }, modeRef = { current: "multi" };
-  const gate = create({ room: { current: {} }, connectedRef, modeRef, game });
+  const room = {current: {} as {connection?: {isOpen:boolean}}};
+  const gate = create({room, connectedRef, modeRef, game});
   assert.equal(gate(), false);
+  room.current.connection={isOpen:true};
   game.current = { ready: false, respawnPending: false };
   assert.equal(gate(), false);
   game.current.ready = true;
   assert.equal(gate(), true);
+  room.current.connection.isOpen=false;
+  assert.equal(gate(), false);
+  room.current.connection.isOpen=true;
   game.current.ready = false;
   assert.equal(gate(), false, "terminal renderer cannot send a queued packet");
   game.current = { ready: true, respawnPending: true };

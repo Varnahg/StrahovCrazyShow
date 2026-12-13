@@ -3,6 +3,8 @@ import type { Observer } from "@babylonjs/core/Misc/observable";
 import type { Scene } from "@babylonjs/core/scene";
 
 type CandidateProvider = Scene["getActiveMeshCandidates"];
+const tracked = new WeakMap<Scene, EnabledMeshCandidates>();
+let activation = 0;
 
 /** Removes only effectively disabled nodes that native Scene evaluation would
  * skip. Visibility, frustum, readiness, instances and LOD stay Babylon's job.
@@ -16,9 +18,18 @@ export class EnabledMeshCandidates {
   private sourceLength = -1;
   private dirty = true;
   private disposed = false;
-  private readonly invalidate = () => {
+  private revision = 0;
+  private readonly invalidate = (enabled?: boolean) => {
     this.dirty = true;
+    if (enabled !== false) this.revision = ++activation;
   };
+
+  /** The beam may defer disabled transforms only while *all* nodes are
+   * observed. An add can precede Babylon's deferred notification. */
+  static activationRevision(scene: Scene) {
+    const owner = tracked.get(scene);
+    return owner && owner.observers.size === scene.meshes.length ? owner.revision : undefined;
+  }
 
   constructor(
     private readonly scene: Scene,
@@ -46,6 +57,8 @@ export class EnabledMeshCandidates {
       () => scene.onDisposeObservable.remove(disposed),
     );
     for (const mesh of scene.meshes) this.track(mesh);
+    this.revision = ++activation;
+    tracked.set(scene, this);
     scene.getActiveMeshCandidates = this.provide;
   }
 
@@ -55,6 +68,8 @@ export class EnabledMeshCandidates {
       this.invalidate,
     );
     this.observers.set(mesh, observer);
+    // provide() can register a replacement before the deferred add callback.
+    this.revision = ++activation;
   }
 
   private untrack(mesh: AbstractMesh) {
@@ -97,6 +112,7 @@ export class EnabledMeshCandidates {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    if (tracked.get(this.scene) === this) tracked.delete(this.scene);
     // Do not replace an octree/custom provider installed by a later owner.
     if (this.scene.getActiveMeshCandidates === this.provide)
       this.scene.getActiveMeshCandidates = this.defaultProvider;

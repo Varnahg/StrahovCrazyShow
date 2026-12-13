@@ -163,7 +163,9 @@ function fixture(
   const events: { kind: string; data: unknown }[] = [];
   const actorStarts: { id: string; position?: { x: number; y: number; z: number } }[] = [];
   const preloadCameraPositions: number[][] = [];
+  const preparedCadPositions: number[][] = [];
   const vegetationOptions: unknown[] = [];
+  const parkingOptions: unknown[] = [];
   const shaderStages: string[] = [];
   let gateReadiness: (() => boolean) | undefined;
   let gateRender: (() => void) | undefined;
@@ -178,15 +180,20 @@ function fixture(
   const carAsset = {
     ...disposable(),
     car: { dispose() {}, setEnabled() {} },
+    parkingRoots: new Map(),
     parked: { dispose() {} },
     updateWheels() {},
     setQuality() {},
     updateLighting() {},
   };
   const interiorAsset = disposable(),
-    vegetationAsset = { ...disposable(), async setVisualFeatures() {} };
+    vegetationAsset = { ...disposable(), stats:{treeInstances:110,uniqueTreeModels:30}, async setVisualFeatures() {} };
   const cadAsset = {
     ...disposable(), stats: { buildings: cadBuildings.length, meshes: 2, materials: 2 },
+    updateVisibility(position: Vector3, preparing: boolean) {
+      assert.equal(preparing, true);
+      preparedCadPositions.push(position.asArray());
+    },
     setDoorStates(states: unknown) {
       assert.equal(game.ready, true, "startup applies doors only after the render gate");
       assert.deepEqual(states, game.guestDoors.snapshot().states);
@@ -227,16 +234,25 @@ function fixture(
     },
     loadModule: async (name: string) => {
       const modules: Record<string, unknown> = {
-        "./assets": { loadCar: () => car.promise },
+        "./assets": { loadCar: (_scene: unknown, options: unknown) => {
+          parkingOptions.push(options);
+          return car.promise;
+        } },
         "./vegetation": { loadVegetation: (scene: unknown, options: unknown) => {
           assert.equal(scene, game.scene); vegetationOptions.push(options); return vegetation.promise;
         } },
         "./transit-renderer": { TransitRenderer: class {} },
         "./b6-reality": { loadB6Reality: () => { interiorLoads++; return interior.promise; } },
         "./cad-buildings": {
-          loadCadBuildings: (scene: unknown, assets: unknown, input: { signal: AbortSignal }) => {
+          defaultCadExteriorLods: ["b01", "b06"],
+          loadCadBuildings: (scene: unknown, assets: unknown, input: {
+            signal: AbortSignal; exteriorLods?: string[]; compactCad?: boolean; partitionB6Interior?: boolean;
+          }) => {
             assert.equal(scene, game.scene);
             assert.equal(assets, cadBuildings);
+            assert.deepEqual(input.exteriorLods, ["b01", "b06"]);
+            assert.equal(input.compactCad, true);
+            assert.equal(input.partitionB6Interior, true);
             assert.equal(input.signal, game.startupAbort.signal);
             cadLoads++;
             return cad.promise;
@@ -363,6 +379,8 @@ function fixture(
     },
     car: { dispose() {} },
     parkedCar: { dispose() {} },
+    instanceTrees: true,
+    carFleet: { attach(asset:typeof carAsset) { assert.equal(asset,carAsset); } },
     camera: { fov: .85, position: new Vector3(110, 3, 12) },
     updateCameraFollow(position: Vector3, eyeHeight: number) {
       game.camera.position.set(position.x, position.y - .8 + eyeHeight, position.z);
@@ -405,6 +423,7 @@ function fixture(
     events,
     actorStarts,
     preloadCameraPositions,
+    preparedCadPositions,
     shaderStages,
     gateReadiness: () => gateReadiness!(),
     renderGate: () => gateRender!(),
@@ -430,6 +449,7 @@ function fixture(
     completeCad: () => cad.resolve(cadAsset),
     rejectCad: (error: Error) => cad.reject(error),
     vegetationOptions,
+    parkingOptions,
     stats: () => ({ disposedAssets, gateCalls, simulations, failures, interiorLoads, cadLoads }),
   };
 }
@@ -497,7 +517,9 @@ test("actual Game passes a fixed pilot only to a valid local static guest startu
     const start = f.game.start(); await settle(); f.gate.resolve(); await start;
     const expected = scope === "static" ? { manifestUrl: variant === "own" ? "/models/vegetation/seasonal-r6-far/runtime-contract.json" : "/models/vegetation/seasonal-streamed/runtime-contract.json",
       selections: { "ipr-crown-014": variant + "-broadleaf", "ipr-b6-north-conifer": variant + "-conifer" } } : undefined;
-    assert.deepEqual(f.vegetationOptions, [{ ...(expected ? { treePilot: expected } : { treeCatalog: quarterTreeCatalog }), visualFeatures: f.game.getEffectiveVisualSettings().features }]);
+    assert.deepEqual(f.vegetationOptions, [{ ...(expected ? { treePilot: expected } : {
+      treeCatalog: quarterTreeCatalog, treeTriangleLimit: 95_000, treePrototypeLimit: 30,
+    }), groundVegetationTriangleLimit: 12_000, visualFeatures: f.game.getEffectiveVisualSettings().features }]);
     assert.equal(f.game.ready, true);
   }
 });
@@ -508,7 +530,9 @@ test("ordinary guest, multiplayer and catalogue-only QA start with the same comp
   } }]) {
     const f = fixture(t, options);
     const start = f.game.start(); await settle(); f.gate.resolve(); await start;
-    assert.deepEqual(f.vegetationOptions, [{ treeCatalog: quarterTreeCatalog, visualFeatures: f.game.getEffectiveVisualSettings().features }]);
+    assert.deepEqual(f.vegetationOptions, [{ treeCatalog: quarterTreeCatalog, treeTriangleLimit: 95_000, treePrototypeLimit: 30,
+      groundVegetationTriangleLimit: 12_000, visualFeatures: f.game.getEffectiveVisualSettings().features }]);
+    assert.deepEqual(f.parkingOptions, [{ parkingLod: "budget", playerLod: "far" }]);
     assert.equal(f.game.ready, true);
   }
 });
@@ -517,9 +541,30 @@ test("only an explicit geometry override selects the original release tree catal
   for (const [flag, expected] of [["0", quarterTreeCatalog], ["1", geometryRelease.trees]] as const) {
     const f = fixture(t, { treeCatalogOverride: flag });
     const start = f.game.start(); await settle(); f.gate.resolve(); await start;
-    assert.deepEqual(f.vegetationOptions, [{ treeCatalog: expected, visualFeatures: f.game.getEffectiveVisualSettings().features }]);
+    assert.deepEqual(f.vegetationOptions, [{ treeCatalog: expected, treeTriangleLimit: 95_000, treePrototypeLimit: 30,
+      groundVegetationTriangleLimit: 12_000, visualFeatures: f.game.getEffectiveVisualSettings().features }]);
     assert.equal(f.game.ready, true);
   }
+});
+
+test("ordinary startup selects budgeted CAD geometry before lighting preparation and the final hidden draw", async t => {
+  const f = fixture(t);
+  const start = f.game.start();
+  await settle();
+  assert.equal(f.game.ready, false);
+  assert.equal(f.preparedCadPositions.length, 1);
+  assert.deepEqual(f.parkingOptions, [{ parkingLod: "budget", playerLod: "far" }]);
+  assert.deepEqual(f.vegetationOptions, [{
+    treeCatalog: quarterTreeCatalog, treeTriangleLimit: 95_000, treePrototypeLimit: 30, groundVegetationTriangleLimit: 12_000,
+    visualFeatures: f.game.getEffectiveVisualSettings().features,
+  }]);
+  f.game.camera.position.x += 8;
+  f.renderGate();
+  assert.equal(f.preparedCadPositions.length, 2);
+  assert.deepEqual(f.preparedCadPositions, f.preloadCameraPositions);
+  f.gate.resolve();
+  await start;
+  assert.equal(f.game.ready, true);
 });
 
 test("actual Game start cannot become playable until the submitted-frame gate succeeds", async (t) => {

@@ -25,7 +25,12 @@ import { decodeFarTriangleGeometry, decodeTreeClusterGeometry, parseFarTriangleA
 import { applyTreeCrownShading, configureTreeMaterial } from "./tree-appearance";
 import { TreeWindPlugin, type TreeWindState } from "./tree-wind";
 import { createWebGpuShadowDepthWrapper } from "./webgpu-shadow-readiness";
-import { createTreeSeasonGeometryPlan, applyTreeSeasonGeometry, type TreeSeasonGeometryPlan } from "./tree-season-geometry";
+import { createTreeSeasonGeometryPlan, applyTreeSeasonGeometry, treeSeasonIndexCount, type TreeSeasonGeometryPlan } from "./tree-season-geometry";
+import { budgetTreeGeometry } from "./tree-budget-geometry";
+import { planTreeInstances, treeFamilyForPlacement, treeSeasonSeed } from "./tree-instance-plan";
+import { TreePrototypeMesh, placeTreeInstances } from "./tree-prototype-instances";
+import quarterTreeCatalog from "../shared/data/assets/tree-quarter-rollout-20261113.json";
+import { selectTriangleUpgrades } from "./scene-triangle-budget";
 import { TreeSeasonMaterialPlugin, setTreeSeasonMaterialState } from "./tree-season-material";
 import { sessionDiagnostics } from "./session-diagnostics";
 import type { DetailParts } from "./tree-detail-prepare";
@@ -57,7 +62,13 @@ export function treeDetailForProjection(distance: number, quality: string, profi
   if (quality === "low") return normalized < lowFullCoverageFarDistance ? 1 : 2;
   return treeDetailLevel(normalized, quality) === 2 ? 2 : 1;
 }
-type TreeGroup = { id: string; x: number; z: number; root: TransformNode; lods: Mesh[][]; active: number; desired: number; family: TreeFamily; seed: number; pilot: boolean; lodProfile?: TreeLodProfile; phenology?: TreePhenology; stream?: { id: string; prototype: TreePrototype; mid?: MidClusterStream; farRanks?: readonly number[]; detailLeafKeys: ReadonlyMap<string, string> } };
+type TreeGroup = {
+  id: string; x: number; z: number; root: TransformNode;
+  lods: Mesh[][]; instances?: ReturnType<typeof placeTreeInstances>;
+  active: number; desired: number; family: TreeFamily; seed: number;
+  pilot: boolean; lodProfile?: TreeLodProfile; phenology?: TreePhenology;
+  stream?: { id: string; prototype: TreePrototype; mid?: MidClusterStream; farRanks?: readonly number[]; detailLeafKeys: ReadonlyMap<string, string> };
+};
 type PilotParts = DetailParts;
 type ClusterBankEntry = { key: string; file: TreeAssetFile; bank: TreeClusterBank };
 type MidClusterStream = { bank: ClusterBankEntry; ranks: readonly number[] };
@@ -70,6 +81,7 @@ const assetKey = (file: TreeAssetFile) => `${file.url}:${file.bytes}:${file.sha2
 type PilotBytes = { source: number; sourceFiles?: readonly TreeAssetFile[]; geometry: number; season: number };
 export type TreeRenderStats = {
   treePilot?: "own" | "mtree";
+  treeTriangleLimit?: number;
   treeSeason?: { sampledAt: number; source: "regional-model" | "demo"; phaseDay: number };
   treeInstances: number; uniqueTreeModels?: number; treeDetailCounts?: [number, number, number];
   activeTreeTriangles?: number; loadedTreeMeshes?: number; pendingTreeLoads?: number; bootstrapBytes?: number; loadError?: string;
@@ -138,18 +150,53 @@ export class TreeRenderer {
   private lastSelection = -Infinity;
   private previousQuality = "";
   private selectionScale = 1;
+  private triangleLimit?: number;
+  private minimumBudgetTriangles = 0;
+  private prototypeCount?: number;
   private revision = 0;
   private loaded?: Promise<void>;
   private selections: Readonly<Record<string, string>>;
   private disposed = false;
-  constructor(private readonly scene: Scene, private readonly options: { treePilot?: TreePilotOptions; treeCatalog?: TreeAssetFile; stats?: TreeRenderStats; detailMode?: "normal" | "far-only" } = {}) {
+  constructor(private readonly scene: Scene, private readonly options: {
+    treePilot?: TreePilotOptions;
+    treeCatalog?: TreeAssetFile;
+    treeTriangleLimit?: number;
+    treePrototypeLimit?: number;
+    stats?: TreeRenderStats;
+    detailMode?: "normal" | "far-only";
+  } = {}) {
+    if (options.treePrototypeLimit !== undefined) {
+      if (options.treePilot) throw new Error("Tree instances require the complete tree catalogue");
+      this.options = {
+        ...options,
+        treeCatalog: options.treeCatalog ?? quarterTreeCatalog,
+        treeTriangleLimit: options.treeTriangleLimit ?? 95_000,
+      };
+    }
     this.useDetailWorker = scene.getEngine().isWebGPU || import.meta.env?.VITE_WEBGL2_TREE_DETAIL_WORKER === "1";
     this.loader = new TreeAssetLoader(this.useDetailWorker);
     this.detailMode = options.detailMode ?? "normal";
     this.stats = options.stats ?? { treeInstances: 0 };
+    if (this.options.treeTriangleLimit !== undefined) {
+      if (!this.options.treeCatalog) throw Error("Tree triangle limit requires the complete tree catalogue");
+      this.triangleLimit = this.options.treeTriangleLimit;
+      this.stats.treeTriangleLimit = this.triangleLimit;
+    }
     this.selections = Object.freeze({ ...options.treePilot?.selections });
   }
   load() { return this.loaded ??= this.loadAll(); }
+  /** Full summer minimum, even during winter. Valid after catalogue publication. */
+  get minimumTriangles() { return this.minimumBudgetTriangles; }
+  setTriangleLimit(limit: number) {
+    if (!this.alive() || limit === this.triangleLimit) return;
+    if (this.triangleLimit === undefined || this.options.treeTriangleLimit === undefined)
+      throw new Error("Dynamic tree budget requires a bounded tree catalogue");
+    if (limit > this.options.treeTriangleLimit)
+      throw new RangeError("Tree budget exceeds its configured ceiling");
+    selectTriangleUpgrades(this.minimumBudgetTriangles, [], limit);
+    this.triangleLimit = this.stats.treeTriangleLimit = limit;
+    this.applyVisibility();
+  }
   setDetailMode(mode: "normal" | "far-only") {
     if (!this.alive() || mode === this.detailMode) return;
     this.detailMode = mode;
@@ -184,9 +231,8 @@ export class TreeRenderer {
     const root = new TransformNode("Native source tree " + id, this.scene);
     root.position.set(tree.x, groundHeight(tree.x, tree.z), tree.z);
     root.metadata = { sourceTreeId: id, independentlyAuthored: true, terrainAnchored: true, provenance: tree.provenance };
-    let seed = 0; for (const c of id) seed = (seed * 31 + c.charCodeAt(0)) >>> 0;
-    const appearance = tree.reconstruction?.appearance;
-    return { id, x: tree.x, z: tree.z, root, lods: [[], [], []], active: 2, desired: 2, family: appearance === "conifer" ? "evergreen-conifer" : appearance === "bare" ? "reference-bare" : "deciduous-broadleaf", seed, pilot: false };
+    return { id, x: tree.x, z: tree.z, root, lods: [[], [], []], active: 2, desired: 2,
+      family: treeFamilyForPlacement(tree), seed: treeSeasonSeed(id), pilot: false };
   }
   private configureFoliage(material: PBRMaterial, tintDirectTranslucency = false) {
     material.alpha = 1;
@@ -200,7 +246,12 @@ export class TreeRenderer {
     mesh.isVisible = true; mesh.isPickable = false; mesh.receiveShadows = true; mesh.hasVertexAlpha = false;
     mesh.metadata = { vegetation: "tree", provenance: source.provenance, osmId: group.id, terrainAnchored: true, sourceTreeModel: group.id, detailLevel: lod, appearance: source.reconstruction?.appearance, shadowCaster: true, depthCaster: foliage ? "alpha-test" : "opaque", windDeformed: foliage, treeRole: foliage ? "foliage" : "wood", ...(pilot ? { treeNormalSource: "authored-local", rankEnabled: foliage } : {}) };
     if (!pilot) applyTreeCrownShading(mesh, source.reconstruction);
-    mesh.setEnabled(false); attachAuthoredTreeMesh(mesh, group.root);
+    mesh.setEnabled(false);
+    if (mesh instanceof TreePrototypeMesh) {
+      mesh.isVisible = false;
+      refreshTreeWorldBounds(mesh);
+      mesh.freezeWorldMatrix();
+    } else attachAuthoredTreeMesh(mesh, group.root);
     if (foliage) padWindBounds(mesh);
   }
   private validatePilot(manifest: TreePilotManifest, selections: Readonly<Record<string, string>>) {
@@ -256,7 +307,10 @@ export class TreeRenderer {
     // pilot deliberately retains the measured legacy bootstrap cost.
     const allReplaced = ids.length === TREES.length;
     if (allReplaced) this.stats.bootstrapBytes = 0;
-    try { if (!allReplaced) await this.loadLegacy(); }
+    // A failed bounded catalogue must report its actual error to the startup
+    // gate. The legacy fallback alone can exceed the entire scene budget.
+    const allowLegacy = this.triangleLimit === undefined;
+    try { if (!allReplaced && allowLegacy) await this.loadLegacy(); }
     catch (error) { this.error(error); this.clearMeshes(); }
     if (pilot && this.alive()) {
       try { await this.loadPilot(pilot, ids); }
@@ -264,7 +318,7 @@ export class TreeRenderer {
         this.error(error); this.clearPilotMaterials();
         if (allReplaced && this.alive()) {
           this.clearMeshes();
-          try { await this.loadLegacy(); } catch (fallback) { this.error(fallback); this.clearMeshes(); }
+          try { if (allowLegacy) await this.loadLegacy(); } catch (fallback) { this.error(fallback); this.clearMeshes(); }
         }
       }
     }
@@ -410,11 +464,14 @@ export class TreeRenderer {
     };
     for (const prototype of selected) {
       files.push(prototype.lods[2]);
-      for (const lod of prototype.lods) if (lod.leafBankId) await loadBank(lod.leafBankId);
+      // Budget detail uses the same canonical FAR bank as its base.
+      if (this.triangleLimit === undefined)
+        for (const lod of prototype.lods) if (lod.leafBankId) await loadBank(lod.leafBankId);
       const cluster = prototype.farCluster;
       if (!cluster) continue;
       await loadBank(cluster.bankId);
       files.push(cluster.placements);
+      if (this.triangleLimit !== undefined) continue;
       if (prototype.midCluster?.bankId) await loadBank(prototype.midCluster.bankId);
       if (prototype.farVisual) {
         const source = banks.get(cluster.bankId)!;
@@ -456,8 +513,14 @@ export class TreeRenderer {
     material.bumpTexture!.level = entry.bank.normalMapStrength;
     stage.materials.set(entry.key, material);
   }
-  private async loadPilotGeometry(manifest: TreePilotManifest, ids: string[], stage: ClusterStage) {
+  private async loadPilotGeometry(manifest: TreePilotManifest, locations: string[], stage: ClusterStage) {
     const selections = this.selections;
+    const limit = this.triangleLimit;
+    const instances = this.options.treePrototypeLimit === undefined ? undefined
+      : planTreeInstances(TREES, id => manifest.prototypes[selections[id]], this.options.treePrototypeLimit);
+    // Keep the original one-to-one validation of every root and collider.
+    // Restrict geometry and bank requests only after that validation.
+    const ids = instances ? [...instances.keys()] : locations;
     const { banks, visual } = manifest.version === 4 ? await this.prepareClusterBanks(manifest, ids, stage)
       : { banks: new Map<string, ClusterBankEntry>(), visual: undefined };
     // Validate the admitted initial set before allocating meshes. V3/v4 never
@@ -472,11 +535,13 @@ export class TreeRenderer {
       const sourceFiles = [file as TreeAssetFile];
       let mid: MidClusterStream | undefined;
       let farRanks: readonly number[] | undefined;
-      const detailLeafKeys = new Map(prototype.lods.flatMap(lod => lod.leafBankId ? [[lod.leafBankId, banks.get(lod.leafBankId)!.key] as const] : []));
+      const detailLeafKeys = new Map(limit === undefined
+        ? prototype.lods.flatMap(lod => lod.leafBankId ? [[lod.leafBankId, banks.get(lod.leafBankId)!.key] as const] : [])
+        : []);
       if (prototype.farCluster) {
         const cluster = prototype.farCluster, entry = banks.get(cluster.bankId)!;
         const [placementBytes, recipe] = await Promise.all([this.loader.asset(cluster.placements),
-          prototype.farVisual ? this.loader.asset(prototype.farVisual) : undefined]);
+          limit === undefined && prototype.farVisual ? this.loader.asset(prototype.farVisual) : undefined]);
         if (!this.alive()) throw new DOMException("Tree clusters disposed", "AbortError");
         const coverage = { groupCount: cluster.groupCount, exactRanks: treePrototypeFoliageRanks(parts) };
         const triangles = recipe ? decodeFarTriangleGeometry(placementBytes, entry.bank, coverage, visual!.atlas, recipe) : undefined;
@@ -490,13 +555,15 @@ export class TreeRenderer {
         if (geometry.indices.length) parts.push({ positions: geometry.positions, normals: geometry.normals,
           indices: geometry.indices, uvs: geometry.uvs, colors: geometry.colors, name: prototypeId + "__lod2__cluster-foliage", lod: 2, role: "foliage",
           materialKey: prototype.family === "evergreen-conifer" ? "fir_tree_01" : "LeafSet024", clusterKey: triangles ? visual!.entry.key : entry.key });
-        if (prototype.midCluster || detailLeafKeys.size) farRanks = triangles?.ranks ?? treePrototypeFoliageRanks(parts);
-        if (prototype.midCluster) mid = {
+        if (limit === undefined && (prototype.midCluster || detailLeafKeys.size))
+          farRanks = triangles?.ranks ?? treePrototypeFoliageRanks(parts);
+        if (limit === undefined && prototype.midCluster) mid = {
           bank: prototype.midCluster.bankId ? banks.get(prototype.midCluster.bankId)! : entry,
           ranks: farRanks!,
         };
       }
-      return { id, prototypeId, prototype, parts, sourceBytes, sourceFiles, mid, farRanks, detailLeafKeys };
+      return { id, prototypeId, prototype, parts: limit === undefined ? parts : budgetTreeGeometry(parts),
+        sourceBytes, sourceFiles, mid, farRanks, detailLeafKeys };
     };
     const decoded: Awaited<ReturnType<typeof decode>>[] = [];
     if (manifest.version === 2) decoded.push(...await Promise.all(ids.map(decode)));
@@ -511,6 +578,13 @@ export class TreeRenderer {
       if (failed) throw failure;
     }
     if (!this.alive()) return;
+    let minimum = 0;
+    if (limit !== undefined) {
+      for (const { id, parts } of decoded) {
+        const copies = instances?.get(id)?.length ?? 1;
+        for (const part of parts) if (part.lod === 2) minimum += copies * (part.indices.length / 3);
+      }
+    }
     const materialKeys = new Set(decoded.flatMap(d => d.parts.filter(p => !p.clusterKey).map(p => p.materialKey)));
     // A valid far LOD may contain wood only. Preload its declared detail leaf
     // pool too, so later geometry never introduces unowned material/texture IO.
@@ -524,6 +598,9 @@ export class TreeRenderer {
     for (const entry of banks.values()) if (usedBanks.has(entry.key)) await this.clusterMaterial(entry, stage);
     if (visual && usedBanks.has(visual.entry.key)) await this.clusterMaterial(visual.entry, stage);
     if (!this.alive()) return;
+    // The limit can change during asynchronous IO. Validate the latest value
+    // against full foliage before publishing a single mesh, even in winter.
+    if (this.triangleLimit !== undefined) selectTriangleUpgrades(minimum, [], this.triangleLimit);
     uniqueTreeSourceBytes([...this.textureSources.values(), ...[...stage.textures.values()].map(entry => entry.file)]);
     const staged: { group: TreeGroup; meshes: Mesh[]; fresh: boolean; item: typeof decoded[number] }[] = [];
     try {
@@ -543,17 +620,36 @@ export class TreeRenderer {
       }
       this.pilotBytes.delete(group.id + ":all");
       group.lods = [0, 1, 2].map(lod => meshes.filter(m => m.metadata.detailLevel === lod)); group.family = item.prototype.family; group.pilot = true; group.lodProfile = item.prototype.lodProfile; group.phenology = undefined;
-      group.stream = manifest.version !== 2 ? { id: item.prototypeId, prototype: item.prototype, mid: item.mid,
+      group.stream = limit === undefined && manifest.version !== 2 ? { id: item.prototypeId, prototype: item.prototype, mid: item.mid,
         farRanks: item.farRanks, detailLeafKeys: item.detailLeafKeys } : undefined;
       this.pilotBytes.set(group.id + ":" + (manifest.version !== 2 ? 2 : "all"), this.measurePilot(item.parts, meshes, item.sourceBytes, item.sourceFiles));
       if (fresh) this.treeGroups.push(group);
-      this.trees = this.trees.filter(m => !m.isDisposed()); this.trees.push(...meshes);
+      this.trees.push(...meshes);
+    }
+    if (staged.some(entry => !entry.fresh)) this.trees = this.trees.filter(m => !m.isDisposed());
+    if (instances) {
+      // All owners are now tracked. A failed placement is cleaned up through
+      // the same complete-catalogue rollback as a failed source upload.
+      for (const { group } of staged) for (const fit of instances.get(group.id)!) {
+        const location = fit.id === group.id ? group : this.createGroup(fit.id);
+        if (location !== group) {
+          this.treeGroups.push(location);
+          location.lods = group.lods;
+          location.family = group.family;
+          location.lodProfile = group.lodProfile;
+          location.pilot = true;
+        }
+        location.instances = placeTreeInstances(group.lods, location.root, fit);
+      }
+      this.prototypeCount = instances.size;
     }
     for (const [key, value] of stage.banks) this.clusterBanks.set(key, value);
     for (const [key, value] of stage.materials) this.clusterMaterials.set(key, value);
     for (const [key, value] of stage.textures) this.clusterTextures.set(key, { file: value.file, texture: value.texture! });
     this.recordTextureSources([...stage.textures.values()].map(value => value.file));
     stage.committed = true;
+    this.minimumBudgetTriangles = minimum;
+    if (limit !== undefined) this.lastSelection = -Infinity;
     this.pilotMetricsDirty = true;
     this.updatePilotMetrics();
     // Evidence names only the exact committed two-source comparison, never a
@@ -573,12 +669,15 @@ export class TreeRenderer {
     current = () => true): Generator<void, Mesh[], void> {
     const meshes: Mesh[] = [];
     try {
-      const originalRoot = group.root.computeWorldMatrix(true).clone();
+      const shared = this.options.treePrototypeLimit !== undefined;
+      const MeshType = shared ? TreePrototypeMesh : Mesh;
+      const originalRoot = shared ? undefined : group.root.computeWorldMatrix(true).clone();
       for (const part of parts) {
         if (!current()) throw new RetiredTreeUpload();
-        const mesh = new Mesh(part.name, this.scene); meshes.push(mesh);
+        const mesh = new MeshType(part.name, this.scene);
+        meshes.push(mesh);
         mesh.setEnabled(false);
-        mesh.parent = group.root;
+        if (!shared) mesh.parent = group.root;
         mesh.sideOrientation = this.scene.useRightHandedSystem ? Material.CounterClockWiseSideOrientation : Material.ClockWiseSideOrientation;
         const data = new VertexData(); data.positions = part.positions; data.normals = part.normals; data.uvs = part.uvs; data.colors = part.colors ?? null;
         const plan = part.seasonPlan ?? (part.colors ? createTreeSeasonGeometryPlan(part.indices, part.colors) : undefined);
@@ -594,11 +693,12 @@ export class TreeRenderer {
         mesh.material = part.clusterKey ? stagedMaterials?.get(part.clusterKey) ?? this.clusterMaterials.get(part.clusterKey)! : this.materials.get(part.materialKey)!;
         if (!mesh.material) throw Error("Tree material owner missing");
         this.describe(mesh, group, part.lod, part.role === "foliage", true);
+        if (this.triangleLimit !== undefined) mesh.metadata.treeBudgetVariant = true;
         if (part.clusterKey) mesh.metadata.treeClusterBank = part.clusterKey;
         yield;
       }
       if (!current()) throw new RetiredTreeUpload();
-      if (!originalRoot.equals(group.root.computeWorldMatrix(true))) {
+      if (originalRoot && !originalRoot.equals(group.root.computeWorldMatrix(true))) {
         for (const mesh of meshes) {
           attachAuthoredTreeMesh(mesh, group.root);
           if (mesh.metadata?.windDeformed) padWindBounds(mesh);
@@ -633,6 +733,12 @@ export class TreeRenderer {
   refreshTreeTransform(id: string) {
     const tree = this.treeGroups.find(t => t.id === id); if (!tree) return false;
     tree.root.computeWorldMatrix(true);
+    if (tree.instances) {
+      // Re-freezing forces Babylon to pick up the changed parent without
+      // touching shared geometry or resetting the padded local bounds.
+      for (const meshes of tree.instances) for (const instance of meshes) instance.freezeWorldMatrix();
+      return true;
+    }
     for (const meshes of tree.lods) for (const mesh of meshes) {
       mesh.unfreezeWorldMatrix();
       refreshTreeWorldBounds(mesh);
@@ -657,7 +763,7 @@ export class TreeRenderer {
     this.trees = this.trees.filter(m => !m.isDisposed()); this.metrics();
   }
   private detailDistance(tree: TreeGroup) {
-    return tree.lodProfile === "full-coverage"
+    return this.triangleLimit !== undefined || tree.lodProfile === "full-coverage"
       ? grassFocusDistance(tree.x, tree.z, this.selectionEye.x, this.selectionEye.z, this.player.x, this.player.z)
       : Math.hypot(tree.x - this.player.x, tree.z - this.player.z);
   }
@@ -796,21 +902,72 @@ export class TreeRenderer {
         assetSha256: asset.sha256, triangles: meshes.reduce((count, mesh) => count + mesh.getTotalIndices() / 3, 0) } : {}),
     });
   }
+  private seasonalTriangles(meshes: Mesh[], amount: number) {
+    let indices = 0;
+    for (const mesh of meshes) {
+      const plan = this.plans.get(mesh);
+      indices += plan ? treeSeasonIndexCount(plan, amount) : mesh.getTotalIndices();
+    }
+    return indices / 3;
+  }
+  private selectBudgetDetail(limit: number) {
+    let minimum = 0;
+    const near = [], middle = [];
+    for (const group of this.treeGroups) {
+      const amount = this.season ? phenologyForTree(this.season, group.family, group.seed).leafAmount : 1;
+      const base = this.seasonalTriangles(group.lods[2], amount);
+      minimum += base;
+      if (group.desired === 2 || limit === this.minimumBudgetTriangles) continue;
+      const id = group.id, distance = this.detailDistance(group);
+      if (group.desired === 0)
+        near.push({ id, distance, additionalTriangles: this.seasonalTriangles(group.lods[0], amount) - base });
+      middle.push({ id, distance, additionalTriangles: this.seasonalTriangles(group.lods[1], amount) - base });
+    }
+    // Reserve close crowns first. If one does not fit, it may still receive
+    // the intermediate geometry without ever charging for two active levels.
+    const detail = selectTriangleUpgrades(minimum, near, limit);
+    const remaining = middle.filter(option => !detail.selected.has(option.id));
+    const intermediate = selectTriangleUpgrades(detail.triangles, remaining, limit);
+    return { near: detail.selected, middle: intermediate.selected };
+  }
   private applyVisibility() {
     if (!this.alive()) return;
     const counts: [number, number, number] = [0, 0, 0]; let triangles = 0;
+    const limit = this.triangleLimit;
+    const detailed = limit === undefined ? undefined : this.selectBudgetDetail(limit);
     for (const group of this.treeGroups) {
       const phenology = this.season ? phenologyForTree(this.season, group.family, group.seed) : fullLeaf;
-      const lod = group.lods[group.desired].length ? group.desired : group.desired === 0 && group.lods[1].length ? 1 : 2;
+      const lod = detailed ? (detailed.near.has(group.id) ? 0 : detailed.middle.has(group.id) ? 1 : 2)
+        : group.lods[group.desired].length ? group.desired : group.desired === 0 && group.lods[1].length ? 1 : 2;
+      if (detailed && group.active === lod && group.phenology === phenology) {
+        // A cap change may affect only one object. Keep other seasonal ranges
+        // and cached draw commands intact without touching disabled meshes.
+        triangles += this.seasonalTriangles(group.lods[lod], phenology.leafAmount);
+        counts[lod]++;
+        continue;
+      }
       // Apply to disabled LODs too: late loads and LOD changes can never revive winter leaves.
-      for (let level = 0; level < 3; level++) for (const mesh of group.lods[level]) {
+      for (let level = 0; level < 3; level++) for (let i = 0; i < group.lods[level].length; i++) {
+        const mesh = group.lods[level][i];
+        const instance = group.instances?.[level][i];
         let visible = level === lod;
         if (mesh.metadata?.treeRole === "foliage") {
-          setTreeSeasonMaterialState(mesh, group.family, phenology);
-          const plan = this.plans.get(mesh), count = plan ? applyTreeSeasonGeometry(mesh, plan, phenology.leafAmount) : phenology.leafAmount === 0 ? 0 : mesh.getTotalIndices();
+          const plan = this.plans.get(mesh);
+          if (!instance || mesh.metadata.treeSeason?.phenology !== phenology) {
+            setTreeSeasonMaterialState(mesh, group.family, phenology);
+            if (plan) applyTreeSeasonGeometry(mesh, plan, phenology.leafAmount);
+          }
+          const count = plan ? mesh.subMeshes[0].indexCount : phenology.leafAmount === 0 ? 0 : mesh.getTotalIndices();
+          if (instance) {
+            // Babylon dispatches the source submesh. Keep the instance's
+            // cloned submesh in sync for scene inspection and diagnostics.
+            instance.metadata.treeSeason = mesh.metadata.treeSeason;
+            instance.subMeshes[0].indexCount = count;
+          }
           visible &&= count > 0; if (visible) triangles += count / 3;
         } else if (visible) triangles += mesh.getTotalIndices() / 3;
-        if (mesh.isEnabled() !== visible) mesh.setEnabled(visible);
+        const placement = instance ?? mesh;
+        if (placement.isEnabled() !== visible) placement.setEnabled(visible);
       }
       group.active = lod; group.phenology = phenology; counts[lod]++;
       if ((!group.pilot || group.stream) && lod < 2) this.detailCache.set(group.id + ":" + lod, ++this.revision);
@@ -840,16 +997,31 @@ export class TreeRenderer {
       for (const tree of this.treeGroups) {
         // The same horizontal camera/player segment as grass protects third-
         // person close views. Ignoring height conservatively keeps more detail.
-        tree.desired = this.detailMode === "far-only" ? 2 : treeDetailForProjection(this.detailDistance(tree), input.quality, tree.lodProfile, scale);
+        if (this.detailMode === "far-only") {
+          tree.desired = 2;
+          continue;
+        }
+        const distance = this.detailDistance(tree);
+        if (this.triangleLimit === undefined) {
+          tree.desired = treeDetailForProjection(distance, input.quality, tree.lodProfile, scale);
+          continue;
+        }
+        // A higher internal resolution must not spend all spare triangles on
+        // an already distant skyline. Use the map's authored metre thresholds
+        // and a five-metre exit margin to avoid oscillation near a boundary.
+        const desired = treeDetailLevel(distance, input.quality);
+        tree.desired = desired > tree.desired
+          ? Math.max(tree.desired, treeDetailLevel(distance - 5, input.quality))
+          : desired;
       }
     }
     if (selection || seasonChanged) this.applyVisibility();
-    if (selection) { this.startDetailLoads(); this.trimDetailCache(); }
+    if (selection && this.triangleLimit === undefined) { this.startDetailLoads(); this.trimDetailCache(); }
     this.metrics();
   }
   private metrics() {
     this.updatePilotMetrics();
-    this.stats.treeInstances = this.treeGroups.length; this.stats.uniqueTreeModels = this.treeGroups.length;
+    this.stats.treeInstances = this.treeGroups.length; this.stats.uniqueTreeModels = this.prototypeCount ?? this.treeGroups.length;
     let rankEnabled = 0; for (const group of this.treeGroups) if (group.pilot) rankEnabled++;
     this.stats.legacyTreeInstances = this.treeGroups.length - rankEnabled; this.stats.rankEnabledTreeInstances = rankEnabled;
     this.stats.loadedTreeMeshes = this.trees.length; this.stats.pendingTreeLoads = Math.max(this.loadingTrees.size, this.loader.stats.pending);
@@ -857,6 +1029,10 @@ export class TreeRenderer {
     this.stats.treeFetchedBytes = this.loader.stats.bytesFetched; this.stats.treeFetchRequests = this.loader.stats.requests;
   }
   private clearMeshes() {
+    this.minimumBudgetTriangles = 0;
+    this.prototypeCount = undefined;
+    this.stats.treeDetailCounts = [0, 0, 0];
+    this.stats.activeTreeTriangles = 0;
     for (const mesh of this.trees) if (!mesh.isDisposed()) mesh.dispose(false, false);
     for (const group of this.treeGroups) group.root.dispose();
     this.treeContainer?.dispose(); this.treeContainer = undefined; this.treeGroups = []; this.trees = [];

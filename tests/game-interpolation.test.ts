@@ -59,6 +59,7 @@ function fixture(t: import("node:test").TestContext) {
   });
   const actor = {
     vehicle: true,
+    setVehicle(enabled: boolean) { this.vehicle = enabled; },
     grounded: true,
     speed: SPEED,
     get yaw() { return angle; },
@@ -345,6 +346,7 @@ test("actual identity reset cannot render an old endpoint before fresh authority
   f.game.advanceSimulation(0.02, 20);
   const oldTimeline = f.game.networkTimeline;
   f.game.setLocalId("new-session");
+  assert.equal(f.actor.vehicle, false, "the previous session must not keep the new driver in that seat");
   assert.notEqual(f.game.networkTimeline, oldTimeline);
   assert.equal(f.game.previousCarPose, undefined);
   const current = f.actor.position;

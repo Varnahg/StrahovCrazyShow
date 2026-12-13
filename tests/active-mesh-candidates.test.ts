@@ -17,6 +17,30 @@ import "@babylonjs/core/Shaders/shadowMap.vertex";
 import "@babylonjs/core/Shaders/shadowMap.fragment";
 
 const nextTask = () => new Promise((resolve) => setTimeout(resolve, 0));
+test("activation revision covers parent switches, additions, replacement and ownership",()=>{
+  const {scene,engine,original,names}=fixture();
+  try {
+    const revision=()=>EnabledMeshCandidates.activationRevision(scene);
+    assert.equal(revision(),undefined);
+    const root=new TransformNode("parent",scene);
+    const child=MeshBuilder.CreateBox("child",{},scene);
+    child.parent=root;
+    const owner=new EnabledMeshCandidates(scene,original);
+    const before=revision();
+    assert.ok(before);
+    root.setEnabled(false);
+    assert.equal(revision(),before);
+    root.setEnabled(true);
+    assert.notEqual(revision(),before);
+    child.dispose();
+    MeshBuilder.CreateBox("new",{},scene);
+    assert.equal(revision(),undefined);
+    assert.deepEqual(names(),["new"]);
+    assert.ok(revision());
+    owner.dispose();
+    assert.equal(revision(),undefined);
+  } finally {scene.dispose();engine.dispose();}
+});
 function fixture() {
   const engine = new NullEngine(),
     scene = new Scene(engine);

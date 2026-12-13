@@ -1,5 +1,6 @@
 import type { MotionPacket } from "./netcode";
 import { validVehicleState, type VehicleState } from "./vehicle";
+import { packFleet, readFleet, type PublicVehicle, type VehicleWire } from "./vehicle-replication";
 
 // Quantization affects remote presentation only. Local authoritative/replay state
 // stays on its separate, exact channel. Units: metres, radians, metres/second.
@@ -39,6 +40,7 @@ export type MotionWire = {
   r: unknown[][];
   d?: number[];
   c?: VehicleState;
+  f?: VehicleWire[];
 };
 
 const integer = (value: unknown): value is number =>
@@ -79,7 +81,7 @@ function sameCar(a: VehicleState | undefined, b: VehicleState) {
 function isCar(value: unknown): value is VehicleState {
   return (
     object(value) &&
-    typeof value.id === "string" &&
+    value.id === "campus-car" &&
     validVehicleState(value as VehicleState)
   );
 }
@@ -128,6 +130,7 @@ export class MotionEncoder {
   private forceKeyframe = true;
   private entries = new Map<string, Entry>();
   private car: VehicleState | undefined;
+  private fleet = new Map<number, VehicleWire>();
   private readonly keyframeInterval: number;
 
   constructor(options: { keyframeInterval?: number } = {}) {
@@ -155,11 +158,12 @@ export class MotionEncoder {
         fields,
       });
     }
-    return { entries, nextHandle };
+    const fleet=packet.fleet?.length ? packFleet(packet.fleet, packet.car?.driverId) : undefined;
+    return { entries, nextHandle, fleet };
   }
 
   encode(packet: MotionPacket): MotionWire {
-    const { entries, nextHandle } = this.prepare(packet);
+    const { entries, nextHandle, fleet } = this.prepare(packet);
     const sequence = this.sequence + 1;
     const removed = [...this.entries.values()]
       .filter((entry) => !entries.has(entry.id))
@@ -199,6 +203,13 @@ export class MotionEncoder {
     const car = packet.car ?? this.car;
     const carChanged = car !== undefined && !sameCar(this.car, car);
     if (car && (full || carChanged)) wire.c = structuredClone(car);
+    if (fleet) {
+      for (const [handle,row] of fleet) {
+        const previous=this.fleet.get(handle);
+        if (full || !previous || !sameArray(previous,row)) (wire.f ??= []).push(row.slice());
+      }
+      this.fleet=fleet;
+    } else if (full) this.fleet.clear();
     // Cache no caller-owned arrays/objects; mutating packet or wire cannot corrupt
     // the baseline used to calculate the next message.
     if (carChanged) this.car = structuredClone(car);
@@ -216,7 +227,7 @@ export class MotionEncoder {
    * force the next broadcast full so reverting values cannot disappear in a delta.
    */
   keyframe(packet: MotionPacket): MotionWire {
-    const { entries } = this.prepare(packet);
+    const { entries, fleet } = this.prepare(packet);
     const wire: MotionWire = {
       v: 1,
       s: this.sequence,
@@ -228,6 +239,7 @@ export class MotionEncoder {
     };
     const car = packet.car ?? this.car;
     if (car) wire.c = structuredClone(car);
+    if (fleet) wire.f=[...fleet.values()];
     this.forceKeyframe = true;
     return wire;
   }
@@ -239,6 +251,8 @@ export class MotionDecoder {
   private waitingForKeyframe = true;
   private entries = new Map<number, Entry>();
   private car: VehicleState | undefined;
+  private fleet: ReadonlyMap<string,PublicVehicle> = new Map();
+  private publicFleet?: readonly PublicVehicle[];
 
   get needsKeyframe() {
     return this.waitingForKeyframe;
@@ -249,6 +263,8 @@ export class MotionDecoder {
     this.waitingForKeyframe = true;
     this.entries.clear();
     this.car = undefined;
+    this.fleet = new Map();
+    this.publicFleet = undefined;
   }
 
   decode(raw: unknown): MotionPacket | null {
@@ -341,6 +357,8 @@ export class MotionDecoder {
           ? undefined
           : this.car
         : structuredClone(raw.c as VehicleState);
+    const fleet=readFleet(raw.f,this.fleet,full,car?.driverId);
+    if (!fleet) return null;
     const packet: MotionPacket = {
       time: raw.t,
       tick: raw.n,
@@ -353,10 +371,13 @@ export class MotionDecoder {
       }),
     };
     if (car) packet.car = structuredClone(car);
+    if (fleet !== this.fleet) this.publicFleet=fleet.size ? Object.freeze([...fleet.values()]) : undefined;
+    if (this.publicFleet) packet.fleet=this.publicFleet;
     // Commit only after the entire packet validated. A malformed final row must
     // never leave earlier rows applied against a sequence we did not accept.
     this.entries = entries;
     this.car = car;
+    this.fleet = fleet;
     this.sequence = raw.s;
     this.waitingForKeyframe = false;
     return packet;

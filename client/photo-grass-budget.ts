@@ -1,3 +1,5 @@
+import type { RenderLevel, RenderPack } from "./photo-grass-resources";
+
 export type CandidateQuality = "low" | "medium" | "high";
 export type CandidateLevel = "near" | "medium" | "far";
 export const CANDIDATE_GRASS_LIMITS = {
@@ -30,6 +32,51 @@ export const CANDIDATE_LOD_TRIANGLES = {
 } as const;
 export const CANDIDATE_LOD_LEAVES = { near: 42, medium: 42, far: 11 } as const;
 export const GRASS_LEVELS = ["near", "medium", "far"] as const;
+
+/** Source leaves 34 and 30 span two tall, almost perpendicular planes.
+ * The following strips progressively fill the sides of the same clump.
+ * Each strip samples three consecutive cells on a single atlas row. */
+const lawnStrips = [34, 30, 14, 25, 7, 40] as const;
+function lawnLevel(source: RenderLevel, stripCount: number, bent: boolean): RenderLevel {
+  const positions: number[] = [], normals: number[] = [], uvs: number[] = [], indices: number[] = [];
+  const quads = bent ? 2 : 1;
+  for (const leaf of lawnStrips.slice(0, stripCount)) {
+    for (let row = 0; row < quads; row++) {
+      const start = (leaf * quads + row) * 4;
+      const base = positions.length / 3;
+      for (let corner = 0; corner < 4; corner++) {
+        const vertex = start + corner, opposite = start + (corner ^ 1);
+        // Extend across the blade width only. Keep the two source bend
+        // segments, height, normal mapping and physical width per atlas cell.
+        for (let axis = 0; axis < 3; axis++) {
+          positions.push(2 * source.positions[vertex * 3 + axis] - source.positions[opposite * 3 + axis]);
+          normals.push(source.normals[vertex * 3 + axis]);
+        }
+        uvs.push(2 * source.uvs[vertex * 2] - source.uvs[opposite * 2], source.uvs[vertex * 2 + 1]);
+      }
+      indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    }
+  }
+  return { positions, normals, uvs, indices, triangles: indices.length / 3,
+    leafCount: stripCount * 3, materialChannel: source.materialChannel };
+}
+
+export function budgetGrassPack(source: RenderPack): RenderPack {
+  if (source.runtimeGeometryId !== "4a866df9128043dcf0f61ff70a89d16db3b92e4a74964fd1a0da1112f82da7bc" ||
+    source.levels.near.leafCount !== CANDIDATE_LOD_LEAVES.near ||
+    source.levels.medium.leafCount !== CANDIDATE_LOD_LEAVES.medium)
+    throw Error("The compact lawn requires the verified 42-leaf atlas layout");
+  return {
+    ...source,
+    runtimeGeometryId: source.runtimeGeometryId + ":strips-v1",
+    levels: {
+      near: lawnLevel(source.levels.near, 6, true),
+      medium: lawnLevel(source.levels.medium, 4, false),
+      far: lawnLevel(source.levels.medium, 2, false),
+    },
+  };
+}
+
 export function projectedLeafLevel(
   distance: number,
   renderHeight: number,

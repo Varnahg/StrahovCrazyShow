@@ -4,6 +4,10 @@ Veřejný origin je `https://strahov.reomnik.com`. Na Pi obsluhuje jeden Compose
 
 ## Vydání
 
+Pro produkční adresu se v Dockeru sestavují optimalizované cesty Babylonu pro WebGPU. Při prvním otevření bez uložené volby se použije Medium s cílem 60 FPS. Hlavní kamera má dohlednost 42 m, mlhu mezi 14 a 38 m, potkávací světlo bez stínové mapy a svítící lampy bez bodového nasvětlení okolí. [Původní dohlednost a osvětlení](https://strahov.reomnik.com/?speed60=0) jsou přístupné s parametrem `speed60=0`. Přepnutí neotevírá profilovací nástroje.
+
+ARM64 sestavení připojuje k běžnému Dockerfile [dvě vrstvené varianty](../../scripts/pi-deploy/release/Dockerfile.pi) odvozené od připnutých soukromých obrazů vydání `1c9f32e4`. Běžný Docker build přístup k těmto základům nepotřebuje. Při nasazení se znovu sestaví aplikace i závislosti a porovná obsah veřejných souborů. Objemná data shodná s původním obrazem zůstávají v jeho vrstvách. Mimo Pi zůstává přesně ověřený seznam souborů alternativní sady stromů pro vývoj. Skutečný katalog hry se kontroluje včetně souborů, na které odkazuje. Pro tento obraz nepoužívej `VITE_GEOMETRY_TREE_OVERRIDE=1`. Změna výběru sady, původní verze Node, konfigurace startu, dostupnosti základních digestů nebo vyřazení veřejných souborů vyžaduje nové ověření obou základů. Způsob měření vrstev, minimální rezerva, kontrola běžící hry, obnova databáze a časovač se nemění.
+
 GitHub Actions vydává obrazy pro `linux/arm64` z aktuálního GitHub `main` po úspěchu CI, kontroly zdrojových tajemství a testů formuláře. Po ověření kontejnerů zveřejní v soukromém GHCR jediný produkční manifest s plným SHA commitu a neměnnými digesty hry, nástrojů RAG a PostgreSQL. V přehledu Actions lze dohledat, proč se vydání nevytvořilo. Pi vyhledává nový manifest každou minutu.
 
 Chybějící název balíčku nejdřív dostane pouze prázdný iniciační záznam. Pokud GitHub nový balíček z veřejného repozitáře založí jako veřejný, release se zastaví před nahráním obrazu nebo skutečného manifestu. V nastavení dotčeného balíčku nastav `Private` a spusť `gh workflow run raspberry-release.yml --ref main`. Vydání pak znovu ověří všechny tři kontroly přesného SHA.
@@ -38,3 +42,5 @@ curl -fsS -H 'Origin: https://strahov.reomnik.com' http://127.0.0.1:8081/api/ai/
 ```
 
 Přejímka vyžaduje porovnat běžící digesty s manifestem a zvenčí ověřit HTTPS, model ze scény, připojení dvou hráčů přes WebSocket, výměnu zpráv i jednu odpověď Crazy Typky s citací. U plánovaného restartu ověř také původní RezacWorks.
+
+[Provozní logování a lokální monitoring](production-communication-logging.md) popisuje, jak při nasazení zapnout strukturované záznamy, ověřit jejich rotaci a spojit příznaky z prohlížeče s logem Pi.

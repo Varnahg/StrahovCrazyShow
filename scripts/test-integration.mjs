@@ -41,6 +41,7 @@ export function assertOwnedFeedbackDirectory(directory) {
 
 async function main() {
   const subsets = {
+    "--fleet-only": ["scripts/integration-vehicle-fleet.ts"],
     "--respawn-only": ["scripts/integration-respawn.ts"],
     "--network-only": ["scripts/integration-network.ts"],
     "--input-backlog-only": ["scripts/integration-input-backlog.ts"],
@@ -48,8 +49,22 @@ async function main() {
   const subset = process.argv[2];
   if (process.argv.length > 3 || (subset && !Object.hasOwn(subsets, subset)))
     throw new Error(
-      "Usage: node scripts/test-integration.mjs [--respawn-only|--network-only|--input-backlog-only]",
+      "Usage: node scripts/test-integration.mjs [--respawn-only|--network-only|--input-backlog-only|--fleet-only]",
     );
+  if (subset) return runWorld(subsets[subset]);
+  // Both suites exercise recovery at the canonical spawn. A previous SDK
+  // driver's parking decision must not be a precondition for the next one.
+  await runWorld([
+    "scripts/integration-respawn.ts",
+    "scripts/integration.ts",
+    "scripts/integration-network.ts",
+    "scripts/integration-input-backlog.ts",
+    "scripts/integration-feedback.ts",
+  ]);
+  if (process.exitCode === 0) await runWorld(subsets["--fleet-only"]);
+}
+
+async function runWorld(scripts) {
   const endpoint = "http://127.0.0.1:2568";
   const feedbackDirectory = await mkdtemp(
     join(tmpdir(), "strahov-integration-feedback-"),
@@ -104,15 +119,7 @@ async function main() {
     }
     if (!ready)
       throw new Error("Isolated test server did not start:\n" + output);
-    for (const script of subset
-      ? subsets[subset]
-      : [
-          "scripts/integration-respawn.ts",
-          "scripts/integration.ts",
-          "scripts/integration-network.ts",
-          "scripts/integration-input-backlog.ts",
-          "scripts/integration-feedback.ts",
-        ]) {
+    for (const script of scripts) {
       const test = spawn(process.execPath, ["--import", "tsx", script], {
         env: isolatedEnv,
         stdio: "inherit",

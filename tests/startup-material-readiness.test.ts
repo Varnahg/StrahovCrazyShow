@@ -24,8 +24,9 @@ function guard(scene: Scene, signal?: AbortSignal) {
   finally { engine._isWebGPU = before; }
 }
 
-async function fixture(kind: "standard" | "pbr", initial: "hemi" | "point" = "hemi") {
+async function fixture(kind: "standard" | "pbr", initial: "hemi" | "point" = "hemi", webgl2 = false) {
   const engine = new NullEngine();
+  if (webgl2) Object.defineProperty(engine, "webGLVersion", { value: 2 });
   Object.defineProperty(engine, "supportsUniformBuffers", { value: true });
   const scene = new Scene(engine); scene.shadowsEnabled = false;
   new FreeCamera("camera", new Vector3(0, 2, -4), scene);
@@ -62,14 +63,50 @@ async function fixture(kind: "standard" | "pbr", initial: "hemi" | "point" = "he
   const change = (next: "sun" | "point" = "sun") => {
     (next === "sun" ? sun : point).setEnabled(true); stable.update();
     assert.ok(sub.materialDefines);
-    assert.equal(sub.materialDefines._areLightsDisposed, false, "addition + stable reorder is not native light disposal");
+    if (!webgl2) assert.equal(sub.materialDefines._areLightsDisposed, false, "addition + stable reorder is not native light disposal");
   };
   const settle = async () => { release(); for (let i = 0; i < 30; i++) { if (ready()) return; await setImmediate(); } assert.fail("new effect did not settle"); };
-  return { engine, scene, mesh, material, sub, oldEffect, hemi, point, sun, ready, change, bindSizes, settle, release,
+  return { engine, scene, mesh, material, sub, oldEffect, hemi, point, sun, ready, change, bindSizes, settle, release, stable,
     dispose() { release(); engine.createEffect = originalCreate; stable.dispose(); scene.dispose(); engine.dispose(); } };
 }
 
 for (const kind of ["standard", "pbr"] as const) {
+  for (const keepAmbient of [true,false]) {
+    test(`WebGL2 ${kind} reattached LOD replaces stale shader even if the new light list is already ordered (ambient=${keepAmbient})`, async () => {
+      const f = await fixture(kind, "hemi", true);
+      try {
+        assert.match(f.oldEffect.defines, /#define HEMILIGHT0/);
+        f.scene.removeMesh(f.mesh);
+        f.sun.setEnabled(true);
+        if (!keepAmbient) f.hemi.setEnabled(false);
+        f.scene.addMesh(f.mesh);
+        assert.ok(f.mesh.lightSources[0] === f.sun);
+        assert.equal(f.mesh.lightSources.length, keepAmbient ? 2 : 1);
+        f.stable.update();
+        assert.equal(f.bindSizes().get("Light0"), 80);
+        assert.equal(f.ready(), false);
+        await f.settle();
+        assert.match(f.sub.effect!.defines, /#define DIRLIGHT0/);
+      } finally { f.dispose(); }
+    });
+  }
+  for (const initial of ["hemi","point"] as const) {
+    test(`WebGL2 ${kind} cannot draw a previous ${initial} effect with a shorter directional light buffer`, async () => {
+      const f = await fixture(kind, initial, true);
+      try {
+        assert.equal(f.bindSizes().get("Light0"), 96);
+        f.change();
+        assert.ok(f.mesh.lightSources[0] === f.sun);
+        assert.equal(f.bindSizes().get("Light0"), 80);
+        assert.equal(f.ready(), false, "old light binding must not be used while compiling");
+        assert.equal(f.ready(), false, "the old slot stays invalid across render IDs");
+        await f.settle();
+        assert.match(f.sub.effect!.defines, /#define DIRLIGHT0/);
+        assert.equal(f.material.allowShaderHotSwapping, true);
+        assert.equal(f.ready(), true);
+      } finally { f.dispose(); }
+    });
+  }
   test(`RED mechanism: actual ${kind} ready main effect keeps HEMI96 while current slot binds sun80`, async () => {
     const f = await fixture(kind);
     try {

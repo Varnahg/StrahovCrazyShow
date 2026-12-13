@@ -1,7 +1,7 @@
 import type { Scene } from "@babylonjs/core/scene";
 import { Mesh } from "@babylonjs/core/Meshes/mesh";
 import type { AbstractMesh } from "@babylonjs/core/Meshes/abstractMesh";
-import type { InstancedMesh } from "@babylonjs/core/Meshes/instancedMesh";
+import { InstancedMesh } from "@babylonjs/core/Meshes/instancedMesh";
 import { VertexData } from "@babylonjs/core/Meshes/mesh.vertexData";
 import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
 import { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial";
@@ -10,8 +10,10 @@ import { Matrix, Vector3 } from "@babylonjs/core/Maths/math.vector";
 import type { AvatarPrimitivePool, AvatarRig } from "./avatar-renderer";
 import type { AvatarConfig, Vec3 } from "../shared/types";
 import { RENDER_BUDGETS } from "../shared/render-quality";
+import { AVATAR_BUDGET_TRIANGLES, createAvatarBudgetMesh } from "./avatar-budget-geometry";
 
-export type AvatarLodLevel = "near" | "medium" | "far";
+type DistanceLevel = "near" | "medium" | "far";
+export type AvatarLodLevel = DistanceLevel | "budget";
 export type AvatarLodUpdate = {
   /** Camera-to-rendered-feet distance in metres, not distance to a raw snapshot. */
   distance: number;
@@ -78,6 +80,114 @@ function sharedFor(pool: AvatarPrimitivePool) {
     PROXIES.set(pool, shared);
   }
   return shared;
+}
+
+type AvatarBudgetEntry = {
+  costs: Record<AvatarLodLevel, number>;
+  request?: { level: DistanceLevel; distance: number; local: boolean; visible: boolean };
+  selected?: AvatarLodLevel;
+  apply(level: AvatarLodLevel, visible: boolean): void;
+};
+
+class AvatarTriangleBudget {
+  private readonly entries = new Set<AvatarBudgetEntry>();
+  private dirty = false;
+  private disposed = false;
+
+  constructor(private limit: number) {}
+
+  setLimit(limit: number) {
+    if (limit === this.limit) return;
+    this.limit = limit;
+    this.rebalance();
+  }
+
+  add(entry: AvatarBudgetEntry) {
+    this.entries.add(entry);
+    this.dirty = true;
+  }
+
+  update(entry: AvatarBudgetEntry, request: NonNullable<AvatarBudgetEntry["request"]>) {
+    const previous = entry.request;
+    entry.request = request;
+    if (this.dirty || previous?.level !== request.level || previous?.visible !== request.visible ||
+      previous?.local !== request.local || previous?.distance !== request.distance) this.rebalance();
+  }
+
+  remove(entry: AvatarBudgetEntry) {
+    this.entries.delete(entry);
+    this.dirty = true;
+  }
+
+  dispose() {
+    this.disposed = true;
+    this.entries.clear();
+  }
+
+  private rebalance() {
+    if (this.disposed) return;
+    this.dirty = false;
+    const priority = [...this.entries].filter(entry => entry.request?.visible);
+    // Keep insertion order inside the same two-metre bucket. Network/vehicle
+    // update order does not let a distant avatar consume the local headroom.
+    priority.sort((a, b) => Number(b.request!.local) - Number(a.request!.local) ||
+      a.request!.distance - b.request!.distance);
+    const allocations = new Map<AvatarBudgetEntry, AvatarLodLevel>();
+    let remaining = this.limit;
+    for (const entry of priority) {
+      const minimum = entry.costs.budget;
+      if (minimum > remaining) break;
+      allocations.set(entry, "budget");
+      remaining -= minimum;
+    }
+    for (const entry of priority) {
+      if (!allocations.has(entry)) break;
+      const { level } = entry.request!;
+      const levels: DistanceLevel[] = level === "near" ? ["near", "medium"] : [level];
+      for (const candidate of levels) {
+        const extra = entry.costs[candidate] - entry.costs.budget;
+        if (extra > remaining) continue;
+        allocations.set(entry, candidate);
+        remaining -= extra;
+        break;
+      }
+    }
+    const upgrades: AvatarBudgetEntry[] = [];
+    for (const entry of this.entries) {
+      const selected = allocations.get(entry);
+      if (selected === entry.selected) continue;
+      const currentCost = entry.selected ? entry.costs[entry.selected] : 0;
+      if (selected && entry.costs[selected] > currentCost) {
+        upgrades.push(entry);
+        continue;
+      }
+      entry.selected = selected;
+      entry.apply(selected ?? entry.request?.level ?? "near", selected !== undefined);
+    }
+    for (const entry of upgrades) {
+      entry.selected = allocations.get(entry)!;
+      entry.apply(entry.selected, true);
+    }
+  }
+}
+
+const SCENE_BUDGETS = new WeakMap<Scene, AvatarTriangleBudget>();
+
+/** Enable before creating the first game avatar or passenger in this scene. */
+export function enableAvatarTriangleBudget(scene: Scene, triangleLimit: number) {
+  if (!Number.isSafeInteger(triangleLimit) || triangleLimit < 0)
+    throw new RangeError("Invalid avatar triangle limit");
+  const existing = SCENE_BUDGETS.get(scene);
+  if (existing) {
+    existing.setLimit(triangleLimit);
+    return;
+  }
+  const budget = new AvatarTriangleBudget(triangleLimit);
+  SCENE_BUDGETS.set(scene, budget);
+  scene.onDisposeObservable.addOnce(() => {
+    budget.dispose();
+    SCENE_BUDGETS.delete(scene);
+  });
 }
 
 function capturePieces(
@@ -253,11 +363,18 @@ export class AvatarLodController {
   private readonly key: string;
   private readonly blueprint: ProxyPiece[];
   private proxy?: InstancedMesh;
+  private budgetMesh?: Mesh;
   private source?: ProxySource;
   private previousLevel?: AvatarLodLevel;
+  private previousDistanceLevel?: DistanceLevel;
   private previousVisible?: boolean;
+  private latestYaw?: number;
+  private pendingReset = false;
   private animationElapsed = 0;
   private disposed = false;
+  private readonly costs: Record<AvatarLodLevel, number>;
+  private readonly budget?: AvatarTriangleBudget;
+  private readonly budgetEntry?: AvatarBudgetEntry;
   private state: AvatarLodState = {
     level: "near",
     resetAnimation: false,
@@ -268,7 +385,7 @@ export class AvatarLodController {
     private readonly scene: Scene,
     pool: AvatarPrimitivePool,
     private readonly rig: AvatarRig,
-    config: AvatarConfig,
+    private readonly config: AvatarConfig,
   ) {
     const allParts = rig.root.getChildMeshes(false);
     this.parts = allParts.filter(
@@ -281,6 +398,19 @@ export class AvatarLodController {
         mesh.metadata?.avatarDetail !== "micro",
     );
     this.blueprint = capturePieces(rig, this.mediumParts, config);
+    const countTriangles = (meshes: AbstractMesh[]) =>
+      meshes.reduce((sum, mesh) => {
+        const source = mesh instanceof InstancedMesh ? mesh.sourceMesh : mesh;
+        const count = source instanceof Mesh && source.isUnIndexed ? source.getTotalVertices() : source.getTotalIndices();
+        return sum + Math.floor(count / 3);
+      }, 0);
+    const farTriangles = this.blueprint.length * 12;
+    this.costs = {
+      near: countTriangles(this.parts),
+      medium: countTriangles(this.mediumParts),
+      far: farTriangles,
+      budget: rig.skinnedBody ? AVATAR_BUDGET_TRIANGLES : farTriangles,
+    };
     this.shared = sharedFor(pool);
     // Numeric transforms are included so a future body rig cannot reuse an
     // incompatible cached shape merely because it has the same profile.
@@ -304,6 +434,15 @@ export class AvatarLodController {
         this.scene.removeMesh(mesh);
       if (scene.meshes.includes(mesh)) this.attached.add(mesh);
     }
+    this.budget = SCENE_BUDGETS.get(scene);
+    if (this.budget) {
+      this.budgetEntry = {
+        costs: this.costs,
+        apply: (level, visible) => this.applyPresentation(level, visible),
+      };
+      this.applyPresentation("near", false);
+      this.budget.add(this.budgetEntry);
+    }
     rig.root.onDisposeObservable.addOnce(() => this.dispose());
   }
 
@@ -318,15 +457,10 @@ export class AvatarLodController {
       medium: this.mediumParts.length,
       far: 1,
       registered: this.attached.size,
-      nearTriangles: this.parts.reduce(
-        (sum, mesh) => sum + mesh.getTotalIndices() / 3,
-        0,
-      ),
-      mediumTriangles: this.mediumParts.reduce(
-        (sum, mesh) => sum + mesh.getTotalIndices() / 3,
-        0,
-      ),
-      farTriangles: this.blueprint.length * 12,
+      nearTriangles: this.costs.near,
+      mediumTriangles: this.costs.medium,
+      farTriangles: this.costs.far,
+      budgetTriangles: this.costs.budget,
     };
   }
 
@@ -357,11 +491,20 @@ export class AvatarLodController {
     return this.proxy;
   }
 
+  private ensureBudgetMesh() {
+    if (this.budgetMesh) return this.budgetMesh;
+    this.budgetMesh = createAvatarBudgetMesh(this.scene, this.rig, this.config);
+    if (!this.budgetMesh) return this.ensureProxy();
+    this.originallyEnabled.set(this.budgetMesh, true);
+    this.attached.add(this.budgetMesh);
+    return this.budgetMesh;
+  }
+
   private select(
     distance: number,
     quality: string,
     forceNear: boolean,
-  ): AvatarLodLevel {
+  ): DistanceLevel {
     if (forceNear || !Number.isFinite(distance)) return "near";
     const threshold =
       quality === "low"
@@ -369,19 +512,19 @@ export class AvatarLodController {
         : quality === "high"
           ? AVATAR_LOD_THRESHOLDS.high
           : AVATAR_LOD_THRESHOLDS.medium;
-    if (this.previousLevel === "near")
+    if (this.previousDistanceLevel === "near")
       return distance > threshold.farExit
         ? "far"
         : distance > threshold.nearExit
           ? "medium"
           : "near";
-    if (this.previousLevel === "far")
+    if (this.previousDistanceLevel === "far")
       return distance < threshold.near
         ? "near"
         : distance < threshold.far
           ? "medium"
           : "far";
-    if (this.previousLevel === "medium")
+    if (this.previousDistanceLevel === "medium")
       return distance < threshold.near
         ? "near"
         : distance > threshold.farExit
@@ -413,23 +556,42 @@ export class AvatarLodController {
         options.position.y,
         options.position.z,
       );
-    if (level === "far" && Number.isFinite(options.yaw))
-      this.rig.root.rotation.y = options.yaw;
-    this.state.resetAnimation = this.previousLevel === "far" && level !== "far";
+    this.latestYaw = Number.isFinite(options.yaw) ? options.yaw : undefined;
+    this.previousDistanceLevel = level;
+    if (this.budget && this.budgetEntry) {
+      this.budget.update(this.budgetEntry, {
+        level, local: !!options.forceNear, visible,
+        distance: Number.isFinite(options.distance) ? Math.floor(Math.max(0, options.distance) / 2) : Infinity,
+      });
+    } else this.applyPresentation(level, visible);
+    this.followProxyYaw();
+    this.state.resetAnimation = this.pendingReset;
+    this.pendingReset = false;
+    return this.state;
+  }
+
+  private applyPresentation(level: AvatarLodLevel, visible: boolean) {
+    const staticProxy = (value: AvatarLodLevel | undefined) =>
+      value === "far" || (value === "budget" && !this.rig.skinnedBody);
+    if (staticProxy(this.previousLevel) && !staticProxy(level)) this.pendingReset = true;
     if (level !== this.previousLevel || visible !== this.previousVisible) {
       const desired = visible
         ? new Set(
             level === "far"
               ? [this.ensureProxy()]
-              : level === "medium"
-                ? this.mediumParts
-                : this.parts,
+              : level === "budget"
+                ? [this.ensureBudgetMesh()]
+                : level === "medium"
+                  ? this.mediumParts
+                  : this.parts,
           )
         : new Set<AbstractMesh>();
       for (const mesh of this.attached) {
         if (desired.has(mesh)) continue;
-        mesh.setEnabled(false);
-        this.scene.removeMesh(mesh);
+        if (!mesh.isDisposed()) {
+          mesh.setEnabled(false);
+          this.scene.removeMesh(mesh);
+        }
         this.attached.delete(mesh);
       }
       for (const mesh of desired) {
@@ -444,7 +606,12 @@ export class AvatarLodController {
     }
     this.previousLevel = this.state.level = level;
     this.previousVisible = this.state.visible = visible;
-    return this.state;
+    this.followProxyYaw();
+  }
+
+  private followProxyYaw() {
+    if (this.latestYaw !== undefined && (this.level === "far" || this.level === "budget"))
+      this.rig.root.rotation.y = this.latestYaw;
   }
 
   /** Near animates every frame, medium at 30 Hz, far never runs limb IK. */
@@ -453,6 +620,7 @@ export class AvatarLodController {
       this.disposed ||
       !this.state.visible ||
       this.level === "far" ||
+      (this.level === "budget" && !this.rig.skinnedBody) ||
       !Number.isFinite(elapsedSeconds) ||
       elapsedSeconds <= 0
     ) {
@@ -469,7 +637,7 @@ export class AvatarLodController {
    * unreachable held support may need that pose before the regular 30Hz tick;
    * flushing twice cannot advance animation twice or invent extra elapsed time. */
   flushAnimationDelta() {
-    if (this.disposed || !this.state.visible || this.level !== "medium")
+    if (this.disposed || !this.state.visible || (this.level !== "medium" && this.level !== "budget"))
       return 0;
     const delta = this.animationElapsed;
     this.animationElapsed = 0;
@@ -480,6 +648,11 @@ export class AvatarLodController {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.budgetEntry && this.budget) {
+      this.applyPresentation(this.level, false);
+      this.budget.remove(this.budgetEntry);
+    }
+    if (this.budgetMesh && !this.budgetMesh.isDisposed()) this.budgetMesh.dispose();
     if (this.proxy && !this.proxy.isDisposed()) this.proxy.dispose();
     if (this.source && --this.source.users === 0) {
       this.source.mesh.dispose(false, false);

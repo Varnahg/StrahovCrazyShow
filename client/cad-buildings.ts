@@ -4,11 +4,14 @@ import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import type { Scene } from "@babylonjs/core/scene";
 import type { CadDoorDefinition, CadDoorState } from "../shared/cad-doors";
 import { createCadDoorRenderer } from "./cad-doors";
+import { createCadGeometryBudget } from "./cad-geometry-budget";
+import { installCadFacingRanges } from "./cad-facing-ranges";
 import "@babylonjs/loaders/glTF";
 import type { CadPlacement, CadBuildingSite, CadPoint3 } from "../shared/cad-building-geometry";
 import { cadEntryZones, cadDoorVisibilityGroup, configureCadWindowGlass, createCadInteriorVisibility } from "./cad-interior-visibility";
 import geometryRelease from "../shared/data/assets/geometry-release-20261111.json";
 import surfaceRepair from "../shared/data/assets/cad-surface-repair-20261114.json";
+import exteriorPins from "../shared/data/assets/cad-budget-exteriors-20261213.json";
 import sharedGeometry from "../shared/data/assets/cad-shared-static-20261122.json";
 import { assetSha256 } from "./asset-sha256";
 import { canLoadPackedCad, loadPackedCadContainer, registerPackedCadSources } from "./cad-shared-geometry.mjs";
@@ -26,11 +29,47 @@ export type CadBuildingAsset = {
   glbSha256: string;
   sourceRecipeSha256: string;
   placement: CadPlacement;
-  model?: { interactiveDoors?: CadDoorDefinition[] };
+  model?: { interactiveDoors?: CadDoorDefinition[]; floors?: { id: string; elevation: number }[] };
   site?: CadBuildingSite;
 };
 
 type ContainerLoader = (url: string, scene: Scene) => Promise<AssetContainer>;
+
+type CadExteriorLod = {
+  sha256: string;
+  bytes: number;
+  triangles: number;
+  minimumDistanceMetres: number;
+};
+export type CadExteriorLods = ReadonlyMap<string, CadExteriorLod>;
+
+/** Only the known building ID determines the URL. */
+export function parseCadExteriorLods(json?: string | typeof exteriorPins): CadExteriorLods {
+  const pins = new Map<string, CadExteriorLod>();
+  if (!json) return pins;
+  const value = typeof json === "string" ? JSON.parse(json) : json;
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("Neplatný katalog vzdálených CAD variant.");
+  for (const [id, pin] of Object.entries(value as Record<string, CadExteriorLod | null>)) {
+    if ((id !== "b01" && id !== "b06") || !pin ||
+      typeof pin.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(pin.sha256) ||
+      !Number.isSafeInteger(pin.bytes) || pin.bytes <= 0 ||
+      !Number.isSafeInteger(pin.triangles) || pin.triangles <= 0 ||
+      !Number.isFinite(pin.minimumDistanceMetres) || pin.minimumDistanceMetres <= 0)
+      throw new Error(`Neplatný popis vzdálené CAD varianty ${id}.`);
+    pins.set(id, pin);
+  }
+  return pins;
+}
+
+export const defaultCadExteriorLods = parseCadExteriorLods(exteriorPins);
+
+/** Near-plane ordering costs CPU time. Keep it a local comparison until
+ * the recorded views also demonstrate a consistent frame-time benefit. */
+export function cadNearPlanesRequested(location?: Pick<Location, "hostname" | "search">) {
+  if (!location || !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) return false;
+  return new URLSearchParams(location.search).getAll("cadNearPlanes").join(",") === "1";
+}
 
 async function loadPinnedRender(scene: Scene, url: string, pin: { bytes: number; sha256: string }, signal?: AbortSignal,
   packedSource?: string) {
@@ -47,10 +86,69 @@ async function loadPinnedRender(scene: Scene, url: string, pin: { bytes: number;
     throw new Error("Render budovy neodpovídá vydané geometrii.");
   return LoadAssetContainerAsync(new Uint8Array(buffer), scene, { pluginExtension: ".glb", name: url.split("?")[0].split("/").at(-1) });
 }
+
+function inspectCadContainer(container: AssetContainer, asset: CadBuildingAsset) {
+  const nodes = [...container.transformNodes, ...container.meshes];
+  const sourceRoot = nodes.find((node) => node.name === asset.identity.key);
+  const extras = sourceRoot?.metadata?.gltf?.extras;
+  if (extras?.buildingId !== asset.id || extras?.sourceRecipeSha256 !== asset.sourceRecipeSha256)
+    throw new Error(`CAD model ${asset.id} nemá očekávanou identitu a původ.`);
+  const importedRoots = nodes.filter((node) => !node.parent);
+  const meshes = container.meshes.filter((mesh) => mesh.getTotalVertices() > 0);
+  if (!importedRoots.length || !meshes.length)
+    throw new Error(`CAD model ${asset.id} neobsahuje stavební geometrii.`);
+  return { importedRoots, meshes };
+}
+
+function createCadExteriorSelection(
+  scene: Scene, root: TransformNode, full: TransformNode, distant: TransformNode,
+  original: ReturnType<typeof inspectCadContainer>["meshes"],
+  proxy: ReturnType<typeof inspectCadContainer>["meshes"],
+  minimumDistanceMetres: number,
+) {
+  const originalMatrix = root.computeWorldMatrix(true).clone();
+  let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity;
+  for (const mesh of original) {
+    const { minimumWorld, maximumWorld } = mesh.getBoundingInfo().boundingBox;
+    minX = Math.min(minX, minimumWorld.x);
+    minZ = Math.min(minZ, minimumWorld.z);
+    maxX = Math.max(maxX, maximumWorld.x);
+    maxZ = Math.max(maxZ, maximumWorld.z);
+  }
+  const leaveDistance = minimumDistanceMetres ** 2;
+  const enterDistance = (minimumDistanceMetres + 5) ** 2;
+  const engine = scene.getEngine();
+  let usingProxy = false;
+  return (camera: CadPoint3, preparing: boolean) => {
+    const x = Math.max(minX - camera.x, camera.x - maxX, 0);
+    const z = Math.max(minZ - camera.z, camera.z - maxZ, 0);
+    const distance = x * x + z * z;
+    const far = distance >= (usingProxy ? leaveDistance : enterDistance) &&
+      root.computeWorldMatrix(true).equals(originalMatrix);
+    if (far === usingProxy) return;
+    // Hidden preparation draws compile the chosen model through the existing
+    // startup gates. A live transition must wait for the candidate materials.
+    if (far && !preparing) {
+      const renderPassId = scene.activeCamera?.renderPassId;
+      if (renderPassId === undefined) return;
+      const previousPass = engine.currentRenderPassId;
+      engine.currentRenderPassId = renderPassId;
+      try {
+        if (!proxy.every(mesh => mesh.isReady(true))) return;
+      } finally {
+        engine.currentRenderPassId = previousPass;
+      }
+    }
+    full.setEnabled(!far);
+    distant.setEnabled(far);
+    usingProxy = far;
+  };
+}
+
 export type CadBuildingsController = {
   readonly stats: { buildings: number; meshes: number; materials: number };
   readonly visibility: readonly ReturnType<typeof createCadInteriorVisibility>["stats"][];
-  updateVisibility(camera: CadPoint3): void;
+  updateVisibility(camera: CadPoint3, preparing?: boolean): void;
   setDoorStates(states: readonly Pick<CadDoorState, "id" | "open">[]): void;
   dispose(): void;
 };
@@ -60,7 +158,14 @@ export type CadBuildingsController = {
 export async function loadCadBuildings(
   scene: Scene,
   assets: readonly CadBuildingAsset[],
-  options: { signal?: AbortSignal; loadContainer?: ContainerLoader } = {},
+  options: {
+    signal?: AbortSignal;
+    loadContainer?: ContainerLoader;
+    partitionB6Interior?: boolean;
+    compactCad?: boolean;
+    nearFacingRanges?: boolean;
+    exteriorLods?: CadExteriorLods;
+  } = {},
 ): Promise<CadBuildingsController> {
   if (!scene.useRightHandedSystem)
     throw new Error("CAD model vyžaduje pravotočivou scénu hry.");
@@ -68,6 +173,10 @@ export async function loadCadBuildings(
   const pivots: TransformNode[] = [];
   const doors: ReturnType<typeof createCadDoorRenderer>[] = [];
   const interiors: ReturnType<typeof createCadInteriorVisibility>[] = [];
+  const exteriorSelections: ReturnType<typeof createCadExteriorSelection>[] = [];
+  const facingRanges: NonNullable<ReturnType<typeof installCadFacingRanges>>[] = [];
+  const nearFacing = options.nearFacingRanges ??
+    cadNearPlanesRequested(typeof window === "undefined" ? undefined : window.location);
   const packedRanges: ReturnType<typeof registerPackedCadSources>[] = [];
   const roots = new Set<TransformNode>();
   const stats = { buildings: 0, meshes: 0, materials: 0 };
@@ -77,10 +186,13 @@ export async function loadCadBuildings(
     disposed = true;
     options.signal?.removeEventListener("abort", dispose);
     scene.onDisposeObservable.remove(sceneObserver);
+    for (const ranges of facingRanges) ranges.dispose();
+    facingRanges.length = 0;
     for (const ranges of packedRanges) ranges.dispose();
     packedRanges.length = 0;
     for (const interior of interiors) interior.dispose();
     interiors.length = 0;
+    exteriorSelections.length = 0;
     for (const renderer of doors) renderer.dispose();
     doors.length = 0;
     for (const container of containers) container.dispose();
@@ -96,6 +208,48 @@ export async function loadCadBuildings(
       throw new Error("Načítání CAD budov bylo zrušeno.");
   };
   const load = options.loadContainer ?? LoadAssetContainerAsync;
+  const addContainer = (container: AssetContainer, asset: CadBuildingAsset,
+    renderSha256: string, geometry: ReturnType<typeof inspectCadContainer>, distant = false) => {
+    const pivot = new TransformNode(`cad-building:${asset.id}${distant ? ":budget-exterior" : ""}`, scene);
+    pivots.push(pivot);
+    const { x, y, z } = asset.placement.translation;
+    pivot.position.set(x, y, z);
+    pivot.rotation.y = asset.placement.yaw;
+    pivot.setEnabled(!distant);
+    // Keep the native glTF hierarchy and local transforms intact. In an RH
+    // scene these are the same local coordinates as the collision export.
+    container.addAllToScene();
+    for (const node of geometry.importedRoots) node.parent = pivot;
+    const root = getWorldAssetRoot(scene, asset.identity, asset.placement.translation);
+    roots.add(root);
+    attachWorldAssetNode(pivot, root);
+    for (const mesh of geometry.meshes) {
+      mesh.receiveShadows = true;
+      mesh.isPickable = false;
+      mesh.metadata = {
+        ...mesh.metadata,
+        cadBuilding: asset.id,
+        assetKey: asset.identity.key,
+        sourceId: asset.identity.sourceId,
+        sourceGlbSha256: asset.glbSha256,
+        renderGlbSha256: renderSha256,
+        shadowCaster: true,
+        ...(distant ? { cadRenderLod: "budget-exterior" } : {}),
+      };
+      mesh.computeWorldMatrix(true);
+    }
+    for (const material of container.materials) {
+      material.metadata = {
+        ...material.metadata,
+        sourcePack: "cad-buildings",
+        buildingId: asset.id,
+        sourceGlbSha256: asset.glbSha256,
+        renderGlbSha256: renderSha256,
+      };
+      configureCadWindowGlass(material);
+    }
+    return { pivot, root };
+  };
   try {
     assertActive();
     for (const asset of assets) {
@@ -105,7 +259,9 @@ export async function loadCadBuildings(
       // The repair baked from the released B6 geometry also records its
       // original CAD identity so it can replace that model directly.
       const original = repair?.nativeSha256 === asset.glbSha256 ? repair : released;
-      const packed = !options.loadContainer && asset.id === "b06" &&
+      // The compact branch owns independent index prefixes for each floor.
+      const compact = options.compactCad && asset.site && asset.model?.floors && repair?.sha256 === original?.sha256;
+      const packed = !compact && !options.loadContainer && asset.id === "b06" &&
         original?.sha256 === sharedGeometry.b06.sourceSha256 && canLoadPackedCad(scene)
         ? sharedGeometry.b06 : undefined;
       const render = packed ?? original;
@@ -118,53 +274,40 @@ export async function loadCadBuildings(
         assertActive();
       }
       containers.push(container);
-      const nodes = [...container.transformNodes, ...container.meshes];
-      const sourceRoot = nodes.find((node) => node.name === asset.identity.key);
-      const extras = sourceRoot?.metadata?.gltf?.extras;
-      if (
-        extras?.buildingId !== asset.id ||
-        extras?.sourceRecipeSha256 !== asset.sourceRecipeSha256
-      )
-        throw new Error(`CAD model ${asset.id} nemá očekávanou identitu a původ.`);
-      const importedRoots = nodes.filter((node) => !node.parent);
-      const meshes = container.meshes.filter((mesh) => mesh.getTotalVertices() > 0);
-      if (!importedRoots.length || !meshes.length)
-        throw new Error(`CAD model ${asset.id} neobsahuje stavební geometrii.`);
-      const pivot = new TransformNode(`cad-building:${asset.id}`, scene);
-      pivots.push(pivot);
-      const { x, y, z } = asset.placement.translation;
-      pivot.position.set(x, y, z);
-      pivot.rotation.y = asset.placement.yaw;
-      // Keep the native glTF hierarchy and local transforms intact. In an RH
-      // scene these are the same local coordinates as the collision export.
-      container.addAllToScene();
-      for (const node of importedRoots) node.parent = pivot;
-      const root = getWorldAssetRoot(scene, asset.identity, asset.placement.translation);
-      roots.add(root);
-      attachWorldAssetNode(pivot, root);
-      for (const mesh of meshes) {
-        mesh.receiveShadows = true;
-        mesh.isPickable = false;
-        mesh.metadata = {
-          ...mesh.metadata,
-          cadBuilding: asset.id,
-          assetKey: asset.identity.key,
-          sourceId: asset.identity.sourceId,
-          sourceGlbSha256: asset.glbSha256,
-          renderGlbSha256: render?.sha256 ?? asset.glbSha256,
-          shadowCaster: true,
-        };
-        mesh.computeWorldMatrix(true);
-      }
-      for (const material of container.materials) {
-        material.metadata = {
-          ...material.metadata,
-          sourcePack: "cad-buildings",
-          buildingId: asset.id,
-          sourceGlbSha256: asset.glbSha256,
-          renderGlbSha256: render?.sha256 ?? asset.glbSha256,
-        };
-        configureCadWindowGlass(material);
+      const geometry = inspectCadContainer(container, asset);
+      const { meshes } = geometry;
+      const { pivot, root } = addContainer(container, asset, render?.sha256 ?? asset.glbSha256, geometry);
+      const pin = options.exteriorLods?.get(asset.id);
+      if (pin) {
+        const url = `/cad-budget/v1/${asset.id}.glb?v=${pin.sha256}`;
+        let proxy: AssetContainer | undefined;
+        let proxyGeometry: ReturnType<typeof inspectCadContainer> | undefined;
+        try {
+          proxy = options.loadContainer
+            ? await load(url, scene)
+            : await loadPinnedRender(scene, url, pin, options.signal);
+          assertActive();
+          proxyGeometry = inspectCadContainer(proxy, asset);
+          const triangles = proxyGeometry.meshes.reduce((sum, mesh) => sum + mesh.getTotalIndices() / 3, 0);
+          if (triangles !== pin.triangles)
+            throw new Error(`Vzdálená CAD varianta ${asset.id} má ${triangles} místo ${pin.triangles} trojúhelníků.`);
+        } catch (error) {
+          proxy?.dispose();
+          proxy = undefined;
+          assertActive();
+          console.warn(`Vzdálená CAD varianta ${asset.id} není dostupná.`, error);
+        }
+        if (proxy && proxyGeometry) {
+          containers.push(proxy);
+          const distant = addContainer(proxy, asset, pin.sha256, proxyGeometry, true);
+          if (pin.sha256 === defaultCadExteriorLods.get(asset.id)?.sha256) {
+            const ranges = installCadFacingRanges(scene, distant.pivot, proxyGeometry.meshes);
+            if (ranges) facingRanges.push(ranges);
+          }
+          exteriorSelections.push(createCadExteriorSelection(
+            scene, root, pivot, distant.pivot, meshes, proxyGeometry.meshes, pin.minimumDistanceMetres,
+          ));
+        }
       }
       const definitions = asset.model?.interactiveDoors ?? [];
       const zones = asset.site ? cadEntryZones(asset.site, definitions) : [];
@@ -174,22 +317,38 @@ export async function loadCadBuildings(
           asset.site ? door => cadDoorVisibilityGroup(zones, door) : undefined);
         doors.push(renderer);
       }
-      if (asset.site)
-        interiors.push(createCadInteriorVisibility(pivot, meshes, asset.site, asset.placement, zones, renderer?.meshes ?? []));
+      if (asset.site) {
+        const budget = compact && original && asset.model?.floors
+          ? createCadGeometryBudget(asset.site, original.sha256, meshes, asset.model.floors)
+          : undefined;
+        interiors.push(createCadInteriorVisibility(
+          pivot, meshes, asset.site, asset.placement, zones, renderer?.meshes ?? [], options.partitionB6Interior, budget,
+        ));
+        if (nearFacing && budget && pin && pin.sha256 === defaultCadExteriorLods.get(asset.id)?.sha256) {
+          const ranges = installCadFacingRanges(scene, pivot, meshes, budget);
+          if (ranges) facingRanges.push(ranges);
+        }
+      }
       if (packed) packedRanges.push(registerPackedCadSources(scene, meshes));
       assertActive();
       stats.buildings++;
       stats.meshes += meshes.length;
       stats.materials += container.materials.length;
     }
-    return { stats, dispose, visibility: interiors.map(interior => interior.stats),
-      updateVisibility(camera) {
+    return {
+      stats, dispose, visibility: interiors.map(interior => interior.stats),
+      updateVisibility(camera, preparing = false) {
+        for (const ranges of facingRanges) ranges.restoreInterrupted();
         for (const interior of interiors) interior.update(camera);
-      }, setDoorStates(states) {
-      if (disposed) return;
-      for (const renderer of doors) renderer.setStates(states);
-      for (const interior of interiors) interior.setDoorStates(states);
-    } };
+        for (const selectExterior of exteriorSelections) selectExterior(camera, preparing);
+      },
+      setDoorStates(states) {
+        if (disposed) return;
+        for (const ranges of facingRanges) ranges.restoreInterrupted();
+        for (const renderer of doors) renderer.setStates(states);
+        for (const interior of interiors) interior.setDoorStates(states);
+      },
+    };
   } catch (error) {
     dispose();
     throw error;

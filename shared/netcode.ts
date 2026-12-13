@@ -13,7 +13,8 @@ export type { Input } from "./types";
 // V14 includes authoritative, closed-by-default B6 doors and collision history.
 // Older clients predict against different collision meshes and must reconnect.
 // V15 recovery requests identify the accepted input epoch they intend to reset.
-export const PROTOCOL_VERSION = 15;
+// V16 permits several simultaneous drivers and identifies each physical car.
+export const PROTOCOL_VERSION = 16;
 export type ResyncRequest = { inputEpoch: number };
 
 export function resyncRequestMatchesEpoch(
@@ -77,6 +78,7 @@ export type MotionPacket = {
   tick: number;
   rows: any[][];
   car?: VehicleState;
+  fleet?: readonly import("./vehicle-replication").PublicVehicle[];
 };
 
 /** The same transform and quantization is applied before prediction and transport. */

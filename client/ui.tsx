@@ -10,6 +10,7 @@ import "./welcome-screen.css";
 import "./crazy-typka.css";
 import { FeedbackDialog } from "./feedback";
 import { CLIENT_BUILD_ID } from "./build-identity";
+import { publicRenderer } from "./render-options.mjs";
 import { sanitizeDiagnosticsText } from "../shared/session-diagnostics";
 import type { FeedbackContext } from "../shared/feedback";
 import { sessionDiagnostics } from "./session-diagnostics";
@@ -72,6 +73,7 @@ import { EmoteMenu } from "./emote-menu";
 import { EMOTES, type WorldSelection } from "./interaction";
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { Client, type Room } from "@colyseus/sdk";
+import type { DriveWireSocket } from "./drive-wire-socket";
 import {
   DEFAULT_PROFILE,
   DEFAULT_AVATAR,
@@ -135,8 +137,14 @@ const readProfile = () => {
   }
 };
 const readRenderPreferences = (): RenderPreferences => {
-  try { return parseRenderPreferences(JSON.parse(localStorage.getItem("strahov.rendering") || "null")); }
-  catch { return createRenderPreferences(); }
+  const firstVisit = typeof location !== "undefined" && (publicRenderer(location) ||
+    (location.hostname === "127.0.0.1" && new URLSearchParams(location.search).get("previewMedium") === "1"));
+  const defaults = () => firstVisit ? createRenderPreferences("medium", 60) : createRenderPreferences();
+  try {
+    const saved = localStorage.getItem("strahov.rendering");
+    return saved ? parseRenderPreferences(JSON.parse(saved)) : defaults();
+  }
+  catch { return defaults(); }
 };
 function authMessage(code: string) {
   switch (code) {
@@ -260,6 +268,7 @@ export function App() {
   );
   const inputBuffer = useRef<FrameInputBuffer | null>(null),
     authorityBufferRef = useRef<AuthorityBuffer | null>(null),
+    socketReceipts = useRef<WeakMap<Authority, number> | null>(null),
     bootstrapAuthorityRef = useRef<ReceivedAuthority | null>(null),
     wireTraceRef = useRef<ReturnType<typeof observeBrowserWire> | null>(null),
     playersById = useRef(new Map<string, Player>()),
@@ -478,7 +487,7 @@ export function App() {
     inputBuffer.current = new FrameInputBuffer({
       now: () => performance.now(),
       canSend: () =>
-        !!room.current &&
+        !!room.current?.connection?.isOpen &&
         connectedRef.current &&
         modeRef.current === "multi" &&
         game.current?.ready === true &&
@@ -588,7 +597,10 @@ export function App() {
       return false;
     const trace = packet.trace && sessionDiagnostics.isRecording ? authorityTraceFields(packet) : undefined;
     const applyStartedAtMs = trace ? performance.timeOrigin + performance.now() : 0;
-    const used = game.current.reconcile(packet, receivedAt, delivery);
+    // Prediction needs the age at the worker. Delivery diagnostics measure
+    // the SDK callback itself, including on coalesced and bootstrap packets.
+    const socketAt = socketReceipts.current?.get(packet);
+    const used = game.current.reconcile(packet, socketAt ?? receivedAt, delivery);
     // Progress is cumulative and emitted only once the real game consumes this
     // delivery. A busy renderer may still be receiving ordinary SDK messages.
     const progress = ownerAuthorityProgress(packet);
@@ -605,7 +617,14 @@ export function App() {
     inputBuffer.current?.acknowledge(packet.ack);
     return true;
   };
-  const drainAuthorities = () => {
+  const drainAuthorities = (startedAt = performance.now()) => {
+    const current=room.current;
+    const socket=(current?.connection as unknown as {transport?:{ws?:DriveWireSocket}} | undefined)?.transport?.ws;
+    if (socket?.workerRelay && game.current?.network && game.current.ready &&
+        connectedRef.current && modeRef.current==="multi") {
+      socket.serviceInput(game.current.networkTimeline,startedAt);
+      if (current!==room.current) return;
+    }
     wireTraceRef.current?.refresh();
     if (
       modeRef.current !== "multi" ||
@@ -690,7 +709,7 @@ export function App() {
     const probeTimer = setInterval(() => {
       const result = networkProbeRef.current?.poll({
         enabled:
-          !!room.current && connectedRef.current && modeRef.current === "multi",
+          !!room.current?.connection?.isOpen && connectedRef.current && modeRef.current === "multi",
         ready: !!game.current?.ready,
       });
       if (result?.kind === "timeout") {
@@ -1019,12 +1038,17 @@ export function App() {
     };
   }, [mode, rendererGeneration]);
   const bind = (r: Room) => {
+    const inputSocket = () => {
+      const ws=(r.connection as unknown as {transport?:{ws?:DriveWireSocket}} | undefined)?.transport?.ws;
+      return ws?.workerRelay ? ws : undefined;
+    };
     sessionDiagnostics.event("network-connected", {});
     // Each connection owns its dictionary and baseline; reconnect never reuses it.
     const motionDecoder = new MotionDecoder();
     let lastMotionRecovery = -Infinity;
     doorConnectionRef.current?.dispose();
     room.current = r;
+    game.current?.resetRoomCars?.();
     wireTraceRef.current?.dispose();
     wireTraceRef.current = import.meta.env.VITE_WIRE_TRACE === "1" ? observeBrowserWire(
       () => (r.connection as unknown as { transport?: { ws?: WebSocket } }).transport?.ws,
@@ -1038,6 +1062,21 @@ export function App() {
     setPlayerChatSupported(false);
     setConnected(true);
     const callbacks = currentRoomCallbacks(r, () => room.current === r);
+    let link: "connected" | "dropped" | "restoring" = "connected";
+    callbacks.onDrop((code) => {
+      link = "dropped";
+      connectedRef.current = false;
+      setConnected(false);
+      inputBuffer.current?.reset("room-drop");
+      bootstrapAuthorityRef.current = null;
+      authorityBufferRef.current?.reset();
+      socketReceipts.current = null;
+      resetConnectionDiagnostics();
+      sessionDiagnostics.event("network-drop", { code });
+    });
+    callbacks.onReconnect(() => {
+      if (link === "dropped") link = "restoring";
+    });
     let deferredDoorResync = false;
     const doors: DoorConnection = new DoorConnection({
       definitions: CAD_DOOR_DEFINITIONS,
@@ -1065,8 +1104,11 @@ export function App() {
     callbacks.onMessage("doorDelta", (data: unknown) => doors.receiveDelta(data));
     callbacks.onMessage("doorResult", (data: unknown) => doors.receiveResult(data));
     callbacks.onMessage("networkProbe", (data: NetworkProbeReply) => {
-      const measurement = networkProbeRef.current?.receive(data);
+      const socket=inputSocket();
+      const measurement = networkProbeRef.current?.receive(data, socket?.receiptMs);
       if (!measurement) return;
+      const status=socket?.scheduler;
+      if(status)sessionDiagnostics.event("network-planner",status);
       playbackInView()?.recordRoundTrip(measurement);
       if (
         measurement.acceptedForPrediction &&
@@ -1074,13 +1116,14 @@ export function App() {
       )
         game.current?.networkTimeline.setRtt(
           measurement.predictionRoundTripMs,
-          measurement.measuredAt,
+          measurement.socketReceivedAtMs ?? measurement.measuredAt,
         );
       sessionDiagnostics.event("network-round-trip", {
         ...measurement,
         roundTripMs: measurement.rawRoundTripMs,
-        scope:
-          "raw includes scheduling; only uncontaminated samples feed prediction",
+        scope: measurement.socketRoundTripMs === undefined
+          ? "raw includes scheduling; only uncontaminated samples feed prediction"
+          : "raw includes page scheduling; socket receipt precedes page delivery",
       });
     });
     callbacks.onMessage("welcome", (data: any) => {
@@ -1133,7 +1176,9 @@ export function App() {
       wireTraceRef.current?.record("browser-motion-dispatched", { tick: packet.tick, receivedAtMs, gamePresent: !!game.current });
     });
     callbacks.onMessage("authoritative", (data: Authority) => {
+      if (link === "dropped") return;
       const receivedAt = performance.now();
+      const socketAt = inputSocket()?.receiptMs;
       const result = authorityBufferRef.current?.offer(data, receivedAt);
       if (data?.trace && sessionDiagnostics.isRecording) {
         const trace = authorityTraceFields(data);
@@ -1148,6 +1193,13 @@ export function App() {
         }
       }
       if (!result || result.kind === "rejected") return;
+      if (socketAt !== undefined)
+        (socketReceipts.current ??= new WeakMap()).set(data, socketAt);
+      if (link === "restoring") {
+        link = "connected";
+        connectedRef.current = true;
+        setConnected(true);
+      }
       if (deferredDoorResync) {
         deferredDoorResync = false;
         doors.requestResync();
@@ -1172,6 +1224,10 @@ export function App() {
       game.current?.setFound(a.hunt);
     });
     callbacks.onMessage("notice", notice);
+    callbacks.onMessage("respawn-unavailable", () => {
+      game.current?.cancelRespawn();
+      notice("Pro návrat auta teď není volné místo. Zkus to znovu později.");
+    });
     callbacks.onMessage("reward", name => {
       if (typeof name !== "string") return;
       if (!accountRef.current.account) { reward(name); return; }
@@ -2840,6 +2896,16 @@ export function App() {
                     </strong>
                     <span>{t("trojúhelníků včetně stínů")}</span>
                   </div>
+                  {stats?.mainTriangles && <>
+                    <div>
+                      <strong>{stats.mainTriangles.current === null ? "—" : formatNumber(stats.mainTriangles.current)}</strong>
+                      <span>{t("trojúhelníků v hlavním obrazu")}</span>
+                    </div>
+                    <div>
+                      <strong>{stats.mainTriangles.maximum === null ? "—" : formatNumber(stats.mainTriangles.maximum)}</strong>
+                      <span>{t("maximum hlavního obrazu")}</span>
+                    </div>
+                  </>}
                 </div>
                 <h3>{t("Počasí na Strahově")}</h3>
                 <p>{localizeText(weather?.source || t("Zdroj se načítá"))}</p>

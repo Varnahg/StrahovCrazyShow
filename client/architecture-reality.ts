@@ -1,4 +1,5 @@
 import { Mesh } from "@babylonjs/core/Meshes/mesh";
+import type { AbstractMesh } from "@babylonjs/core/Meshes/abstractMesh";
 import { VertexData } from "@babylonjs/core/Meshes/mesh.vertexData";
 import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
 import type { Material } from "@babylonjs/core/Materials/material";
@@ -16,6 +17,7 @@ import { B4_FACADE_PLAN, b4FacadePlan } from "../shared/b4-facade-plan";
 import { BUILDINGS, buildingArchitecture } from "../shared/world";
 import type { Building, Vec3 } from "../shared/types";
 import { renderBudget } from "../shared/render-quality";
+import { selectTriangleUpgrades } from "./scene-triangle-budget";
 import { entryForFacade } from "../shared/landmark-reality";
 import { B6_LAYOUT } from "../shared/b6-interior";
 import { B6_FACADE_PLAN, b6LongWindow } from "../shared/b6-facade-plan";
@@ -28,6 +30,7 @@ import {
 import type { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import { FACADE_DEPTH, metricFacadeFrame } from "./architecture-depth";
 import { createB4PanelMaterial } from "./b4-panel-material";
+import { createDormitoryInstances } from "./dormitory-instances";
 import {
   appendBuildingDetailGeometry,
   createBuildingWindowModelCache,
@@ -288,7 +291,7 @@ function compactFacadeIndices(indices: number[]) {
   return usesBoundary ? indices : new Uint16Array(indices);
 }
 
-class Batch {
+export class Batch {
   positions: number[] = [];
   normals: number[] = [];
   uvs: number[] = [];
@@ -736,6 +739,9 @@ export function buildArchitectureReality(context: {
    * entrance rise when used. The renderer never adds a second hidden offset. */
   baseElevation?: (x: number, z: number, building: Building) => number;
   buildings?: Building[];
+  /** Game-only exterior panels. Authoring still emits each original building. */
+  instanceDormBlocks?: boolean;
+  blockSixNumberRoot?: TransformNode;
   /** Archive exporters inject the highest Blender kit. It is deliberately not
    * imported by the browser bundle; normal gameplay uses the near kit. */
   authoredDetail?: "near" | "highest";
@@ -770,8 +776,10 @@ export function buildArchitectureReality(context: {
     windowModels = createBuildingWindowModelCache(context.authoredWindowKit),
     assetRoots: TransformNode[] = [],
     lods: {
-      near: Mesh[];
-      far: Mesh[];
+      id: string;
+      near: AbstractMesh[];
+      far: AbstractMesh[];
+      additionalTriangles: number;
       center: Vec3;
       active: boolean;
       radius: number;
@@ -780,6 +788,11 @@ export function buildArchitectureReality(context: {
     detailTriangles = 0,
     farTriangles = 0;
   const buildingList = context.buildings ?? BUILDINGS;
+  const dormitories = context.instanceDormBlocks && !context.authoredDetail
+    ? createDormitoryInstances(scene, canvasTexture, (name, material) => new Batch(name, material, true, false))
+    : undefined;
+  const originalNumber = context.blockSixNumberRoot && dormitories?.numberOriginal(context.blockSixNumberRoot);
+  if (originalNumber) detailTriangles = farTriangles = originalNumber.getTotalIndices() / 3;
   for (const building of buildingList) {
     const catalog = buildingArchitecture(building),
       block = catalog?.block;
@@ -814,8 +827,11 @@ export function buildArchitectureReality(context: {
       }
       return b;
     };
-    const edges =
+    const footprint =
       block === 6 ? b6ExteriorEdges() : architectureEdges(building.points);
+    const shared = dormitories?.build(block, building, footprint, baseY, assetRoot, batch);
+    const edges = shared ? [] : footprint;
+    if (shared) windows += shared.windows;
     const point = (e: RealityEdge, u: number, v: number, depth = 0): Point => [
       e.a[0] + e.tx * u + e.nx * depth,
       baseY + v,
@@ -1396,18 +1412,20 @@ export function buildArchitectureReality(context: {
       }
     }
     if (block === 7) {
-      const east = edges
+      const entry = LANDMARK_ENTRANCES.find((p) => p.id === "seven-club")!;
+      const eastEdges = footprint
         .filter((e) => e.nx > 0.8 && e.long)
-        .sort((a, b) => b.length - a.length)[0];
+        .sort((a, b) => b.length - a.length);
+      // The southeast club is on the short segment beyond the long wall.
+      const east = (shared && eastEdges.find(e => entry.z >= e.a[1] && entry.z <= e.b[1])) || eastEdges[0];
       if (east) {
-        const entry = LANDMARK_ENTRANCES.find((p) => p.id === "seven-club")!,
-          u = Math.max(
-            0.3,
-            Math.min(
-              east.length - 2.5,
-              (entry.x - east.a[0]) * east.tx + (entry.z - east.a[1]) * east.tz,
-            ),
-          );
+        const u = Math.max(
+          0.3,
+          Math.min(
+            east.length - 2.5,
+            (entry.x - east.a[0]) * east.tx + (entry.z - east.a[1]) * east.tz,
+          ),
+        );
         for (const far of [false, true]) {
           rect(batch(palette.frame, far), east, u, 0.36, 2.3, 2.03, 0.007);
           rect(
@@ -1443,38 +1461,43 @@ export function buildArchitectureReality(context: {
         }
       }
     }
+    const attachFacade = (mesh: Mesh, lod: "near" | "far") => {
+      mesh.metadata = {
+        sourcePack: "architecture-reality",
+        lod,
+        sourceMeasured: false,
+        ...(shared && mesh.material === shared.material ? { templateBlock: 6, block, wallNumber: block } : {}),
+      };
+      attachWorldAssetNode(mesh, assetRoot);
+    };
     const near = [...buckets.values()].flatMap((b) => {
       const mesh = b.mesh(scene);
-      if (mesh) {
-        mesh.metadata = {
-          sourcePack: "architecture-reality",
-          lod: "near",
-          sourceMeasured: false,
-        };
-        attachWorldAssetNode(mesh, assetRoot);
-      }
+      if (mesh) attachFacade(mesh, "near");
       detailTriangles += b.indices.length / 3;
       return mesh ? [mesh] : [];
     });
     const far = [...distant.values()].flatMap((b) => {
       const mesh = b.mesh(scene);
-      if (mesh) {
-        mesh.metadata = {
-          sourcePack: "architecture-reality",
-          lod: "far",
-          sourceMeasured: false,
-        };
-        attachWorldAssetNode(mesh, assetRoot);
-      }
+      if (mesh) attachFacade(mesh, "far");
       farTriangles += b.indices.length / 3;
       return mesh ? [mesh] : [];
     });
     const active = block === 6;
-    for (const mesh of near) mesh.setEnabled(active);
-    for (const mesh of far) mesh.setEnabled(!active);
+    const nearMeshes = shared ? [...near, ...shared.near] : near;
+    const farMeshes = shared ? [...far, ...shared.far] : far;
+    if (shared) {
+      // Charge each occurrence, including the ones sharing a source mesh.
+      for (const mesh of shared.near) detailTriangles += mesh.getTotalIndices() / 3;
+      for (const mesh of shared.far) farTriangles += mesh.getTotalIndices() / 3;
+    }
+    for (const mesh of nearMeshes) mesh.setEnabled(active);
+    for (const mesh of farMeshes) mesh.setEnabled(!active);
     lods.push({
-      near,
-      far,
+      id: building.id,
+      near: nearMeshes,
+      far: farMeshes,
+      additionalTriangles: (nearMeshes.reduce((count, mesh) => count + mesh.getTotalIndices(), 0) -
+        farMeshes.reduce((count, mesh) => count + mesh.getTotalIndices(), 0)) / 3,
       center: { ...center, y: baseY },
       active,
       radius: Math.min(
@@ -1486,6 +1509,14 @@ export function buildArchitectureReality(context: {
       ),
     });
   }
+  let triangleLimit: number | undefined;
+  let lastBudgetView: { x: number; z: number; distance: number } | undefined;
+  const setNear = (lod: (typeof lods)[number], active: boolean) => {
+    if (active === lod.active) return;
+    lod.active = active;
+    for (const mesh of lod.near) mesh.setEnabled(active);
+    for (const mesh of lod.far) mesh.setEnabled(!active);
+  };
   windowModels.clear();
   return {
     assetRoots,
@@ -1499,7 +1530,16 @@ export function buildArchitectureReality(context: {
       marketModelSource: "shared/data/market-detail-kit.json",
       b4PanelModelSource: "shared/data/b4-panel-kit.json",
       authoredDetail: context.authoredDetail ?? "near",
+      ...(dormitories ? { dormitoryInstances: dormitories.metrics } : {}),
       measured: false,
+    },
+    setTriangleLimit(limit: number) {
+      if (lods.some(lod => lod.near.length && !lod.far.length))
+        throw new Error("Budova v rozpočtu potřebuje základní render model.");
+      selectTriangleUpgrades(farTriangles, [], limit);
+      triangleLimit = limit;
+      lastBudgetView = undefined;
+      for (const lod of lods) setNear(lod, false);
     },
     /** Call each frame (internally inexpensive); hysteresis prevents facade popping. */
     update(
@@ -1507,20 +1547,34 @@ export function buildArchitectureReality(context: {
       quality: "low" | "medium" | "high" = "low",
     ) {
       const distance = renderBudget(quality).architectureDetailMetres;
+      if (triangleLimit !== undefined) {
+        const { x, z } = position;
+        if (lastBudgetView?.x === x && lastBudgetView.z === z && lastBudgetView.distance === distance) return;
+        const candidates = lods.flatMap(lod => {
+          if (!lod.near.length) return [];
+          const d = Math.hypot(x - lod.center.x, z - lod.center.z) - lod.radius;
+          return d < distance + (lod.active ? 9 : 0)
+            ? [{ id: lod.id, distance: d, additionalTriangles: lod.additionalTriangles }]
+            : [];
+        });
+        const { selected } = selectTriangleUpgrades(farTriangles, candidates, triangleLimit);
+        for (const lod of lods) setNear(lod, selected.has(lod.id));
+        lastBudgetView = { x, z, distance };
+        return;
+      }
       for (const lod of lods) {
         const d =
           Math.hypot(position.x - lod.center.x, position.z - lod.center.z) -
           lod.radius;
         const active = d < distance + (lod.active ? 9 : 0);
-        if (active === lod.active) continue;
-        lod.active = active;
-        for (const mesh of lod.near) mesh.setEnabled(active);
-        for (const mesh of lod.far) mesh.setEnabled(!active);
+        setNear(lod, active);
       }
     },
     dispose() {
       for (const lod of lods)
         for (const mesh of [...lod.near, ...lod.far]) mesh.dispose();
+      originalNumber?.dispose();
+      dormitories?.dispose();
       disposeEmptyWorldAssetRoots(assetRoots);
     },
   };

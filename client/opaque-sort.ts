@@ -82,6 +82,51 @@ function declaredPassMaterialId(subMesh: SubMesh, passId: number): number {
   return material?.uniqueId ?? -1;
 }
 
+/** Re-read every key, including pass overrides, on each dispatch. The
+ * permutation refers to input slots only, never to last frame's submeshes. */
+export function createOpaqueOrder(scene: Scene, sky: AbstractMesh) {
+  const engine = scene.getEngine();
+  const skyKeys: number[] = [], materials: number[] = [], owners: number[] = [];
+  const indices: number[] = [], starts: number[] = [], slots: number[] = [];
+  const input: SubMesh[] = [];
+  const compareSlots = (a: number, b: number) =>
+    skyKeys[a] - skyKeys[b] ||
+    materials[a] - materials[b] ||
+    owners[a] - owners[b] ||
+    indices[a] - indices[b] ||
+    starts[a] - starts[b] ||
+    a - b;
+  let valid = false;
+  return (queue: SubMesh[]) => {
+    const pass = engine.currentRenderPassId;
+    let changed = !valid || slots.length !== queue.length;
+    valid = false;
+    for (let i = 0; i < queue.length; ++i) {
+      const item = queue[i], foreground = item.getMesh() === sky ? 0 : 1;
+      const id = declaredPassMaterialId(item, pass);
+      const owner = item.getRenderingMesh().uniqueId;
+      const index = item.materialIndex, start = item.indexStart;
+      if (!changed && skyKeys[i] === foreground && materials[i] === id &&
+          owners[i] === owner && indices[i] === index && starts[i] === start) continue;
+      changed = true;
+      skyKeys[i] = foreground;
+      materials[i] = id;
+      owners[i] = owner;
+      indices[i] = index;
+      starts[i] = start;
+    }
+    if (changed) {
+      slots.length = queue.length;
+      for (let i = 0; i < slots.length; ++i) slots[i] = i;
+      slots.sort(compareSlots);
+    }
+    valid = true;
+    for (let i = 0; i < slots.length; ++i) input[i] = queue[i];
+    for (let i = 0; i < slots.length; ++i) queue[i] = input[slots[i]];
+    input.length = 0;
+  };
+}
+
 /** Group opaque draws by material after the sky. No distance scan,
  * LOD selection, readiness, world mutation, persistent cache or observers. */
 export function createSkyFirstMaterialComparator(
@@ -107,6 +152,7 @@ export function createSkyFirstMaterialComparator(
   // is specific to compatibility mode and must stay absent from native bundles.
   if (!engine.compatibilityMode) return terrain;
   const indexed = Object.assign(terrain, {
+    scsOrder: createOpaqueOrder(scene, sky),
     getIndexedRangeEnd: (sorted: readonly SubMesh[], first: number) =>
       staticOpaqueRangeEnd(scene, sorted, first),
   });

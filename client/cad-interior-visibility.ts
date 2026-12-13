@@ -4,15 +4,18 @@ import { SubMesh } from "@babylonjs/core/Meshes/subMesh";
 import type { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import { Matrix, Vector3 } from "@babylonjs/core/Maths/math.vector";
 import { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial";
+import { MultiMaterial } from "@babylonjs/core/Materials/multiMaterial";
 import type { Material } from "@babylonjs/core/Materials/material";
 import { VertexBuffer } from "@babylonjs/core/Buffers/buffer";
 import { cadSpaceAtLocalPosition, cadWorldToLocal, type CadBuildingSite, type CadPlacement, type CadPoint3 } from "../shared/cad-building-geometry";
 import type { CadDoorDefinition, CadDoorState } from "../shared/cad-doors";
+import { chunkStaticMesh } from "./static-submesh-chunks";
+import { cadFloorOf, type CadGeometryBudget } from "./cad-geometry-budget";
 
 /** Herní výřez vstupu, nikoli změna zaměřené budovy nebo kolize. */
 export const CAD_ENTRY_DEPTH = 4;
 export type CadEntryZone = {
-  id: string; center: CadPoint3; nx: number; nz: number; halfWidth: number; halfHeight: number;
+  id: string; floor?: string; center: CadPoint3; nx: number; nz: number; halfWidth: number; halfHeight: number;
 };
 export function cadInteriorAt(site: CadBuildingSite, point: CadPoint3) {
   const space = cadSpaceAtLocalPosition(site, point);
@@ -28,7 +31,7 @@ export function cadEntryZones(site: CadBuildingSite, doors: readonly CadDoorDefi
     const positive = side(1), negative = side(-1);
     if (positive === negative) return [];
     const sign = positive ? 1 : -1;
-    return [{ id: door.id, center, nx: nx * sign, nz: nz * sign,
+    return [{ id: door.id, floor: door.floor, center, nx: nx * sign, nz: nz * sign,
       halfWidth: door.collider.halfExtents.x + 1, halfHeight: door.collider.halfExtents.y + 0.5 }];
   });
 }
@@ -63,7 +66,20 @@ export function configureCadWindowGlass(material: Material) {
 }
 
 type EntryMesh = { mesh: Mesh; doorIds: string[]; triangles: number };
-type ManagedMesh = { mesh: AbstractMesh; enabled: boolean; triangles: number; entryIds?: string[] };
+type ManagedMesh = { mesh: AbstractMesh; enabled: boolean; triangles: number; entryIds?: string[]; floor?: string };
+
+const B6_INTERIOR_CELL_METRES = 12;
+
+function partitionInteriorMesh(mesh: Mesh) {
+  const { material } = mesh;
+  if (!material || material instanceof MultiMaterial || material.needAlphaBlendingForMesh(mesh) ||
+      mesh.hasInstances || mesh.hasThinInstances || mesh.skeleton || mesh.morphTargetManager ||
+      mesh.alwaysSelectAsActiveMesh || mesh.isUnIndexed || mesh.metadata?.cadPackedRange ||
+      mesh.subMeshes.length !== 1 || mesh.subMeshes[0].materialIndex !== 0 ||
+      mesh.geometry?.meshes.length !== 1 || mesh.getTotalIndices() < 300) return 0;
+  const chunks = chunkStaticMesh(mesh, B6_INTERIOR_CELL_METRES);
+  return chunks && chunks.ranges.length > 1 ? chunks.ranges.length : 0;
+}
 
 export function cadMeshRole(mesh: AbstractMesh, pivot?: TransformNode): string {
   for (let node: import("@babylonjs/core/node").Node | null = mesh; node && node !== pivot; node = node.parent) {
@@ -131,19 +147,30 @@ function splitEntryMesh(mesh: Mesh, pivot: TransformNode, zones: readonly CadEnt
 export function createCadInteriorVisibility(
   pivot: TransformNode, meshes: readonly AbstractMesh[], site: CadBuildingSite,
   placement: CadPlacement, zones: readonly CadEntryZone[], doorMeshes: readonly AbstractMesh[],
+  partitionB6Interior = false, budget?: CadGeometryBudget,
 ) {
   const managed: ManagedMesh[] = [], entries: EntryMesh[] = [];
+  const spatial = { chunkedMeshes: 0, ranges: 0 };
   try {
     for (const mesh of meshes) {
       if (!(mesh instanceof Mesh) || !cadMeshRole(mesh, pivot).startsWith("interior-")) continue;
-      managed.push({ mesh, enabled: mesh.isEnabled(false), triangles: mesh.getTotalIndices() / 3 });
-      entries.push(...splitEntryMesh(mesh, pivot, zones));
+      managed.push({ mesh, enabled: mesh.isEnabled(false), triangles: mesh.getTotalIndices() / 3,
+        floor: budget ? cadFloorOf(mesh) : undefined });
+      const portalSlices = splitEntryMesh(mesh, pivot, zones);
+      entries.push(...portalSlices);
+      // The portal slices own ranges in the original shared index buffer.
+      // Only independent interior meshes can be safely repartitioned.
+      if (partitionB6Interior && site.id === "b06" && !portalSlices.length) {
+        const ranges = partitionInteriorMesh(mesh);
+        spatial.chunkedMeshes += Number(ranges > 0);
+        spatial.ranges += ranges;
+      }
     }
     for (const mesh of doorMeshes) {
       const group: string = mesh.metadata.cadVisibilityGroup;
       if (group === "exterior") continue;
       managed.push({ mesh, enabled: mesh.isEnabled(false), triangles: mesh.getTotalIndices() / 3,
-        entryIds: group ? group.split("|") : [] });
+        floor: mesh.metadata.floorId, entryIds: group ? group.split("|") : [] });
     }
   } catch (error) {
     for (const entry of entries) entry.mesh.dispose(false, false);
@@ -152,14 +179,20 @@ export function createCadInteriorVisibility(
   const open = new Set<string>();
   const stats = { buildingId: site.id, inside: false, portals: zones.length,
     interiorMeshes: managed.length, interiorTriangles: managed.reduce((sum, m) => sum + m.triangles, 0),
-    enabledMeshes: 0, enabledPotentialTriangles: 0, entryMeshes: entries.length };
+    enabledMeshes: 0, enabledPotentialTriangles: 0, entryMeshes: entries.length,
+    ...(partitionB6Interior && site.id === "b06" ? { spatial } : {}),
+  };
   let disposed = false, dirty = true;
+  let currentFloor: string | undefined;
   const apply = (inside: boolean) => {
     if (!dirty && stats.inside === inside) return;
     dirty = false; stats.inside = inside;
     stats.enabledMeshes = 0; stats.enabledPotentialTriangles = 0;
+    budget?.select(currentFloor, zones, open);
     for (const item of managed) {
-      const enabled = item.enabled && (inside || !!item.entryIds?.some(id => open.has(id)));
+      const onFloor = inside && (!budget || !item.floor || item.floor === currentFloor);
+      const landingDoor = item.mesh.metadata?.cadDoorBatch && item.floor && budget?.landings.has(item.floor);
+      const enabled = item.enabled && (onFloor || !!landingDoor || !!item.entryIds?.some(id => open.has(id)));
       item.mesh.setEnabled(enabled);
       if (enabled) { stats.enabledMeshes++; stats.enabledPotentialTriangles += item.triangles; }
     }
@@ -173,7 +206,13 @@ export function createCadInteriorVisibility(
   return {
     stats,
     update(camera: CadPoint3) {
-      if (!disposed) apply(!!cadInteriorAt(site, cadWorldToLocal(camera, placement)));
+      if (disposed) return;
+      const space = cadInteriorAt(site, cadWorldToLocal(camera, placement));
+      if (budget && currentFloor !== space?.floor) {
+        currentFloor = space?.floor;
+        dirty = true;
+      }
+      apply(!!space);
     },
     setDoorStates(states: readonly Pick<CadDoorState, "id" | "open">[]) {
       if (disposed) return;

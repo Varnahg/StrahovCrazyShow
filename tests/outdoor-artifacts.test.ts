@@ -146,6 +146,67 @@ test("the two mapped picnic tables retain exact source anchors with one tabletop
   }
 });
 
+test("bench and picnic tabletop grooves keep their original top geometry in the near detail", () => {
+  const furniture = plan.artifacts.filter(
+    (artifact) => artifact.kind === "bench" || artifact.kind === "picnic-table",
+  );
+  assert.equal(furniture.length, 145);
+  for (const artifact of furniture) {
+    const bench = artifact.kind === "bench";
+    const colliders = plan.colliders.filter((box) => box.artifactId === artifact.id);
+    const deck = colliders.find((box) => box.d === (bench ? 0.48 : 0.76));
+    assert.ok(deck, artifact.id);
+    assert.ok(colliders.every((box) => box.h > 0.002));
+    const detail = plan.parts.find(
+      (part) => part.artifactId === artifact.id &&
+        part.material === "outdoor-dark-metal" && part.lod === "near",
+    );
+    assert.ok(detail, artifact.id);
+    const positions: number[] = [];
+    const normals: number[] = [];
+    const uvs: number[] = [];
+    const indices: number[] = [];
+    const base = groundHeight(artifact.x, artifact.z);
+    const c = Math.cos(artifact.yaw);
+    const s = Math.sin(artifact.yaw);
+    for (const z of bench ? [-0.12, 0, 0.12] : [-0.19, 0, 0.19]) {
+      const box = {
+        artifactId: artifact.id,
+        x: artifact.x + z * s,
+        y: base + (bench ? 0.511 : 0.821),
+        z: artifact.z + z * c,
+        w: deck.w - 0.04,
+        h: 0.002,
+        d: bench ? 0.013 : 0.012,
+        yaw: artifact.yaw,
+      };
+      const legacy: OutdoorArtifactPart[] = [];
+      appendOutdoorArtifactBox(legacy, [], box, "outdoor-dark-metal", false, "near");
+      const topVertices = Array.from(
+        { length: legacy[0].positions.length / 3 },
+        (_, i) => i,
+      ).filter((i) => legacy[0].normals[i * 3 + 1] === 1);
+      assert.equal(topVertices.length, 4);
+      const offset = positions.length / 3;
+      for (const i of topVertices) {
+        positions.push(...legacy[0].positions.slice(i * 3, i * 3 + 3));
+        normals.push(...legacy[0].normals.slice(i * 3, i * 3 + 3));
+        uvs.push(...legacy[0].uvs.slice(i * 2, i * 2 + 2));
+      }
+      indices.push(
+        ...legacy[0].indices
+          .filter((index) => topVertices.includes(index))
+          .map((index) => offset + topVertices.indexOf(index)),
+      );
+    }
+    assert.equal(detail.indices.length / 3, 6);
+    assert.deepEqual(detail.positions, positions, artifact.id);
+    assert.deepEqual(detail.normals, normals, artifact.id);
+    assert.deepEqual(detail.indices, indices, artifact.id);
+    assert.deepEqual(detail.uvs, uvs, artifact.id);
+  }
+});
+
 test("unidentified artworks, memorials, water fixtures and flags remain explicit research candidates with no fabricated geometry", () => {
   assert.equal(raw.deferredCandidates.length, 16);
   const ids = new Set(plan.artifacts.map((artifact) => artifact.id));

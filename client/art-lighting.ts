@@ -18,6 +18,7 @@ import type { HemisphericLight } from "@babylonjs/core/Lights/hemisphericLight";
 import type { PointLight } from "@babylonjs/core/Lights/pointLight";
 import type { Mesh } from "@babylonjs/core/Meshes/mesh";
 import { DriveStreetLightSlot } from "./drive-street-light-slot";
+import { framePriority } from "./frame-priority";
 import {
   createSkyFirstMaterialComparator,
   createSkyFirstOpaqueComparator,
@@ -273,7 +274,7 @@ function initialize(context: ArtLightingContext, input: ArtLightingInput) {
     input.atmosphere ?? createAtmosphereSky(context.scene, context.quality);
   const box = MeshBuilder.CreateBox(
     "atmosphere backdrop",
-    { size: 500 },
+    { size: framePriority(context.scene) ? 32 : 500 },
     context.scene,
   );
   box.material = sky.material;
@@ -479,7 +480,7 @@ export function applyArtLighting(
   const extraSlots = Number.isFinite(input.extraPracticalLightSlots)
     ? Math.max(0, Math.min(4, Math.ceil(input.extraPracticalLightSlots!)))
     : 0;
-  const streetCapacity = Math.min(
+  const streetCapacity = framePriority(context.scene) ? 0 : Math.min(
     context.quality === "low" ? 1 : 2,
     Math.max(
       0,

@@ -10,6 +10,7 @@ import { Color3 } from "@babylonjs/core/Maths/math.color";
 import { VertexBuffer } from "@babylonjs/core/Buffers/buffer";
 import { groundHeight, drapeTriangles } from "../shared/terrain";
 import { STREET_SURFACE_Y } from "../shared/streets";
+import { compactStreetQuad, partitionStreetDetails } from "./compact-street-details";
 import {
   buildRoadDetailPlan,
   type RoadPaint,
@@ -45,7 +46,7 @@ function signFace(scene: Scene, key: string, kind: RoadSign["kind"]) {
   return mesh;
 }
 
-export function roadPaintVertexData(rows: RoadPaint[]) {
+export function roadPaintVertexData(rows: RoadPaint[], compactGround = false) {
   const positions: number[] = [],
     normals: number[] = [],
     indices: number[] = [],
@@ -73,7 +74,8 @@ export function roadPaintVertexData(rows: RoadPaint[]) {
         z = data.positions[i + 2] - a[1];
       uvs.push((x * wx + z * wz) / wl, (x * vx + z * vz) / vl);
     }
-    for (const index of data.indices) indices.push(index + offset);
+    const triangles = compactGround ? compactStreetQuad(data) : data.indices;
+    for (const index of triangles) indices.push(index + offset);
   }
   return { positions, normals, indices, uvs };
 }
@@ -206,11 +208,11 @@ function drawSign(c: CanvasRenderingContext2D, sign: RoadSign) {
 }
 /** Separate sign roots and shared source geometries. Ground glyphs are authored
  * symbols; no aerial photo or Street View pixels are used as game textures. */
-export function buildRoadDetails(scene: Scene) {
+export function buildRoadDetails(scene: Scene, compactGround = false) {
   const plan = buildRoadDetailPlan(),
     meshes: Mesh[] = [];
   for (const kind of ["line", "bicycle", "bus"] as const) {
-    const data = roadPaintVertexData(plan.paint.filter((p) => p.kind === kind));
+    const data = roadPaintVertexData(plan.paint.filter((p) => p.kind === kind), compactGround);
     if (!data.indices.length) continue;
     const mesh = new Mesh("mapped-road-paint:" + kind, scene),
       vd = new VertexData();
@@ -242,6 +244,7 @@ export function buildRoadDetails(scene: Scene) {
       dimensions: "interpreted-not-surveyed",
     };
     mesh.freezeWorldMatrix();
+    if (compactGround && kind === "line") partitionStreetDetails(mesh, true);
     meshes.push(mesh);
   }
   const poleMat = material(scene, "traffic sign galvanized pole", "#8f989b");
@@ -254,7 +257,7 @@ export function buildRoadDetails(scene: Scene) {
     {
       height: SIGN_GEOMETRY.poleHeight,
       diameter: SIGN_GEOMETRY.poleDiameter,
-      tessellation: 10,
+      tessellation: compactGround ? 8 : 10,
     },
     scene,
   );

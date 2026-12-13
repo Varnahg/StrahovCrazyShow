@@ -2,6 +2,7 @@ import type { Scene } from "@babylonjs/core/scene";
 import type { Camera } from "@babylonjs/core/Cameras/camera";
 import type { Observable } from "@babylonjs/core/Misc/observable";
 import { Vector3 } from "@babylonjs/core/Maths/math.vector";
+import { SceneTriangleMeasurement } from "./scene-triangle-measurement";
 
 /** Constant-cost counters. Index submissions include occluded/alpha-discarded
  * geometry and omit non-indexed draws. Full-scene inventory remains on demand. */
@@ -13,9 +14,12 @@ export class SceneFrameMetrics {
   private mainPasses = 0;
   private start?: { indices: number; calls: number };
   private valid = true;
+  private readonly colorTriangles?: SceneTriangleMeasurement;
+  private colorFrameOpen = false;
 
   constructor(private readonly scene: Scene, private readonly camera: Camera,
-    private readonly drawCalls: { current: number }) {
+    private readonly drawCalls: { current: number }, measureColorTriangles = false) {
+    if (measureColorTriangles) this.colorTriangles = new SceneTriangleMeasurement(scene);
     this.observe(scene.onBeforeRenderObservable, () => {
       this.mainIndices = this.mainDrawCalls = this.mainPasses = 0;
       this.start = undefined;
@@ -24,6 +28,8 @@ export class SceneFrameMetrics {
     this.observe(scene.onBeforeDrawPhaseObservable, () => {
       if (scene.activeCamera !== camera) return;
       this.start = { indices: scene.getActiveIndices(), calls: drawCalls.current };
+      if (this.colorFrameOpen && scene.getEngine().currentRenderPassId === camera.renderPassId)
+        this.colorTriangles?.beginPass(camera.renderPassId);
     });
     this.observe(scene.onAfterDrawPhaseObservable, () => {
       if (!this.start) return;
@@ -34,6 +40,7 @@ export class SceneFrameMetrics {
       this.mainDrawCalls += calls;
       this.mainPasses++;
       this.start = undefined;
+      this.colorTriangles?.endPass();
     });
     this.observe(scene.onDisposeObservable, () => this.dispose());
   }
@@ -41,6 +48,24 @@ export class SceneFrameMetrics {
   private observe<T>(observable: Observable<T>, callback: () => void) {
     const observer = observable.add(callback);
     this.detach.push(() => { observable.remove(observer); });
+  }
+
+  startColorFrame() {
+    if (!this.colorTriangles) return;
+    this.finishColorFrame();
+    this.colorTriangles.reset();
+    this.colorFrameOpen = true;
+  }
+
+  finishColorFrame(completed = false) {
+    if (!this.colorFrameOpen) return;
+    this.colorFrameOpen = false;
+    if (completed) this.colorTriangles?.completeFrame();
+    else this.colorTriangles?.abortFrame();
+  }
+
+  mainTriangleReadout() {
+    return this.colorFrameOpen ? undefined : this.colorTriangles?.readout();
   }
 
   snapshot(frameId: number, renderCompletedAtMs: number) {
@@ -68,11 +93,13 @@ export class SceneFrameMetrics {
         drawCallsMainCamera: this.mainDrawCalls,
         drawCallsAllPasses: this.drawCalls.current,
         registeredMeshes: this.scene.meshes.length,
+        ...(this.colorTriangles ? { colorSubmission: this.colorTriangles.snapshot() } : {}),
       },
     };
   }
 
   dispose() {
+    this.finishColorFrame();
     for (const detach of this.detach.splice(0)) detach();
   }
 }

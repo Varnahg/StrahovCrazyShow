@@ -30,7 +30,7 @@ function descriptor(id: string): TreeLitterSource {
     family: source.reconstruction!.appearance === "conifer" ? "evergreen-conifer" : source.reconstruction!.appearance === "bare" ? "reference-bare" : "deciduous-broadleaf" };
 }
 const source = descriptor("ipr-crown-014");
-function fixture(t: TestContext, twig = true) {
+function fixture(t: TestContext, twig = true, compact = false) {
   const engine = new NullEngine({ renderWidth: 1280, renderHeight: 720, textureSize: 1, deterministicLockstep: false, lockstepMaxSteps: 4 });
   (engine as any)._webGLVersion = 2; (engine as any)._shaderPlatformName = "WEBGL2"; engine.getCaps().standardDerivatives = true;
   const scene = new Scene(engine); scene.useRightHandedSystem = true;
@@ -48,7 +48,7 @@ function fixture(t: TestContext, twig = true) {
   };
   const leafMaterial = material("leaf"), twigMaterial = twig ? material("twig") : undefined;
   const load = t.mock.method(engine, "createTexture");
-  const litter = new TreeLitter(scene, { leafMaterial, twigMaterial });
+  const litter = new TreeLitter(scene, { leafMaterial, twigMaterial }, compact);
   let time = 0;
   const player = { x: source.x, y: groundHeight(source.x, source.z), z: source.z };
   const update = (quality = "medium", season = winter, increment = .25) => {
@@ -65,6 +65,47 @@ function fixture(t: TestContext, twig = true) {
   return { engine, scene, camera, maps, leafMaterial, twigMaterial, litter, player, update, warm, load, disposedMaps: () => disposedMaps };
 }
 const patches = (f: ReturnType<typeof fixture>) => f.scene.meshes.filter(m => m.metadata?.treeLitter && !m.metadata.litterPreparation);
+
+test("compact litter keeps source corners and restores the original centre over terrain breaks", t => {
+  const source = descriptor("ipr-crown-041");
+  const original = fixture(t), compact = fixture(t, true, true);
+  for (const f of [original, compact]) {
+    f.player.x = source.x;
+    f.player.z = source.z;
+    f.camera.position.set(source.x, groundHeight(source.x, source.z) + 1.7, source.z);
+    f.litter.setTrees([source]);
+    f.warm("high");
+  }
+  const before = patches(original)[0], after = patches(compact)[0];
+  assert.equal(after.metadata.componentCount, 192);
+  assert.equal(before.getTotalIndices() / 3, 768);
+  assert.equal(after.getTotalIndices() / 3, 402);
+  assert.equal(original.litter.stats.activeItems, compact.litter.stats.activeItems);
+  const old = before.getVerticesData(VertexBuffer.PositionKind)!;
+  const positions = after.getVerticesData(VertexBuffer.PositionKind)!;
+  const indices = after.getIndices()!;
+  let vertex = 0, index = 0, retained = 0;
+  for (let item = 0; item < 192; item++) {
+    const center = old[item * 15 + 13];
+    for (let i = 0; i < 12; i++) assert.equal(positions[vertex * 3 + i], old[item * 15 + i]);
+    if (indices[index] === vertex + 4) {
+      assert.equal(positions[vertex * 3 + 13], center);
+      vertex += 5;
+      index += 12;
+      retained++;
+    } else {
+      const start = indices[index];
+      assert.ok(start === vertex || start === vertex + 1);
+      const height = (positions[start * 3 + 1] + positions[(start + 2) * 3 + 1]) / 2;
+      assert.ok(Math.abs(height - center) <= .00051);
+      vertex += 4;
+      index += 6;
+    }
+  }
+  assert.equal(retained, 9);
+  assert.equal(index, indices.length);
+  assert.equal(vertex * 3, positions.length);
+});
 
 test("actual source crown scatter is deterministic, terrain draped, hard-excluded and uses direct top-left UV", t => {
   const a = fixture(t), b = fixture(t); a.litter.setTrees([source]); b.litter.setTrees([source]); a.warm(); b.warm();
