@@ -35,7 +35,7 @@ ENV NODE_OPTIONS=--max-old-space-size=3072
 # The frozen install/cache key above already verifies manifests and patches.
 # COPY may refresh identical input mtimes; do not let pnpm 11 reinstall them.
 RUN --mount=type=bind,source=public,target=/app/public \
-    VITE_MULTIPLAYER_URL=/ STRAHOV_DOCKER_COPY_PUBLIC=0 pnpm --config.verify-deps-before-run=false run build
+    VITE_MULTIPLAYER_URL=/ STRAHOV_DOCKER_COPY_PUBLIC=0 STRAHOV_RELEASE_WEBGPU=1 pnpm --config.verify-deps-before-run=false run build
 
 FROM node:24-bookworm-slim AS runtime
 LABEL cz.reomnik.strahov.multiplayer-auth=google-v1

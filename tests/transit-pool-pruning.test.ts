@@ -4,8 +4,12 @@ import { readFileSync } from "node:fs";
 import { Script } from "node:vm";
 import ts from "typescript";
 import { NullEngine } from "@babylonjs/core/Engines/nullEngine";
+import type { ICanvas, ICanvasRenderingContext } from "@babylonjs/core/Engines/ICanvas";
 import { Scene } from "@babylonjs/core/scene";
 import { AssetContainer } from "@babylonjs/core/assetContainer";
+import { LoadAssetContainerAsync } from "@babylonjs/core/Loading/sceneLoader";
+import { HemisphericLight } from "@babylonjs/core/Lights/hemisphericLight";
+import type { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial";
 import { FreeCamera } from "@babylonjs/core/Cameras/freeCamera";
 import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import { Mesh } from "@babylonjs/core/Meshes/mesh";
@@ -41,6 +45,9 @@ import type {
 } from "../client/transit-renderer";
 import busManifest from "../shared/data/assets/transit-manifest.json";
 import carManifest from "../shared/data/assets/vehicles-manifest.json";
+import { createBudgetBus } from "../client/transit-bus-geometry";
+import { acquireCarPack, CAR_PACK_MANIFEST } from "../client/car-pack";
+import { SceneFrameMetrics } from "../client/scene-frame-metrics";
 
 // Execute the entire current production class, including field initialization,
 // constructor, both loader guards and teardown. Only feed and asset IO are replaced.
@@ -69,11 +76,17 @@ const makeRenderer = new Script(`(function(env) {
     StandardMaterial, DynamicTexture, Texture, Color3, Quaternion,
     groundRotation, groundHeight, b6EntranceHeight, commonEntranceHeight, passengerSupportHeight,
     sampleTransit, AvatarPrimitivePool, createAvatarRig, AvatarAnimator,
-    AvatarLodController, acquireCarPack, CAR_PACK_MANIFEST, busManifest } = env;
+    AvatarLodController, acquireCarPack, CAR_PACK_MANIFEST, busManifest, createBudgetBus } = env;
   const exports = {};
   ${compiled}
   return exports.TransitRenderer;
 })`).runInThisContext();
+
+const rendererModules = {
+  TransformNode, Mesh, MeshBuilder, StandardMaterial, DynamicTexture, Texture, Color3, Quaternion,
+  groundRotation, groundHeight, b6EntranceHeight, commonEntranceHeight, passengerSupportHeight,
+  AvatarPrimitivePool, createAvatarRig, AvatarAnimator, AvatarLodController, busManifest, createBudgetBus,
+};
 
 type PassengerVisual = {
   rig: ReturnType<typeof createAvatarRig>;
@@ -141,24 +154,7 @@ function fixture(t: TestContext, holdAssets = false) {
   const carReady = deferred<typeof car>();
   let busIndex = 0;
   const Renderer = makeRenderer({
-    TransformNode,
-    Mesh,
-    MeshBuilder,
-    StandardMaterial,
-    DynamicTexture,
-    Texture,
-    Color3,
-    Quaternion,
-    groundRotation,
-    groundHeight,
-    b6EntranceHeight,
-    commonEntranceHeight,
-    passengerSupportHeight,
-    AvatarPrimitivePool,
-    createAvatarRig,
-    AvatarAnimator,
-    AvatarLodController,
-    busManifest,
+    ...rendererModules,
     CAR_PACK_MANIFEST: carManifest,
     sampleTransit() {
       samples++;
@@ -560,3 +556,149 @@ test("actual NPC renderer stands on native B6 landing instead of legacy entrance
   f.update({player: p.position});
   assert.ok(Math.abs(f.npc(p.id).rig.root.position.y - 2.1962777093118495) < 1e-5);
 });
+
+class FleetEngine extends NullEngine {
+  readonly labels: string[] = [];
+  override createCanvas(width: number, height: number): ICanvas {
+    // Only the two drawing operations used by the production destination sign.
+    const context: Partial<ICanvasRenderingContext> = {
+      fillRect() {},
+      fillText: text => { this.labels.push(text); },
+    };
+    return { width, height, getContext: () => context as ICanvasRenderingContext, toDataURL: () => "" };
+  }
+  override unbindInstanceAttributes() {}
+}
+
+for (const budget of [false, true]) {
+  test(`moving fleet preserves all displays and controls, triangleBudget=${budget}`, async () => {
+    const engine = new FleetEngine(), scene = new Scene(engine);
+    engine.getCaps().instancedArrays = true;
+    scene.useRightHandedSystem = true;
+    scene.useDelayedTextureLoading = true;
+    scene.texturesEnabled = false;
+    const camera = new FreeCamera("fleet", new Vector3(0, 60, -100), scene);
+    camera.setTarget(Vector3.Zero());
+    scene.activeCamera = camera;
+    new HemisphericLight("daylight", Vector3.Up(), scene);
+    const metrics = new SceneFrameMetrics(scene, camera, { current: 0 }, true);
+    const assetSources = Object.fromEntries(CAR_PACK_MANIFEST.lods.map(lod =>
+      [lod.level, new Uint8Array(readFileSync("public" + lod.url))]));
+    const owner = await acquireCarPack(scene, { assetSources });
+    const now = Date.UTC(2026, 9, 20);
+    const frame: TransitFrame = {
+      status: transitStatus(now), passengers: [],
+      buses: Array.from({ length: 8 }, (_, index) => ({
+        id: "route" + index, sourceTripId: "trip" + index, direction: 0,
+        route: index % 2 ? "143" : "149", headsign: "Stadion Strahov",
+        position: { x: index * 6 - 21, y: 1, z: 0 }, yaw: 0, speed: 3, doorsOpen: false,
+      })),
+      traffic: [-1, 1].map(side => ({
+        id: "car" + side, position: { x: 3 * side, y: 1, z: -13 }, yaw: 0, speed: 2,
+      })),
+    };
+    const requests: string[] = [];
+    const Renderer = makeRenderer({
+      ...rendererModules, CAR_PACK_MANIFEST, acquireCarPack,
+      sampleTransit: () => frame,
+      LoadAssetContainerAsync(url: string) {
+        requests.push(url);
+        const bytes = new Uint8Array(readFileSync("public" + url));
+        return LoadAssetContainerAsync(bytes, scene, { pluginExtension: ".glb" });
+      },
+    }) as typeof TransitRenderer;
+    const renderer = new Renderer(scene, groundHeight, budget);
+    const update = (x = 0) => renderer.update({
+      now, dt: 1 / 20, quality: "high", player: { x, y: 1, z: 0 },
+    });
+    try {
+      await renderer.ready;
+      assert.equal(renderer.error, undefined);
+      assert.deepEqual(requests, budget ? [] : [busManifest.model, busManifest.lowModel]);
+      owner.pack.updateLighting(1);
+      update();
+      assert.deepEqual(renderer.counts, { buses: 8, passengers: 0, cars: 2 });
+      assert.deepEqual(new Set(engine.labels), new Set(["143", "149", "STADION STRAHOV"]));
+      const state = renderer as unknown as RendererState;
+      for (const mesh of state.busSources) {
+        assert.equal(mesh.metadata.assetId, "strahov-city-bus");
+        assert.equal(mesh.metadata.lod, budget ? "budget" : "near");
+        assert.equal(mesh.instances.length, 8);
+      }
+      for (const mesh of state.busLowSources) {
+        assert.equal(mesh.metadata.assetId, "strahov-city-bus");
+        assert.equal(mesh.metadata.lod, "far");
+      }
+      const firstBus = scene.getTransformNodeByName("ambient bus route0")!;
+      const wheels = firstBus.getChildTransformNodes(true).filter(m => m.name.startsWith("Wheel"));
+      assert.equal(wheels.length, 4);
+      const doors = firstBus.getChildMeshes().filter(mesh => mesh.name.includes(":Door"));
+      assert.equal(doors.length, 4);
+      assert.ok(doors.every(door => door.position.z === 0 && door.position.x === 0));
+      const firstCar = scene.getTransformNodeByName("vehicle:ambient-car:car-1")!;
+      const carWheels = firstCar.getChildTransformNodes(true).filter(m => m.metadata?.kind === "vehicle-wheel");
+      assert.equal(carWheels.length, 4);
+      const carParts = firstCar.getChildMeshes().filter(m => m.metadata?.kind === "vehicle-part");
+      assert.ok(carParts.every(m => m instanceof InstancedMesh &&
+        m.sourceMesh.metadata.lod === (budget ? "budget" : "near")));
+      const lenses = carParts.filter(m => m.material?.metadata?.vehicleLensRole);
+      assert.equal(lenses.length, 2);
+      assert.ok(lenses.every(m => (m.material as PBRMaterial).emissiveColor.r > 0));
+      frame.buses[0].position.z += 0.6;
+      frame.buses[0].doorsOpen = true;
+      frame.traffic[0].position.z += 0.6;
+      frame.traffic[0].yaw += 0.05;
+      update();
+      assert.ok(doors.every(door => door.position.z > 0 && door.position.x === -0.12));
+      assert.ok(wheels.every(wheel => Math.abs(wheel.rotation.x - 0.6 / 0.48) < 1e-6));
+      assert.ok(carWheels.every(wheel => Math.abs(wheel.rotationQuaternion!.x) > 0.1));
+      assert.ok(Math.abs(carWheels[0].rotationQuaternion!.y) > 0.01);
+      assert.ok(Math.abs(carWheels[2].rotationQuaternion!.y) < 1e-6);
+      for (const x of [0, 200]) {
+        update(x);
+        const lod = budget ? "budget" : x === 0 ? "near" : "far";
+        const displays = scene.meshes.filter(m => m.name.startsWith("route display"));
+        assert.equal(displays.length, 24);
+        assert.ok(displays.every(m => m.metadata.assetId === "strahov-city-bus" && m.metadata.lod === lod));
+        const perBus = (budget ? 1192 : x === 0 ? busManifest.triangles : busManifest.lowTriangles) + 6;
+        const render = () => {
+          metrics.startColorFrame();
+          scene.render();
+          metrics.finishColorFrame(true);
+          return metrics.snapshot(0, 0).geometry.colorSubmission!;
+        };
+        let submission = render();
+        for (let i = 0; i < 10; i++) {
+          if (submission.models.some(row => row.model === "strahov-city-bus" && row.triangles === 8 * perBus) &&
+            submission.models.some(row => row.model === CAR_PACK_MANIFEST.assetId)) break;
+          await new Promise<void>(resolve => setImmediate(resolve));
+          submission = render();
+        }
+        const busRow = submission.models.find(row => row.model === "strahov-city-bus");
+        assert.equal(busRow?.lod, lod);
+        assert.equal(busRow?.triangles, 8 * perBus);
+        if (budget) {
+          assert.equal(scene.getTransformNodeByName(firstBus.name), firstBus);
+          assert.equal(submission.triangles, 8 * perBus + 2 * 1126);
+          assert.ok(submission.models.every(row => row.lod === "budget"));
+        }
+        console.log("Transit colour submissions", { lod, buses: busRow?.triangles, total: submission.triangles });
+      }
+      frame.buses.length = frame.traffic.length = 0;
+      update();
+      assert.equal(scene.meshes.filter(m => m.name.startsWith("route display")).length, 0);
+      assert.ok(firstBus.isDisposed() && firstCar.isDisposed());
+    } finally {
+      metrics.dispose();
+      renderer.dispose();
+      owner.release();
+      assert.equal(scene.meshes.length, 0);
+      assert.equal(scene.geometries.length, 0);
+      assert.equal(scene.transformNodes.length, 0);
+      assert.equal(scene.materials.length, 0);
+      assert.equal(scene.multiMaterials.length, 0);
+      scene.dispose();
+      engine.dispose();
+    }
+  });
+}

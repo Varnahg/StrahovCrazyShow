@@ -1,5 +1,6 @@
 import { Material } from "@babylonjs/core/Materials/material.js";
 import { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial.js";
+import { StandardMaterial as BuildingMaterial } from "@babylonjs/core/Materials/standardMaterial.js";
 import { ShaderLanguage } from "@babylonjs/core/Materials/shaderLanguage.js";
 import { Geometry } from "@babylonjs/core/Meshes/geometry.js";
 import { Mesh } from "@babylonjs/core/Meshes/mesh.js";
@@ -178,6 +179,14 @@ function unchangedWorld(part) {
 }
 function eligible(part, head, effect, pass) {
   const m=part.source, ref=head.source, sub=part.sub;
+  if (part.family === "district") {
+    const info = m._internalMeshDataInfo;
+    if (m.useVertexColors !== ref.useVertexColors || m.hasVertexAlpha !== ref.hasVertexAlpha ||
+        info._onBeforeRenderObservable?.hasObservers() || info._onBeforeBindObservable?.hasObservers() ||
+        info._onBeforeDrawObservable?.hasObservers() || info._onAfterRenderObservable?.hasObservers() ||
+        info._onBetweenPassObservable?.hasObservers() || Object.hasOwn(m,"render") ||
+        Object.hasOwn(m,"_draw")) return false;
+  }
   return !m.isDisposed() && m.geometry===part.geometry && m.subMeshes.length===1 && m.subMeshes[0]===sub &&
     sub.getMesh()===m && sub.getRenderingMesh()===m && sub.indexStart===part.packedStart && sub.indexCount===part.count &&
     sub.verticesStart===part.baseVertex && sub.verticesCount===part.vertexCount && sub.materialIndex===0 &&
@@ -272,13 +281,23 @@ export function packedRangeSelectors(scene, comparator, state = stateFor(scene),
       engine.isWebGPU && engine.compatibilityMode && !engine.snapshotRendering &&
       !scene._activeMeshesFrozenButKeepClipping && !scene.forceWireframe && !scene.forcePointsCloud;
   }
+  function supportedMaterial(head, material, effect) {
+    // SurfacePack converts some palette entries into PBR after world creation.
+    // A native Standard entry is eligible only with its original material.
+    if (head?.family === "district" && material && material === head.paletteMaterial &&
+        Object.getPrototypeOf(material) === BuildingMaterial.prototype)
+      return effect && !material.useVertexPulling;
+    if (!effect || !(material instanceof PBRMaterial) || material.useVertexPulling ||
+        material.separateCullingPass) return false;
+    return true;
+  }
   function select(sorted, first) {
     const sub = sorted[first], geometry = sub[mark];
     if (!geometry) return ground?.(sorted, first) ?? first;
     if (sorted[first + 1]?.[mark] !== geometry || !mainCamera()) return first;
     const pass = engine.currentRenderPassId, head = state.sources.get(sub.getRenderingMesh());
     const material = head?.source.material, effect = hotEffect(sub, pass);
-    if (!effect || !(material instanceof PBRMaterial) || material.useVertexPulling ||
+    if (!supportedMaterial(head,material,effect) ||
         material.fillMode !== Material.TriangleFillMode || material.separateCullingPass || material.needDepthPrePass ||
         Object.hasOwn(material, "isReadyForSubMesh") || !eligible(head, head, effect, pass)) return first;
     let last = first, end = sub.indexStart + sub.indexCount;

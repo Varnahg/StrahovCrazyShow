@@ -443,6 +443,16 @@ try {
   evidence.checks.push(
     "another player's respawn retains the different driver and displaced shared car",
   );
+  // B just respawned at the exact origin. The next assertion requires a
+  // *free* spawn: two live capsules must no longer be allowed to overlap.
+  await moveUntil(
+    b,
+    { x: 1, z: 0, yaw: 0, jump: false, vehicle: false },
+    () => b.authority!.state.position.x > SPAWN.x + 1.2,
+    "observer walks clear of the shared recovery origin",
+  );
+  await b.inputs.settle();
+  assert.ok(b.authority!.state.position.x > SPAWN.x + 1.2);
   // Restore the isolated test world's canonical car for the next integration.
   await respawn(a, b, 0, true);
 } catch (error) {

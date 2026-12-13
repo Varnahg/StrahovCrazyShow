@@ -12,6 +12,7 @@ import {
   neutralTimelineInput,
 } from "../shared/input-timeline";
 import type { Input } from "../shared/types";
+import type { PlannerSample } from "./network-planner";
 
 const STEP_MS = 1000 / INPUT_TIMELINE_HZ;
 export const MAX_TIMELINE_REPLAY_TICKS = 32;
@@ -61,6 +62,13 @@ export type TimelineAdvance =
 /** Bounded command-time planner. The integration owns actor restore/capture and
  * applies each returned replay step exactly once after restoring authority.state. */
 export class NetworkTimeline {
+  /** Installed only by an isolated socket. An observer cannot submit an input. */
+  observePlan?: (sample: PlannerSample) => void;
+
+  plannerState() {
+    const {observePlan: _observer, ...state} = this;
+    return state;
+  }
   private anchor: TimelineAuthority | null = null;
   private receivedAt = 0;
   private predictedSeq = 0;
@@ -97,6 +105,7 @@ export class NetworkTimeline {
       this.resetRttSelection();
       this.rawRttMs = rttMs;
       this.applyRtt(rttMs);
+      this.observePlan?.({kind:"rtt",value:rttMs});
       return true;
     }
     this.expirePendingRtt(measuredAt);
@@ -124,12 +133,14 @@ export class NetworkTimeline {
       this.supportedRttMeasuredAt = null;
       this.applyRtt(rttMs);
     }
+    this.observePlan?.({kind:"rtt",value:rttMs,at:measuredAt});
     return true;
   }
 
   /** Connection-scoped confidence only: preserve command frontiers and clock.
    * A pending high sample becomes conservative evidence when its owner leaves. */
   resetRttSelection(): void {
+    this.observePlan?.({kind:"reset"});
     if (this.pendingRtt) this.applyRtt(this.pendingRtt.rttMs);
     this.pendingRtt = null;
     this.rttMeasuredAt = null;
@@ -230,10 +241,24 @@ export class NetworkTimeline {
       // input: another mode change before its deadline may make it valid again.
       replay.push({ ...step, time: this.stepTime(seq) });
     }
-    return { accepted: true, epochChanged, rebase, replay };
+    const acceptance = { accepted: true as const, epochChanged, rebase, replay };
+    this.observePlan?.({kind:"authority",authority:this.anchor,at:receivedAt,mode:this.mode,result:acceptance});
+    return acceptance;
   }
 
   advance(
+    now: number,
+    inputForStep: (seq: number) => Input,
+    applyStep: (step: PredictedTimelineStep) => void,
+  ): TimelineAdvance {
+    if (!this.observePlan) return this.advanceClock(now,inputForStep,applyStep);
+    const steps: PredictedTimelineStep[] = [];
+    const result = this.advanceClock(now,inputForStep,step=>{steps.push(step);applyStep(step);});
+    this.observePlan?.({kind:"advance",at:now,result,steps});
+    return result;
+  }
+
+  private advanceClock(
     now: number,
     inputForStep: (seq: number) => Input,
     applyStep: (step: PredictedTimelineStep) => void,
@@ -299,6 +324,7 @@ export class NetworkTimeline {
   /** A known unsent/dropped command keeps its tick but becomes a neutral filler
    * on the next authority replay. No sequence is compressed or reused. */
   forgetInput(seq: number): void {
+    this.observePlan?.({kind:"forget",seq});
     this.inputs.delete(seq);
   }
 

@@ -9,16 +9,27 @@ export type TreeWindState = { time: number; x: number; z: number };
 
 const WGSL_VERTEX = Object.freeze({
   CUSTOM_VERTEX_UPDATE_POSITION: `
-    #ifdef WORLD_UBO
-    let treeWorld = mesh.world;
+    #if defined(INSTANCES) && !defined(THIN_INSTANCES)
+    let treeRoot = vertexInputs.world3.xz;
+    let treeX = vertexInputs.world0.xz;
+    let treeZ = vertexInputs.world2.xz;
+    let treeScaleY = length(vertexInputs.world1.xyz);
+    let treeWind = vec2f(dot(treeX,uniforms.cleanTreeWind.yz)/dot(treeX,treeX),dot(treeZ,uniforms.cleanTreeWind.yz)/dot(treeZ,treeZ));
     #else
-    let treeWorld = uniforms.world;
+    #ifdef WORLD_UBO
+    let treeRoot = mesh.world[3].xz;
+    #else
+    let treeRoot = uniforms.world[3].xz;
     #endif
-    let treeGust = sin(uniforms.cleanTreeWind.x*.85+treeWorld[3].x*.07+treeWorld[3].z*.11)*.55+sin(uniforms.cleanTreeWind.x*1.9+treeWorld[3].x*.21)*.22;
-    let treeT = clamp((positionUpdated.y-1.5)/8.5,0.0,1.0);
-    let treeWeight = smoothstep(1.5,10.0,positionUpdated.y);
-    let treeOffset = uniforms.cleanTreeWind.yz*treeGust*.008;
-    let treeShear = treeOffset*(6.0*treeT*(1.0-treeT)/8.5);
+    let treeScaleY = 1.0;
+    let treeWind = uniforms.cleanTreeWind.yz;
+    #endif
+    let treeGust = sin(uniforms.cleanTreeWind.x*.85+treeRoot.x*.07+treeRoot.y*.11)*.55+sin(uniforms.cleanTreeWind.x*1.9+treeRoot.x*.21)*.22;
+    let treeY = positionUpdated.y*treeScaleY;
+    let treeT = clamp((treeY-1.5)/8.5,0.0,1.0);
+    let treeWeight = smoothstep(1.5,10.0,treeY);
+    let treeOffset = treeWind*treeGust*.008;
+    let treeShear = treeOffset*(6.0*treeT*(1.0-treeT)/8.5*treeScaleY);
     let treeDisplacement = treeOffset*treeWeight;
     positionUpdated = vec3f(positionUpdated.x+treeDisplacement.x,positionUpdated.y,positionUpdated.z+treeDisplacement.y);
     #ifdef NORMAL
@@ -30,8 +41,9 @@ const WGSL_VERTEX = Object.freeze({
   `,
 });
 
-/** Same displacement as the established tree wind, with the corresponding
- * inverse-transpose normal and forward tangent shear for PBR/normal mapping. */
+/** This hook runs before instancesVertex. For upright, positively scaled
+ * instances project world wind onto local X/Z and measure height in metres.
+ * The derivative includes Y scale for the local normal and tangent shear. */
 export class TreeWindPlugin extends MaterialPluginBase {
   constructor(
     material: PBRMaterial,
@@ -74,11 +86,21 @@ export class TreeWindPlugin extends MaterialPluginBase {
     if (type !== "vertex" || language !== ShaderLanguage.GLSL) return null;
     return {
       CUSTOM_VERTEX_UPDATE_POSITION: `
-      float treeGust=sin(cleanTreeWind.x*.85+world[3].x*.07+world[3].z*.11)*.55+sin(cleanTreeWind.x*1.9+world[3].x*.21)*.22;
-      float treeT=clamp((positionUpdated.y-1.5)/8.5,0.0,1.0);
-      float treeWeight=smoothstep(1.5,10.0,positionUpdated.y);
-      vec2 treeOffset=cleanTreeWind.yz*treeGust*.008;
-      vec2 treeShear=treeOffset*(6.0*treeT*(1.0-treeT)/8.5);
+      #if defined(INSTANCES) && !defined(THIN_INSTANCES)
+      vec2 treeRoot=world3.xz;
+      float treeScaleY=length(world1.xyz);
+      vec2 treeWind=vec2(dot(world0.xz,cleanTreeWind.yz)/dot(world0.xz,world0.xz),dot(world2.xz,cleanTreeWind.yz)/dot(world2.xz,world2.xz));
+      #else
+      vec2 treeRoot=world[3].xz;
+      float treeScaleY=1.0;
+      vec2 treeWind=cleanTreeWind.yz;
+      #endif
+      float treeGust=sin(cleanTreeWind.x*.85+treeRoot.x*.07+treeRoot.y*.11)*.55+sin(cleanTreeWind.x*1.9+treeRoot.x*.21)*.22;
+      float treeY=positionUpdated.y*treeScaleY;
+      float treeT=clamp((treeY-1.5)/8.5,0.0,1.0);
+      float treeWeight=smoothstep(1.5,10.0,treeY);
+      vec2 treeOffset=treeWind*treeGust*.008;
+      vec2 treeShear=treeOffset*(6.0*treeT*(1.0-treeT)/8.5*treeScaleY);
       positionUpdated.xz+=treeOffset*treeWeight;
       #ifdef NORMAL
       normalUpdated=normalize(vec3(normalUpdated.x,normalUpdated.y-dot(treeShear,normalUpdated.xz),normalUpdated.z));

@@ -18,6 +18,7 @@ import { PrepareDefinesForLights } from "@babylonjs/core/Materials/materialHelpe
 import { StableLightState } from "../client/stable-light-state";
 import { GltfLightBudget } from "../client/gltf-light-budget";
 import { ProductionMeshTrace } from "../client/production-mesh-trace";
+import { enableAvatarTriangleBudget } from "../client/avatar-lod";
 
 // Extract the production lifecycle code instead of restating its hook calls.
 // Only browser/render IO is replaced: real Babylon scene, materials, lights and
@@ -40,7 +41,7 @@ function compile(body: string, environment: Record<string, unknown> = {}) {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   }).outputText;
   return new Script(`(function(environment) {
-    const { Scene, StableLightState, GltfLightBudget, ProductionMeshTrace, window, document, sessionDiagnostics } = environment;
+    const { Scene, StableLightState, GltfLightBudget, ProductionMeshTrace, enableAvatarTriangleBudget, window, document, sessionDiagnostics } = environment;
     ${compiled}
     return run;
   })`).runInThisContext()({
@@ -48,6 +49,7 @@ function compile(body: string, environment: Record<string, unknown> = {}) {
     StableLightState,
     GltfLightBudget,
     ProductionMeshTrace,
+    enableAvatarTriangleBudget,
     ...environment,
   });
 }
@@ -82,11 +84,11 @@ function fixture(t: import("node:test").TestContext) {
       .startsWith("this.gltfLightBudget = new GltfLightBudget("),
   );
   assert.ok(sceneAt >= 0 && budgetAt > sceneAt);
-  assert.ok(
-    statements.slice(sceneAt + 1, budgetAt).every((node) =>
-      node.getText(source) === "this.productionMeshTrace = ProductionMeshTrace.create(this.scene);"
-    ) && budgetAt - sceneAt <= 2,
-    "capture budgets before world/loaders/materials, allowing the opt-in trace owner",
+  assert.deepEqual(
+    statements.slice(sceneAt + 1, budgetAt).map(node=>node.getText(source)),
+    ["enableAvatarTriangleBudget(this.scene, 30_000);",
+      "this.productionMeshTrace = ProductionMeshTrace.create(this.scene);"],
+    "only avatar budget and optional trace may precede the light budget",
   );
   assert.equal(
     stableAt,
@@ -300,9 +302,11 @@ test("actual Game disposal detaches controllers before scene teardown and is ide
     dispose() {},
     removeEventListener() {},
   });
+  let fleetClears = 0;
   const context = new Proxy(
     Object.assign(game, {
       ...doorLifecycleFixture(),
+      carFleet: { clear: () => fleetClears++ },
       disposed: false,
       startupAbort: new AbortController(),
       frameLifecycleProfile: undefined,
@@ -339,6 +343,7 @@ test("actual Game disposal detaches controllers before scene teardown and is ide
   assert.equal(context.startupAbort.signal.aborted, true);
   assert.deepEqual(order, ["health", "stop", "syntax-cache", "stable", "budget", "scene"]);
   assert.equal(panelRemovals, 1);
+  assert.equal(fleetClears, 1);
   assert.equal(context.skyDiagnosticPanel, undefined);
   assert.equal(context.doorStates.size, 0);
   assert.equal(context.predictionDoorRevisions.size, 0);

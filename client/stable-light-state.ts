@@ -63,17 +63,25 @@ export class StableLightState {
   private meshCount = -1;
   private topologyChanged = false;
   private disposed = false;
+  private readonly invalidateLightSlots: boolean;
   private readonly added: Observer<AbstractMesh>;
   private readonly removed: Observer<AbstractMesh>;
   private readonly lightRemoved: Observer<Light>;
   readonly stats = { revisions: 0, visits: 0, sorts: 0, skipped: 0 };
 
   constructor(private readonly scene: Scene) {
+    const engine = scene.getEngine();
+    this.invalidateLightSlots = !engine.isWebGPU && engine.supportsUniformBuffers &&
+      "webGLVersion" in engine && engine.webGLVersion === 2;
     this.added = scene.onNewMeshAddedObservable.add((mesh) => {
       if (!this.disposed && !mesh.isDisposed()) this.pendingMeshes.add(mesh);
     });
     this.removed = scene.onMeshRemovedObservable.add((mesh) => {
       this.pendingMeshes.delete(mesh);
+      // Reattaching an LOD can replace its entire light list without
+      // reordering it. Invalidate before the next synchronous addMesh.
+      if (this.invalidateLightSlots && !mesh.isDisposed())
+        mesh._markSubMeshesAsLightDirty(true);
       // Also catches same-count replacement before Babylon's deferred add event.
       this.topologyChanged = true;
     });
@@ -195,7 +203,10 @@ export class StableLightState {
     lights.sort((a, b) => this.ranks.get(a)! - this.ranks.get(b)!);
     // Reordering does not invoke Babylon's membership setter. Its cached slot
     // defines must follow the new order, including on a newly created mesh.
-    mesh._markSubMeshesAsLightDirty();
+    // On WebGL2 a hot-swapped effect can still expect a 96-byte HEMI
+    // block when the slot already binds an 80-byte directional light.
+    // Invalidate the old binding just as Babylon does on light removal.
+    mesh._markSubMeshesAsLightDirty(this.invalidateLightSlots);
     this.stats.sorts++;
   }
 

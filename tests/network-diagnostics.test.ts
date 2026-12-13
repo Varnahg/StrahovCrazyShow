@@ -131,11 +131,11 @@ test("probe echoes only a bounded nonce and finite server clock, with a one-per-
   assert.equal(consumeRate(rates, "own:network-probe", 1, 1000, 1000), true);
 });
 
-test("V15 probe wiring is an authenticated own-room reply, never an HTTP/presence broadcast", () => {
+test("V16 probe wiring is an authenticated own-room reply, never an HTTP/presence broadcast", () => {
   assert.equal(
     PROTOCOL_VERSION,
-    15,
-    "Recovery requests require V15 epoch tokens while retaining authoritative doors",
+    16,
+    "Multiple driver identities require V16, retaining epoch tokens and authoritative doors",
   );
   const server = readFileSync(
     new URL("../server/index.ts", import.meta.url),

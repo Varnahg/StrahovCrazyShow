@@ -25,6 +25,7 @@ import type { TimelineInput } from "../shared/input-timeline";
 import { SceneTextureDiagnostics } from "./texture-diagnostics";
 import { StableLightState } from "./stable-light-state";
 import { GltfLightBudget } from "./gltf-light-budget";
+import { SceneObjectBudget } from "./scene-object-budget";
 import { prepareLightVariants } from "./light-preparation";
 import { prepareRenderQualities } from "./render-quality-preparation";
 import { WebGpuPipelinePreparation } from "./webgpu-pipeline-preparation";
@@ -48,13 +49,15 @@ import { MeshDrawProfile } from "./mesh-draw-profile";
 import { ProductionMeshTrace } from "./production-mesh-trace";
 import { snapshotBenchmarkDiagnostics } from "./benchmark-snapshot";
 import { EnabledMeshCandidates } from "./active-mesh-candidates";
+import { installStaticDrawBatches } from "./static-draw-batches";
+import { publicRenderer } from "./render-options.mjs";
 import { writeQuaternion, writeVector3 } from "./transform-updates";
 import {
   BenchmarkRenderProfile,
   BENCHMARK_RENDER_CPU_SCOPE,
 } from "./benchmark-render-profile";
 import { AvatarAnimator } from "./animation";
-import { AvatarLodController } from "./avatar-lod";
+import { AvatarLodController, enableAvatarTriangleBudget } from "./avatar-lod";
 import { LocalAvatarPresentation } from "./local-avatar-presentation";
 import { ContactShadows } from "./contact-shadows";
 import { SceneInstrumentation } from "@babylonjs/core/Instrumentation/sceneInstrumentation";
@@ -98,12 +101,13 @@ import { SurfacePack } from "./surface-pack";
 import { B6_LAYOUT } from "../shared/b6-interior";
 import { groundHeight, PARKING_SLOTS } from "../shared/terrain";
 import type { B6RealityController } from "./b6-reality";
-import type { CadBuildingsController } from "./cad-buildings";
+import type { CadBuildingsController, CadExteriorLods } from "./cad-buildings";
 import { CAD_BUILDINGS, CAD_DOOR_DEFINITIONS, CAD_DOOR_DEFINITION_HASH, hasCadBuilding, cadLevelHeight } from "../shared/cad-buildings";
 import { CadDoorStateStore, cadDoorPose, CAD_DOOR_INTERACTION_RANGE, type CadDoorSnapshot, type CadDoorState } from "../shared/cad-doors";
 import type { CadDoorTimeline } from "../shared/cad-door-timeline";
 import { applyArtLighting } from "./art-lighting";
 import { VehicleLighting } from "./vehicle-lighting";
+import { CarFleet } from "./car-fleet";
 import { PlayerFlashlight } from "./flashlight";
 import { localizeText, t } from "./i18n";
 import { MapNavigator, type PlanMapRoute } from "./map-navigation";
@@ -236,6 +240,7 @@ type GraphicsConfiguration = {
 export type GameStats = {
   fps: number;
   triangles: number;
+  mainTriangles?: { current: number | null; maximum: number | null };
   drawCalls: number;
   x: number;
   y: number;
@@ -481,7 +486,7 @@ export class Game {
   distance = 8;
   seq = 0;
   onInputFrame?: () => void;
-  onBeforeInputFrame?: () => void;
+  onBeforeInputFrame?: (startedAt: number) => void;
   productionPlayback?: ProductionPlayback;
   onNetworkDiagnostics?: () => unknown;
   networkTimeline = new NetworkTimeline();
@@ -559,6 +564,7 @@ export class Game {
   private lastMeshDrawAt = -Infinity;
   private driveRenderProfile?: DriveRenderProfile;
   private sceneFrameMetrics?: SceneFrameMetrics;
+  private sceneObjectBudget?: SceneObjectBudget;
   private lastDriveRenderSampleAtMs = -Infinity;
   private readonly driveStreetSlot = import.meta.env.VITE_DRIVE_STREET_SLOT === "1" &&
     new URLSearchParams(window.location.search).get("driveStreetSlot") === "1";
@@ -602,6 +608,13 @@ export class Game {
   skyWeather: SkyWeatherController;
   environment?: { update(player: { x: number; y: number; z: number }): void };
   carSnapshots: { time: number; state: VehicleState }[] = [];
+  private readonly carFleet = new CarFleet();
+  private primaryOccupant: string | null = null;
+  private instanceTrees = true;
+  private instanceDormBlocks = true;
+  private readonly interpolateFleetCar = (position: Vector3, rotation: Quaternion) => {
+    if (this.previousCarPose) this.interpolateDrivenCarPose(position, rotation);
+  };
   respawnPending = false;
   private minimumMotionTick = -1;
   previousCarPose?: { position: Vector3; rotation: Quaternion };
@@ -743,9 +756,13 @@ export class Game {
     const lifecycleOnly = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(window.location.hostname.toLowerCase()) &&
       lifecycleRequests.length === 1 && lifecycleRequests[0] === "1";
     const meshDrawParams = new URLSearchParams(window.location.search);
+    const loopback = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(window.location.hostname.toLowerCase());
+    // Controlled same-build comparisons, without changing production presets.
+    const instances = loopback ? meshDrawParams.get("sceneInstances") : null;
+    this.instanceTrees = instances !== "off" && instances !== "blocks";
+    this.instanceDormBlocks = instances !== "off" && instances !== "trees";
     const meshDrawRequests = meshDrawParams.getAll("profileMeshDraw");
-    const canProfileMeshDraw = this.engine.isWebGPU && this.engine.compatibilityMode &&
-      ["localhost", "127.0.0.1", "[::1]", "::1"].includes(window.location.hostname.toLowerCase()) &&
+    const canProfileMeshDraw = this.engine.isWebGPU && this.engine.compatibilityMode && loopback &&
       meshDrawRequests.length === 1;
     const meshDrawRequest = canProfileMeshDraw ? meshDrawRequests[0] : null;
     this.meshDrawMode = meshDrawRequest === "1" ? "moving" : meshDrawRequest === "stationary" ? "stationary" : null;
@@ -788,6 +805,7 @@ export class Game {
       }
     }
     this.scene = new Scene(this.engine);
+    enableAvatarTriangleBudget(this.scene, 30_000);
     this.productionMeshTrace = ProductionMeshTrace.create(this.scene);
     // Capture material budgets before any world/asset loader can inflate them.
     this.gltfLightBudget = new GltfLightBudget(this.scene);
@@ -825,8 +843,12 @@ export class Game {
     // The Petřín skyline is nearly 1 km from the southwest playable corner.
     this.camera.maxZ = 1100;
     this.camera.fov = 0.85;
-    if (sessionDiagnostics.isRecording)
-      this.sceneFrameMetrics = new SceneFrameMetrics(this.scene, this.camera, this.instrumentation.drawCallsCounter);
+    this.sceneObjectBudget = new SceneObjectBudget(this.scene, this.camera, () => this.vegetation);
+    if (sessionDiagnostics.isRecording) {
+      const measureColorTriangles = loopback &&
+        meshDrawParams.getAll("profileSceneTriangles").join(",") === "1";
+      this.sceneFrameMetrics = new SceneFrameMetrics(this.scene, this.camera, this.instrumentation.drawCallsCounter, measureColorTriangles);
+    }
     this.labels = new ScreenLabels(
       canvas.parentElement!.querySelector("[data-label-layer]")!,
       this.scene,
@@ -854,6 +876,17 @@ export class Game {
     this.lamps = this.mat("#f7d590");
     this.lamps.emissiveColor = Color3.FromHexString("#f7d590").scale(0.4);
     this.buildWorld();
+    if ((loopback && meshDrawParams.getAll("drawBatches").join(",") === "1") ||
+        (typeof location!=="undefined" && publicRenderer(location) && this.engine.isWebGPU)) {
+      // A joined draw cannot be charged to just its first owner. The mesh
+      // profiler also attaches render callbacks, which prohibit joining.
+      const perMesh = !!this.meshDrawMode || !!this.productionMeshTrace ||
+        (loopback && meshDrawParams.getAll("profileSceneTriangles").join(",") === "1");
+      const groups = perMesh ? null : installStaticDrawBatches(this.scene);
+      sessionDiagnostics.event("building-draw-batches", {
+        enabled: !!groups, perMesh, ...groups?.stats,
+      });
+    }
     this.car = this.makeCar();
     this.car.setEnabled(false);
     this.parkedCar = this.makeCar();
@@ -952,10 +985,18 @@ export class Game {
       return asset;
     });
   }
-  private async loadCadBuildingsForStartup(load: typeof import("./cad-buildings").loadCadBuildings) {
+  private async loadCadBuildingsForStartup(
+    load: typeof import("./cad-buildings").loadCadBuildings,
+    exteriorLods?: CadExteriorLods,
+  ) {
     this.assertStartupActive();
     const controller = await this.renderHealth.guard(this.trackStartupAsset(
-      load(this.scene, CAD_BUILDINGS, { signal: this.startupAbort.signal }),
+      load(this.scene, CAD_BUILDINGS, {
+        signal: this.startupAbort.signal,
+        partitionB6Interior: true,
+        compactCad: true,
+        exteriorLods,
+      }),
     ));
     this.assertStartupActive();
     this.cadBuildings = controller;
@@ -1047,6 +1088,7 @@ export class Game {
     };
     const preloadRender = () => {
       if (this.disposed) return;
+      this.cadBuildings?.updateVisibility(this.camera.position, true);
       materialPreparation?.prepareFrame();
       const completed = shaderPreparation ? this.compilationProfile.shaderPreparationCompletions : 0;
       if (completed !== renderedShaderCompletions) {
@@ -1071,8 +1113,8 @@ export class Game {
         import("./b6-reality"),
       ]));
       this.assertStartupActive();
-      this.transit = new TransitRenderer(this.scene, (x, z) =>
-        this.sim.surfaceHeight(x, z),
+      this.transit = new TransitRenderer(
+        this.scene, (x, z) => this.sim.surfaceHeight(x, z), true,
       );
       const treePilot = resolveTreePilot(window.location, this.network);
       const [interior, vegetation, car] = await this.renderHealth.guard(Promise.allSettled([
@@ -1088,10 +1130,19 @@ export class Game {
             throw error;
           },
         )),
-        this.trackStartupAsset(loadVegetation(this.scene, { ...(treePilot ? { treePilot } : {
-          treeCatalog: import.meta.env.VITE_GEOMETRY_TREE_OVERRIDE === "1" ? treeCatalog : defaultTreeCatalog,
-        }), visualFeatures: this.getEffectiveVisualSettings().features })),
-        this.trackStartupAsset(loadCar(this.scene).then(
+        this.trackStartupAsset(loadVegetation(this.scene, {
+          ...(treePilot ? { treePilot } : {
+            treeCatalog: import.meta.env.VITE_GEOMETRY_TREE_OVERRIDE === "1" ? treeCatalog : defaultTreeCatalog,
+            treeTriangleLimit: 95_000,
+            ...(this.instanceTrees ? {treePrototypeLimit: 30} : {}),
+          }),
+          groundVegetationTriangleLimit: 12_000,
+          visualFeatures: this.getEffectiveVisualSettings().features,
+        })),
+        this.trackStartupAsset(loadCar(this.scene, {
+          parkingLod: "budget",
+          playerLod: "far",
+        }).then(
           (value) => {
             if (!this.disposed && !this.rendererFailed) this.canvas.dataset.carStage = "ready";
             return value;
@@ -1129,6 +1180,7 @@ export class Game {
         this.parkedCar.dispose(false, false);
         this.car = car.value.car;
         this.parkedCar = car.value.parked;
+        this.carFleet.attach(car.value);
         this.updateCarWheels = car.value.updateWheels;
         this.disposeCarAssets = car.value.dispose;
         this.startupAssets.delete(car.value);
@@ -1137,6 +1189,7 @@ export class Game {
         this.updateCarLighting = car.value.updateLighting;
       } else {
         this.startupAssetErrors++;
+        this.carFleet.attachFallback(this.parkedCar, this.sim);
         console.error("Car model", car.reason);
       }
       this.car.setEnabled(false);
@@ -1151,8 +1204,8 @@ export class Game {
     // This model has structural colliders and no legacy facade fallback.
     // Its failure must escape the optional car/vegetation fallback above.
     this.canvas.dataset.bootStage = "cad-buildings";
-    const { loadCadBuildings } = await this.renderHealth.guard(import("./cad-buildings"));
-    await this.loadCadBuildingsForStartup(loadCadBuildings);
+    const { loadCadBuildings, defaultCadExteriorLods } = await this.renderHealth.guard(import("./cad-buildings"));
+    await this.loadCadBuildingsForStartup(loadCadBuildings, defaultCadExteriorLods);
     this.surfacePack = new SurfacePack(this.scene);
     this.surfacePack.update(1, this.quality, this.effectiveWeather?.rain ?? 0);
     this.cinematic = new CinematicAtmosphere(this.scene, this.camera, this.sun, this.getEffectiveVisualSettings().features);
@@ -1275,6 +1328,12 @@ export class Game {
     this.compilationProfile.setStage("ready");
     this.ready = true;
     this.applyDoorSnapshot(this.network ? this.doorTimeline?.currentSnapshot() ?? null : this.guestDoors.snapshot());
+    sessionDiagnostics.event("scene-instances", {
+      trees: this.vegetation?.stats.treeInstances,
+      prototypes: this.vegetation?.stats.uniqueTreeModels,
+      blocks: this.worldControllers?.architecture?.metrics.dormitoryInstances ?? null,
+      vehicles: this.sim.cars?.size,
+    });
     this.canvas.dataset.bootStage = "ready";
     this.installSkyDiagnostics();
     if (sessionDiagnostics.isRecording) {
@@ -1501,7 +1560,8 @@ export class Game {
     return mesh;
   }
   buildWorld() {
-    this.worldControllers = buildWorld(this);
+    this.worldControllers = buildWorld(this, { compactGround: true, instanceDormBlocks: this.instanceDormBlocks });
+    this.worldControllers.architecture?.setTriangleLimit(60_000);
   }
   makeCar() {
     const root = new TransformNode("car", this.scene);
@@ -1581,6 +1641,13 @@ export class Game {
         ),
       );
   }
+  resetRoomCars() {
+    if (this.actor?.vehicle) this.actor.setVehicle(false);
+    this.carFleet?.clear(this.sim);
+    this.primaryOccupant=null;
+    this.carSnapshots.length=0;
+    this.previousCarPose=undefined;
+  }
   setLocalId(id: string) {
     const old = this.localId;
     if (old === id) return;
@@ -1595,8 +1662,7 @@ export class Game {
     this.lastAuthorityTick = this.minimumMotionTick = -1;
     this.seq = 0;
     this.respawnPending = false;
-    this.carSnapshots.length = 0;
-    this.previousCarPose = undefined;
+    this.resetRoomCars();
     this.visualOffset.setAll(0);
     this.snapshots.entities.clear();
     this.snapshots.offset = undefined;
@@ -1614,10 +1680,12 @@ export class Game {
     this.diagnosticNetwork.motionPackets++;
     this.diagnosticNetwork.lastMotionAtMs = performance.now();
     this.snapshots.push(packet);
+    if (packet.fleet) this.carFleet.receive(packet.fleet, packet.time, this.ready ? this.sim : undefined);
     if (packet.car) {
+      this.primaryOccupant = packet.car.driverId;
       this.carSnapshots.push({ time: packet.time, state: packet.car });
       if (this.carSnapshots.length > 30) this.carSnapshots.shift();
-      if (this.ready && !this.actor.vehicle)
+      if (this.ready && (!this.actor.vehicle || this.actor.car !== this.sim.car))
         this.sim.restorePublicCar(packet.car);
     }
     for (const row of packet.rows) {
@@ -1723,7 +1791,9 @@ export class Game {
     const old = packet.resync
         ? packet.state.position
         : { ...this.actor.position },
-      modeChanged = this.actor.vehicle !== packet.state.vehicle;
+      modeChanged = this.actor.vehicle !== packet.state.vehicle ||
+        (packet.state.vehicle && !!packet.state.vehicleState && !!this.actor.car &&
+          this.actor.car.id !== packet.state.vehicleState.id);
     // Recovery can arrive with an invalid old physics pose. Keep presentation's
     // hard reset independent of optional diagnostics; authority against itself
     // is not a measured zero displacement.
@@ -1753,8 +1823,14 @@ export class Game {
     const replay = acceptance.replay;
     if (authoritativeDoors) this.applyDoorSnapshot(authoritativeDoors);
     this.actor.restore(packet.state, packet.respawn === true);
-    if (packet.resync && !packet.state.vehicle && packet.state.vehicleState)
-      this.sim.restorePublicCar(packet.state.vehicleState);
+    if (packet.resync && !packet.state.vehicle && packet.state.vehicleState) {
+      const state=packet.state.vehicleState;
+      if (state.id==="campus-car") {
+        this.primaryOccupant=state.driverId;
+        this.sim.restorePublicCar(state);
+      }
+      else this.carFleet.receive([state],packet.time,this.sim);
+    }
     if (modeChanged && packet.state.vehicle && !packet.resync)
       this.alignVehicleCamera();
     if (!packet.resync) {
@@ -1821,7 +1897,7 @@ export class Game {
     return true;
   }
   private capturePreviousCarPose() {
-    const carPose = this.sim.car.getVisualPose();
+    const carPose = (this.actor.car ?? this.sim.car).getVisualPose();
     this.previousCarPose = {
       position: new Vector3(
         carPose.position.x,
@@ -1876,7 +1952,10 @@ export class Game {
       }
       return true;
     }
-    if (!this.sim.respawnActor(this.actor.id)) return false;
+    if (!this.sim.respawnActor(this.actor.id)) {
+      this.notice("Pro návrat auta teď není volné místo. Zkus to znovu později.");
+      return false;
+    }
     this.carSnapshots.length = 0;
     this.previousCarPose = undefined;
     this.snapshots.remove(this.localId);
@@ -2093,6 +2172,7 @@ export class Game {
     };
     const render = () => {
       if (signal.aborted || this.disposed || this.rendererFailed) return;
+      this.cadBuildings?.updateVisibility(this.camera.position, true);
       materials?.prepareFrame();
       if (renderedCompletions !== this.compilationProfile.shaderPreparationCompletions) {
         renderedCompletions = this.compilationProfile.shaderPreparationCompletions; retryTargets();
@@ -2287,13 +2367,10 @@ export class Game {
       this.onAction?.("vehicle");
       return;
     }
-    if (
-      Math.hypot(
-        p.x - this.parkedCar.position.x,
-        p.z - this.parkedCar.position.z,
-      ) < 5
-    ) {
-      this.actor.setVehicle(true);
+    const nearbyCar = this.sim.nearestCar(p);
+    if (nearbyCar) {
+      this.actor.setVehicle(true, nearbyCar.id);
+      this.previousCarPose = undefined;
       this.alignVehicleCamera();
     } else if (
       this.soloDelivery === 0 &&
@@ -2324,11 +2401,12 @@ export class Game {
     parked: boolean;
     state?: VehicleState;
   }) {
+    this.primaryOccupant=data.state?.driverId ?? null;
     this.parkedCar.position.set(data.x, data.state?.position.y ?? 0, data.z);
     this.parkedCar.rotation.y = data.yaw;
-    if (this.sim && data.state && !this.actor.vehicle)
+    if (this.sim && data.state && (!this.actor.vehicle || this.actor.car !== this.sim.car))
       this.sim.restorePublicCar(data.state);
-    else if (this.sim && data.parked)
+    else if (this.sim && data.parked && !data.state && !this.actor.vehicle)
       this.sim.setParkedCar({ x: data.x, y: data.y, z: data.z }, data.yaw);
   }
   resize = () => {
@@ -2625,7 +2703,7 @@ export class Game {
       animationDt === 0 &&
       dt > 0 &&
       lod.visible &&
-      lod.level === "medium" &&
+      (lod.level === "medium" || lod.level === "budget") &&
       grounded === true &&
       !p.vehicle &&
       avatar.animation.compensatePlantedFeet(avatar.root.position) ===
@@ -2749,7 +2827,7 @@ export class Game {
       this.lastNetworkFrameEndMs = undefined;
       return;
     }
-    this.onBeforeInputFrame?.();
+    this.onBeforeInputFrame?.(now);
     if (this.lastNetworkFrameEndMs !== undefined && this.canServiceNetworkGap())
       this.advanceSimulation(0, now, "timer");
   }
@@ -2964,7 +3042,11 @@ export class Game {
       renderedScene: this.graphicsApplying ? undefined :
         this.sceneFrameMetrics?.snapshot(this.feedbackFrameId, this.feedbackRenderCompletedAtMs),
       cadInteriorVisibility: this.cadBuildings?.visibility.map(stats => ({ ...stats })),
+      sceneObjectBudget: this.sceneObjectBudget ? { ...this.sceneObjectBudget.stats } : undefined,
       treeGeometry: this.vegetation ? {
+        triangleLimit: this.vegetation.stats.treeTriangleLimit,
+        instances: this.vegetation.stats.treeInstances,
+        uniqueModels: this.vegetation.stats.uniqueTreeModels,
         enabledPotentialTriangles: this.vegetation.stats.activeTreeTriangles,
         lodInstanceCounts: this.vegetation.stats.treeDetailCounts?.slice(),
         loadedMeshes: this.vegetation.stats.loadedTreeMeshes,
@@ -3017,11 +3099,13 @@ export class Game {
       quality: this.quality,
     });
     this.environmentProfile?.mark("skyWeather");
+    const beamRoot = (this.actor.vehicle && this.actor.car &&
+      this.carFleet?.rootFor(this.actor.car.id)) || this.car;
     const lighting = applyArtLighting(this, {
       sun,
       moon,
       atmosphere: this.skyWeather.atmosphere,
-      headlightRequested: this.car.isEnabled(),
+      headlightRequested: beamRoot.isEnabled(),
       driveStreetSlot: this.driveStreetSlot && !this.engine.isWebGPU && this.actor.vehicle && zoneAt(pos) === "outside",
       extraPracticalLightSlots:
         Number(this.b6Reality?.interiorLightEnabled ?? false) +
@@ -3035,9 +3119,9 @@ export class Game {
     this.updateCarLighting?.(lighting.night);
     this.environmentProfile?.mark("carLighting");
     this.vehicleLighting?.update(
-      this.car,
+      beamRoot,
       lighting.night,
-      this.car.isEnabled(),
+      beamRoot.isEnabled(),
       this.quality,
     );
     this.environmentProfile?.mark("vehicleLighting");
@@ -3186,9 +3270,14 @@ export class Game {
     const night = selectLightingPreview("night").instant!;
     const includeDayPointVariants = this.engine.isWebGPU;
     const day = includeDayPointVariants ? selectLightingPreview("day").instant! : null;
-    const includeLowVehicleVariants = this.engine.isWebGPU && this.quality === "low";
+    // The Medium beam owns a different shadow target. Only lease the car behind
+    // the initial cover, never during an abortable in-game graphics change.
+    const mediumDrive = this.preparingRenderQuality && this.quality === "medium" &&
+      this.adaptive.preferences?.mode === "medium" && !options?.signal;
+    const vehicleStreetLightLimit = !this.engine.isWebGPU ? undefined :
+      this.quality === "low" ? 1 : mediumDrive ? 2 : undefined;
     const streetLightLimit = () => this.quality === "low" ? 1 : 2;
-    const authoredPreparation = includeLowVehicleVariants ? new AuthoredLightPreparation(this.scene) : undefined;
+    const authoredPreparation = vehicleStreetLightLimit ? new AuthoredLightPreparation(this.scene) : undefined;
     let stopAuthoredPreparation: (() => void) | undefined;
     const restoreAuthoredPreparation = () => {
       const stop = stopAuthoredPreparation;
@@ -3312,12 +3401,12 @@ export class Game {
         }
       }
       // Select after environment and forced street membership describe this stage.
-      if (vehicle) stopAuthoredPreparation = authoredPreparation?.begin();
+      if (vehicle) stopAuthoredPreparation = authoredPreparation?.begin(mediumDrive && streetCount === 0);
     };
     const restore = () => {
       restoreVehicle();
       if (!isRetired()) {
-        if (includeLowVehicleVariants && !vehicleRootsLive()) {
+        if (vehicleStreetLightLimit && !vehicleRootsLive()) {
           // Inactive update never reads the disposed root's world matrix. Stop
           // this owned beam, but do not run normal presentation on dead roots.
           this.vehicleLighting?.update(this.car, 0, false, this.quality);
@@ -3334,7 +3423,7 @@ export class Game {
       // rather than yield a whole RAF after only128 meshes. Retain a count cap.
       batchSize: this.engine.isWebGPU ? 512 : undefined,
       includeDayPointVariants,
-      includeLowVehicleVariants,
+      vehicleStreetLightLimit,
       // Startup holds this quality until its restore. A request for two lamps
       // in Low selects the same nearest lamp as a request for one.
       nightStreetLightLimit: this.engine.isWebGPU && this.preparingRenderQuality ? streetLightLimit() : undefined,
@@ -3514,9 +3603,13 @@ export class Game {
         this.selectionMarker.position.set(feet.x, feet.y + 0.025, feet.z);
       }
     }
-    const driving = [...this.avatars.values()].find((a) => a.target.vehicle);
-    this.car.setEnabled(this.actor.vehicle || !!driving);
-    this.parkedCar.setEnabled(!this.actor.vehicle && !driving);
+    const primaryDriver = this.actor.vehicle && (!this.actor.car || this.actor.car === this.sim.car);
+    const remotePrimaryId = this.network && this.primaryOccupant;
+    const occupied = primaryDriver || !!(remotePrimaryId && remotePrimaryId !== this.localId);
+    this.car.setEnabled(occupied);
+    this.parkedCar.setEnabled(!occupied);
+    const sampleAt = this.network ? Date.now() + (this.snapshots?.offset ?? 0) - 100 : 0;
+    this.carFleet?.render(this.sim, this.actor, sampleAt, this.visualOffset, this.interpolateFleetCar);
     let carState = this.sim.car.capture();
     const carPosition = new Vector3(
         carState.position.x,
@@ -3529,11 +3622,10 @@ export class Game {
         carState.rotation.z,
         carState.rotation.w,
       );
-    if (this.actor.vehicle && this.previousCarPose) {
+    if (primaryDriver && this.previousCarPose) {
       this.interpolateDrivenCarPose(carPosition, carRotation);
-    } else if (this.network && this.carSnapshots.length) {
-      const sampleAt = Date.now() + (this.snapshots.offset ?? 0) - 100,
-        list = this.carSnapshots;
+    } else if (!primaryDriver && this.network && this.carSnapshots.length) {
+      const list = this.carSnapshots;
       let before = list[0],
         after = list.at(-1)!;
       for (let i = 1; i < list.length; i++)
@@ -3581,13 +3673,13 @@ export class Game {
         carRotation,
       );
     }
-    const visualCarX = this.actor.vehicle
+    const visualCarX = primaryDriver
       ? carPosition.x + this.visualOffset.x
       : carPosition.x;
-    const visualCarY = this.actor.vehicle
+    const visualCarY = primaryDriver
       ? carPosition.y + this.visualOffset.y
       : carPosition.y;
-    const visualCarZ = this.actor.vehicle
+    const visualCarZ = primaryDriver
       ? carPosition.z + this.visualOffset.z
       : carPosition.z;
     writeVector3(this.car.position, visualCarX, visualCarY, visualCarZ);
@@ -3600,7 +3692,7 @@ export class Game {
       { x: carPosition.x, y: carPosition.y + 0.035, z: carPosition.z },
       2.3,
       3.8,
-      this.actor.vehicle ? this.actor.yaw : (driving?.target.yaw ?? 0),
+      primaryDriver ? this.actor.yaw : (remotePrimaryId && this.avatars.get(remotePrimaryId)?.target.yaw || 0),
       this.getEffectiveVisualSettings().features.shadows,
     );
     this.updateCameraFollow(renderPosition, self?.eyeHeight ?? 1.63, dt);
@@ -3689,7 +3781,7 @@ export class Game {
     this.hitchTiming?.gameStart(frameStarted, this.graphicsApplying ? "graphics-applying" : "running");
     const visible = !document.hidden;
     this.productionPlayback?.frame(frameStarted, visible && !this.graphicsApplying);
-    this.onBeforeInputFrame?.();
+    this.onBeforeInputFrame?.(frameStarted);
     const rawFrameMs = this.engine.getDeltaTime(),
       dt = Math.min(0.1, rawFrameMs / 1000);
     const gpuCounter = this.engineInstrumentation.captureGPUFrameTime
@@ -3744,31 +3836,39 @@ export class Game {
     this.updateRenderEnvironment(pos, self, cameraLight, dt, time);
     const environmentEnded = performance.now();
     this.benchmark?.profile.beginFrame();
-    // All beam, street, interior and celestial shadow states are final here.
-    if (import.meta.env.VITE_DRIVE_RENDER_TRACE === "1" && !this.engine.isWebGPU && sessionDiagnostics.isRecording) {
-      const profile = this.driveRenderProfile ??= new DriveRenderProfile(this.scene,
-        (this.engine as unknown as { _gl?: WebGL2RenderingContext })._gl, undefined,
-        import.meta.env.VITE_DRIVE_DRAW_TRACE === "1", import.meta.env.VITE_DRIVE_LIGHT_TRACE === "1");
-      const lightWork = this.stableLights.stats;
-      const { visits, revisions, sorts } = lightWork;
-      const data = profile.run(() => this.gltfLightBudget.prepareFrame(), () => this.stableLights.update(), () => this.scene.render());
-      const slow = data.totalMs >= 45;
-      if (slow || data.linkedPrograms || data.lightTransition || data.endedAtMs - this.lastDriveRenderSampleAtMs >= 2000) {
-        this.lastDriveRenderSampleAtMs = data.endedAtMs;
-        sessionDiagnostics.event("drive-render-breakdown", { ...data, frameStartedAtMs: frameStarted, slow,
-          ...(import.meta.env.VITE_DRIVE_LIGHT_TRACE === "1" ? {
-            stableLightWork: { visits: lightWork.visits - visits, revisions: lightWork.revisions - revisions,
-              sorts: lightWork.sorts - sorts, meshes: this.scene.meshes.length },
-            position: { x: pos.x, y: pos.y, z: pos.z }, vehicle: this.actor.vehicle,
-          } : {}),
-        });
+    const sceneFrameMetrics = this.sceneFrameMetrics;
+    sceneFrameMetrics?.startColorFrame();
+    let sceneRenderCompleted = false;
+    try {
+      // All beam, street, interior and celestial shadow states are final here.
+      if (import.meta.env.VITE_DRIVE_RENDER_TRACE === "1" && !this.engine.isWebGPU && sessionDiagnostics.isRecording) {
+        const profile = this.driveRenderProfile ??= new DriveRenderProfile(this.scene,
+          (this.engine as unknown as { _gl?: WebGL2RenderingContext })._gl, undefined,
+          import.meta.env.VITE_DRIVE_DRAW_TRACE === "1", import.meta.env.VITE_DRIVE_LIGHT_TRACE === "1");
+        const lightWork = this.stableLights.stats;
+        const { visits, revisions, sorts } = lightWork;
+        const data = profile.run(() => this.gltfLightBudget.prepareFrame(), () => this.stableLights.update(), () => this.scene.render());
+        const slow = data.totalMs >= 45;
+        if (slow || data.linkedPrograms || data.lightTransition || data.endedAtMs - this.lastDriveRenderSampleAtMs >= 2000) {
+          this.lastDriveRenderSampleAtMs = data.endedAtMs;
+          sessionDiagnostics.event("drive-render-breakdown", { ...data, frameStartedAtMs: frameStarted, slow,
+            ...(import.meta.env.VITE_DRIVE_LIGHT_TRACE === "1" ? {
+              stableLightWork: { visits: lightWork.visits - visits, revisions: lightWork.revisions - revisions,
+                sorts: lightWork.sorts - sorts, meshes: this.scene.meshes.length },
+              position: { x: pos.x, y: pos.y, z: pos.z }, vehicle: this.actor.vehicle,
+            } : {}),
+          });
+        }
+      } else {
+        this.gltfLightBudget.prepareFrame();
+        this.stableLights.update();
+        if (this.productionMeshTrace) this.productionMeshTrace.render(frameStarted, rawFrameMs, pos);
+        else if (this.meshDrawMode && visible) this.renderWithMeshDrawSample(frameStarted, rawFrameMs, pos);
+        else this.scene.render();
       }
-    } else {
-      this.gltfLightBudget.prepareFrame();
-      this.stableLights.update();
-      if (this.productionMeshTrace) this.productionMeshTrace.render(frameStarted, rawFrameMs, pos);
-      else if (this.meshDrawMode && visible) this.renderWithMeshDrawSample(frameStarted, rawFrameMs, pos);
-      else this.scene.render();
+      sceneRenderCompleted = true;
+    } finally {
+      sceneFrameMetrics?.finishColorFrame(sceneRenderCompleted);
     }
     this.feedbackFrameId++;
     this.feedbackRenderCompletedAtMs = performance.now();
@@ -3902,7 +4002,7 @@ export class Game {
           drawCalls: this.instrumentation.drawCallsCounter.current,
           avatarLod: [...this.avatars.values()].reduce(
             (out, a) => (out[a.lod.level]++, out),
-            { near: 0, medium: 0, far: 0 },
+            { near: 0, medium: 0, far: 0, budget: 0 },
           ),
           grassClumps: this.vegetation?.stats.visibleGrassClumps ?? 0,
           sceneView: {
@@ -3959,10 +4059,7 @@ export class Game {
         ? vehicleExitAllowed(this.actor.speed)
           ? "E · vystoupit"
           : "Nejdřív zastav auto."
-        : Math.hypot(
-              pos.x - this.parkedCar.position.x,
-              pos.z - this.parkedCar.position.z,
-            ) < 5
+        : this.sim.nearestCar?.(pos)
           ? "E · nastoupit do auta"
           : "";
       if (
@@ -3988,6 +4085,7 @@ export class Game {
       this.onStats?.({
         fps: Math.round(this.engine.getFps()),
         triangles: Math.round(this.scene.getActiveIndices() / 3),
+        mainTriangles: this.sceneFrameMetrics?.mainTriangleReadout(),
         drawCalls: this.instrumentation.drawCallsCounter.current,
         ...pos,
         speed: this.actor.speed,
@@ -4056,6 +4154,7 @@ export class Game {
     this.syntaxCache?.dispose();
     this.stableLights.dispose();
     this.gltfLightBudget.dispose();
+    this.sceneObjectBudget?.dispose();
     this.enabledMeshCandidates.dispose();
     this.mapNavigator?.dispose();
     this.sim?.dispose();
@@ -4080,6 +4179,7 @@ export class Game {
     this.worldControllers?.outdoorArtifacts?.dispose();
     this.skyWeather.dispose();
     this.vegetation?.dispose();
+    this.carFleet?.clear();
     this.disposeCarAssets?.();
     this.vehicleLighting?.dispose();
     this.flashlight?.dispose();

@@ -100,11 +100,11 @@ test("Opposing bicycle lanes put their glyph V=1 at their own forward end", () =
   }
 });
 
-test("Actual separate sign meshes stand on terrain and plate front stays outside its opaque back", () => {
+function verifySignBodies(compact: boolean) {
   const engine = new NullEngine(),
     scene = new Scene(engine);
   scene.useRightHandedSystem = true;
-  const built = buildRoadDetails(scene);
+  const built = buildRoadDetails(scene, compact);
   for (const sign of built.signs) {
     const plate = scene.getMeshByName(sign.id + ":plate")!,
       back = scene.getMeshByName(sign.id + ":back")!,
@@ -143,9 +143,9 @@ test("Actual separate sign meshes stand on terrain and plate front stays outside
   }
   scene.dispose();
   engine.dispose();
-});
+}
 
-test("Right-handed camera reads sign UVs left to right and pole stays behind the opaque plate", () => {
+function verifySignProjection(compact: boolean) {
   const engine = new NullEngine(),
     scene = new Scene(engine);
   scene.useRightHandedSystem = true;
@@ -154,7 +154,7 @@ test("Right-handed camera reads sign UVs left to right and pole stays behind the
     Vector3.Zero(),
     scene,
   );
-  const { signs } = buildRoadDetails(scene);
+  const { signs } = buildRoadDetails(scene, compact);
   const viewport = new Viewport(0, 0, 1280, 720);
   for (const sign of signs) {
     const plate = scene.getMeshByName(sign.id + ":plate")!;
@@ -215,4 +215,11 @@ test("Right-handed camera reads sign UVs left to right and pole stays behind the
   }
   scene.dispose();
   engine.dispose();
-});
+}
+
+for (const compact of [false, true]) {
+  test(`Actual sign poles stand on terrain and plate faces clear the opaque back, compact=${compact}`,
+    () => verifySignBodies(compact));
+  test(`Right-handed camera reads sign UVs and keeps pole behind the plate, compact=${compact}`,
+    () => verifySignProjection(compact));
+}

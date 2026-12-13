@@ -31,7 +31,7 @@ test("Docker build runs the frozen dependency tree without an implicit pnpm inst
   // BuildKit can mount public assets on the same logical RUN instruction.
   const instructions = dockerfile.replace(/[ \t]*\\\r?\n[ \t]*/g, " ");
   const invocations = [...instructions.matchAll(
-    /^RUN(?: --mount=\S+)* VITE_MULTIPLAYER_URL=\/(?: STRAHOV_DOCKER_COPY_PUBLIC=0)? pnpm ([^\r\n]+)$/gm,
+    /^RUN(?: --mount=\S+)* VITE_MULTIPLAYER_URL=\/ STRAHOV_DOCKER_COPY_PUBLIC=0 STRAHOV_RELEASE_WEBGPU=1 pnpm ([^\r\n]+)$/gm,
   )];
   assert.equal(invocations.length, 1);
   const arguments_ = invocations[0]![1]!.trim().split(/\s+/);

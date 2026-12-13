@@ -1,12 +1,14 @@
 import { Mesh } from "@babylonjs/core/Meshes/mesh";
+import { InstancedMesh } from "@babylonjs/core/Meshes/instancedMesh";
+import type { AbstractMesh } from "@babylonjs/core/Meshes/abstractMesh";
 import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
 import { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial";
 import type { Material } from "@babylonjs/core/Materials/material";
 import type { Scene } from "@babylonjs/core/scene";
 
-/** Temporary main-pass visibility of authored non-instanced receivers only.
+/** Temporary main-pass visibility of selected authored receivers.
  * No geometry, light, camera or material is created or changed. Unsupported
- * instance/skinned/morph paths remain explicitly outside this narrow scope. */
+ * instance/skinned/morph paths remain outside this scope except mapped signs. */
 export class AuthoredLightPreparation {
   private generation = 0;
   private disposed = false;
@@ -15,11 +17,11 @@ export class AuthoredLightPreparation {
 
   constructor(private readonly scene: Scene) {}
 
-  begin(): () => void {
+  begin(driveView = false): () => void {
     this.stop?.();
     if (this.disposed || this.scene.isDisposed) return () => {};
     const generation = ++this.generation;
-    const changed: Mesh[] = [];
+    const changed: AbstractMesh[] = [];
     const release = () => {
       if (this.generation !== generation) return;
       this.generation++;
@@ -38,16 +40,41 @@ export class AuthoredLightPreparation {
     this.stop = release;
     this.selection.selected = this.selection.unsupported = 0;
     const seen = new Map<Material, Set<string>>();
+    const roadMaterials = new Set<Material>();
+    const include = (mesh: AbstractMesh) => {
+      this.selection.selected++;
+      if (!mesh.alwaysSelectAsActiveMesh) {
+        changed.push(mesh);
+        mesh.alwaysSelectAsActiveMesh = true;
+      }
+    };
     const camera = this.scene.activeCamera;
     const pass = camera?.renderPassId ?? this.scene.getEngine().currentRenderPassId;
     try {
       for (const node of this.scene.meshes) {
         const pack = node.metadata?.sourcePack;
-        if (pack !== "architecture-reality" && pack !== "outdoor-artifacts") continue;
+        const road = driveView && (node.metadata?.roadPaint === true ||
+          node.parent?.metadata?.roadSign === true || pack === "landmark-reality" || pack === "campus-exterior");
+        if (!road && pack !== "architecture-reality" && pack !== "outdoor-artifacts") continue;
         if (node.isDisposed() || !node.isEnabled() || !node.isVisible || node.visibility <= 0) continue;
         // alwaysSelect bypasses frustum culling only, not these actual draw gates.
         if (node.scaling.hasAZeroComponent || (camera && !(node.layerMask & camera.layerMask))) continue;
-        const material = node.getMaterialForRenderPass(pass) ?? node.material;
+        const source = node instanceof InstancedMesh ? node.sourceMesh : node;
+        const material = source.getMaterialForRenderPass(pass) ?? source.material;
+        if (road) {
+          // Use the real mesh/instance, so Babylon sees the actual instance buffers,
+          // depth bias and shadow textures during its normal pipeline cache miss.
+          if (!(material instanceof PBRMaterial) || roadMaterials.has(material) ||
+              !(source instanceof Mesh) || !source.geometry || source.skeleton || source.morphTargetManager ||
+              source.bakedVertexAnimationManager || source.hasThinInstances) continue;
+          if (node instanceof InstancedMesh ? node.parent?.metadata?.roadSign !== true :
+              !(node.metadata?.roadPaint && !material.albedoTexture ||
+                pack === "landmark-reality" && material.metadata?.landmarkGlass ||
+                pack === "campus-exterior" && material.bumpTexture && material.zOffset === -3)) continue;
+          roadMaterials.add(material);
+          include(node);
+          continue;
+        }
         if (pack === "architecture-reality") {
           if (!(material instanceof StandardMaterial) || material.metadata?.exteriorOnlyGlass !== true) continue;
         } else if (!(material instanceof PBRMaterial) || material.metadata?.sourcePack !== "outdoor-artifacts") continue;
@@ -73,11 +100,7 @@ export class AuthoredLightPreparation {
         if (!layouts) { layouts = new Set(); seen.set(material, layouts); }
         if (layouts.has(layout)) continue;
         layouts.add(layout);
-        this.selection.selected++;
-        if (!node.alwaysSelectAsActiveMesh) {
-          changed.push(node);
-          node.alwaysSelectAsActiveMesh = true;
-        }
+        include(node);
       }
       return release;
     } catch (error) {

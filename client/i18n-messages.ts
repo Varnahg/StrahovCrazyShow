@@ -518,6 +518,8 @@ export const messages = {
   "NÁHLED OSVĚTLENÍ · skutečný čas je dočasně nahrazený.":
     "LIGHTING PREVIEW · real time is temporarily overridden.",
   "trojúhelníků včetně stínů": "triangles including shadows",
+  "trojúhelníků v hlavním obrazu": "main image triangles",
+  "maximum hlavního obrazu": "peak main image triangles",
   "Počasí na Strahově": "Weather in Strahov",
   "Zdroj se načítá": "Loading source",
   "· vítr": "· wind",

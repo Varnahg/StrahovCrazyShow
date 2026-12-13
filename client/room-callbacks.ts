@@ -1,6 +1,8 @@
 interface RoomCallbackSource {
   onMessage<T>(type: string, callback: (data: T) => void): unknown;
   onLeave(callback: (code: number, reason?: string) => void): unknown;
+  onDrop?(callback: (code: number, reason?: string) => void): unknown;
+  onReconnect?(callback: () => void): unknown;
   onError(callback: (code: number, message?: string) => void): unknown;
 }
 
@@ -20,6 +22,12 @@ export function currentRoomCallbacks(
     },
     onLeave(callback: (code: number, reason?: string) => void) {
       return source.onLeave(guard(callback));
+    },
+    onDrop(callback: (code: number, reason?: string) => void) {
+      return source.onDrop?.(guard(callback));
+    },
+    onReconnect(callback: () => void) {
+      return source.onReconnect?.(guard(callback));
     },
     onError(callback: (code: number, message?: string) => void) {
       return source.onError(guard(callback));

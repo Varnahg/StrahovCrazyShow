@@ -22,6 +22,9 @@ export const TREE_LITTER_LIMITS = Object.freeze({
   high: Object.freeze({ patches: 8, items: 768, triangles: 3072, range: 32 }),
 });
 export const TREE_LITTER_CACHE_LIMIT = 16, TREE_LITTER_PATCH_ITEMS = 192, TREE_LITTER_LIFT = .006;
+export const COMPACT_LITTER_TRIANGLES = 2 * TREE_LITTER_LIMITS.high.items;
+// At most one four-triangle sample for each atlas while warming materials.
+export const LITTER_PREPARATION_TRIANGLES = 2 * 4;
 type Kind = "leaf" | "twig";
 type Source = TreeLitterSource & { empty: boolean; capacity?: number; distance: number; amount: number };
 type Patch = { source: Source; mesh: Mesh; plan: TreeSeasonGeometryPlan; items: number; wanted: number; used: number; bytes: number };
@@ -78,7 +81,8 @@ export class TreeLitter {
   private used = 0;
   private disposed = false;
   private enabled = true;
-  constructor(private readonly scene: Scene, sources: { leafMaterial: PBRMaterial; twigMaterial?: PBRMaterial }) {
+  constructor(private readonly scene: Scene, sources: { leafMaterial: PBRMaterial; twigMaterial?: PBRMaterial },
+    private readonly compact = false) {
     this.stats = { ready: false, preparing: false, activePatches: 0, activeItems: 0, triangles: 0,
       cachedPatches: 0, cacheBytes: 0, generatedPatches: 0, pendingPatches: 0, supportsTwigs: !!sources.twigMaterial };
     try {
@@ -162,7 +166,7 @@ export class TreeLitter {
     const radius = source ? patchRadius(source) : 0;
     const target = preparation ? 1 : patchTarget(source!);
     const positions: number[] = [], normals: number[] = [], uv: number[] = [], colors: number[] = [], indices: number[] = [];
-    const points = new Float64Array(10);
+    const points = new Float64Array(10), heights = new Float64Array(5);
     let count = 0;
     for (let attempt = 0; attempt < target * 4 && count < target; attempt++) {
       const seed = Math.imul(source?.seed ?? 13, 0x45d9f3b) ^ Math.imul(attempt + 1, 0x27d4eb2d);
@@ -182,18 +186,36 @@ export class TreeLitter {
         if (!this.pointAllowed((points[i * 2] + points[next * 2]) / 2, (points[i * 2 + 1] + points[next * 2 + 1]) / 2)) valid = false;
       }
       if (!valid) continue;
-      const offset = count * 5, lift = TREE_LITTER_LIFT + sampleHash(seed + 5) * .002;
-      for (let i = 0; i < 5; i++) {
-        const px = points[i * 2], pz = points[i * 2 + 1], n = preparation ? { x: 0, y: 1, z: 0 } : groundNormal(px, pz);
-        positions.push(px, (preparation ? 0 : groundHeight(px, pz)) + lift, pz); normals.push(n.x, n.y, n.z);
-        uv.push(part.u0 + (CORNERS[i][0] + .5) * (part.u1 - part.u0), part.v0 + (CORNERS[i][1] + .5) * (part.v1 - part.v0));
-        colors.push(1, 1, 1, .5);
+      const offset = positions.length / 3, lift = TREE_LITTER_LIFT + sampleHash(seed + 5) * .002;
+      if (!preparation)
+        for (let i = 0; i < 5; i++) heights[i] = groundHeight(points[i * 2], points[i * 2 + 1]);
+      let corners = 5, diagonal = 0;
+      if (this.compact) {
+        // The two triangulations differ most at the centre. Retain its exact
+        // sample wherever a source triangle edge would lift or bury the decal.
+        const first = Math.abs((heights[0] + heights[2]) * .5 - heights[4]);
+        const second = Math.abs((heights[1] + heights[3]) * .5 - heights[4]);
+        if (Math.min(first, second) <= .0005) {
+          corners = 4;
+          diagonal = first <= second ? 0 : 1;
+        }
       }
-      for (let corner = 0; corner < 4; corner++) indices.push(offset + 4, offset + (corner + 1) % 4, offset + corner);
+      for (let i = 0; i < corners; i++) {
+        const px = points[i * 2], pz = points[i * 2 + 1], n = preparation ? { x: 0, y: 1, z: 0 } : groundNormal(px, pz);
+        positions.push(px, heights[i] + lift, pz); normals.push(n.x, n.y, n.z);
+        uv.push(part.u0 + (CORNERS[i][0] + .5) * (part.u1 - part.u0), part.v0 + (CORNERS[i][1] + .5) * (part.v1 - part.v0));
+        colors.push(1, 1, 1, count);
+      }
+      if (corners === 4) {
+        if (!diagonal) indices.push(offset, offset + 2, offset + 1, offset, offset + 3, offset + 2);
+        else indices.push(offset + 1, offset, offset + 3, offset + 1, offset + 3, offset + 2);
+      } else {
+        for (let corner = 0; corner < 4; corner++) indices.push(offset + 4, offset + (corner + 1) % 4, offset + corner);
+      }
       count++;
     }
     if (!count) return;
-    for (let item = 0; item < count; item++) for (let v = 0; v < 5; v++) colors[(item * 5 + v) * 4 + 3] = Math.round((item + .5) / count * 65535) / 65535;
+    for (let i = 3; i < colors.length; i += 4) colors[i] = Math.round((colors[i] + .5) / count * 65535) / 65535;
     const mesh = new Mesh(preparation ? "tree litter preparation " + kind : "tree litter " + source!.id, this.scene);
     try {
       mesh.setEnabled(false);
@@ -239,8 +261,9 @@ export class TreeLitter {
     this.candidates.sort((a, b) => a.distance - b.distance || a.id.localeCompare(b.id));
     for (const patch of this.cache.values()) patch.wanted = 0;
     let available = limit.items, active = 0, created = false, pending = 0;
+    let remainingIndices = COMPACT_LITTER_TRIANGLES * 3;
     for (const source of this.candidates) {
-      if (!available || active >= limit.patches) break;
+      if (!available || active >= limit.patches || remainingIndices < 6) break;
       let patch = this.cache.get(source.id);
       if (!patch) {
         if (created) { pending++; continue; }
@@ -256,6 +279,12 @@ export class TreeLitter {
         this.cache.set(source.id, patch);
       }
       patch.wanted = Math.min(available, Math.floor(patch.items * source.amount));
+      if (this.compact) {
+        // Whole components in seasonal order, including the occasional
+        // four-triangle terrain fit. Each item has a unique ascending rank.
+        while (patch.wanted && patch.plan.indexEnds[patch.wanted - 1] > remainingIndices) patch.wanted--;
+        if (patch.wanted) remainingIndices -= patch.plan.indexEnds[patch.wanted - 1];
+      }
       if (patch.wanted) { available -= patch.wanted; active++; patch.used = ++this.used; }
     }
     for (const patch of this.cache.values()) {
@@ -267,7 +296,7 @@ export class TreeLitter {
   private refreshStats() {
     this.stats.activePatches = this.stats.activeItems = this.stats.triangles = this.stats.cacheBytes = 0;
     for (const patch of this.cache.values()) {
-      if (patch.mesh.isEnabled()) { this.stats.activePatches++; this.stats.activeItems += patch.mesh.subMeshes[0].indexCount / 12; this.stats.triangles += patch.mesh.subMeshes[0].indexCount / 3; }
+      if (patch.mesh.isEnabled()) { this.stats.activePatches++; this.stats.activeItems += patch.wanted; this.stats.triangles += patch.mesh.subMeshes[0].indexCount / 3; }
       this.stats.cacheBytes += patch.bytes;
     }
     this.stats.cachedPatches = this.cache.size;

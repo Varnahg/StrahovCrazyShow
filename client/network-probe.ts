@@ -23,6 +23,10 @@ export type ProbePoll =
   | null;
 export type ProbeMeasurement = NetworkProbeReply & {
   rawRoundTripMs: number;
+  /** Receipt at the owning socket, before any delayed handoff to the page. */
+  socketRoundTripMs?: number;
+  pageDeliveryMs?: number;
+  socketReceivedAtMs?: number;
   measuredAt: number;
   contaminated: boolean;
   blockedOverlapMs: number;
@@ -146,7 +150,7 @@ export class NetworkProbe {
     return { kind: "sent", nonce };
   }
 
-  receive(reply: NetworkProbeReply): ProbeMeasurement | null {
+  receive(reply: NetworkProbeReply, socketReceipt?: number): ProbeMeasurement | null {
     if (
       this.disposed ||
       !this.active ||
@@ -162,13 +166,17 @@ export class NetworkProbe {
     const now = this.options.now(),
       sentAt = this.pending.sentAt;
     if (!Number.isFinite(now) || now < sentAt) return null;
+    // Both endpoints are on the page's monotonic clock. Include the outbound
+    // handoff conservatively, and ignore invalid, stale or future evidence.
+    const observed = socketReceipt !== undefined && Number.isFinite(socketReceipt) &&
+      socketReceipt >= sentAt && socketReceipt <= now ? socketReceipt : now;
     // Entries may have been queued while a long frame held the observer's own
     // delivery callback. Drain them before trusting this scheduling-sensitive RTT.
     if (this.source) this.record(this.source.takeRecords());
     const intervals = this.tasks
       .map((task) => [
         Math.max(sentAt, task.startTime),
-        Math.min(now, task.startTime + task.duration),
+        Math.min(observed, task.startTime + task.duration),
       ])
       .filter(([a, b]) => b > a)
       .sort((a, b) => a[0] - b[0]);
@@ -183,7 +191,7 @@ export class NetworkProbe {
     const rawRoundTripMs = now - sentAt;
     if (contaminated) this.contaminatedSamples++;
     else {
-      this.predictionRtt = rawRoundTripMs;
+      this.predictionRtt = observed - sentAt;
       this.acceptedSamples++;
     }
     const measurement: ProbeMeasurement = {
@@ -192,6 +200,9 @@ export class NetworkProbe {
       serverTimeMs: reply.serverTimeMs,
       rawRoundTripMs,
       measuredAt: now,
+      ...(observed!==now ? {
+        socketRoundTripMs:observed-sentAt, pageDeliveryMs:now-observed, socketReceivedAtMs:observed,
+      } : {}),
       contaminated,
       blockedOverlapMs,
       overlappingLongTasks: intervals.length,

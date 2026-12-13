@@ -4,6 +4,7 @@ import { NullEngine } from "@babylonjs/core/Engines/nullEngine";
 import { Scene } from "@babylonjs/core/scene";
 import { FreeCamera } from "@babylonjs/core/Cameras/freeCamera";
 import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
+import { BoundingInfo } from "@babylonjs/core/Culling/boundingInfo";
 import { MeshBuilder } from "@babylonjs/core/Meshes/meshBuilder";
 import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
 import { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial";
@@ -15,6 +16,7 @@ import { DirectionalLight } from "@babylonjs/core/Lights/directionalLight";
 import { PointLight } from "@babylonjs/core/Lights/pointLight";
 import { Vector3, Quaternion } from "@babylonjs/core/Maths/math.vector";
 import { VehicleLighting } from "../client/vehicle-lighting";
+import { EnabledMeshCandidates } from "../client/active-mesh-candidates";
 import manifest from "../shared/data/assets/vehicles-manifest.json";
 import { applyArtLighting } from "../client/art-lighting";
 import { sunState, moonState } from "../shared/weather";
@@ -295,6 +297,65 @@ test("shadow candidates reuse storage while empty transitions and moved/reenable
   ]);
 });
 
+test("the beam reuses synchronized bounds without forcing the same parent for every sibling", t => {
+  const { scene, root, lighting } = fixture(t);
+  const parent = new TransformNode("fixed building",scene);
+  const children = Array.from({length:24},(_,i) => box(scene,"part"+i,0,1,6+i));
+  for (const mesh of children) mesh.parent = parent;
+  parent.computeWorldMatrix(true);
+  for (const mesh of children) mesh.computeWorldMatrix();
+  let rebuilt = 0;
+  parent.onAfterWorldMatrixUpdateObservable.add(()=>rebuilt++);
+  parent.position.x = 100;
+  scene.incrementRenderId();
+  lighting.update(root,1,true,"medium");
+  assert.equal(rebuilt,1);
+  assert.equal(lighting.light.getShadowGenerator()!.getShadowMap()!.renderList!.length,0);
+  scene.incrementRenderId();
+  parent.position.x = 0;
+  root.position.x += 3;
+  lighting.update(root,1,true,"medium");
+  assert.equal(rebuilt,2);
+  assert.deepEqual(lighting.light.getShadowGenerator()!.getShadowMap()!.renderList!.map(m=>m.name),children.map(m=>m.name));
+  scene.incrementRenderId();
+  root.position.x -= 3;
+  lighting.update(root,1,true,"medium");
+  assert.equal(rebuilt,2);
+});
+
+test("the beam observes parent motion, reparenting, edits and replacements even in one render id", t => {
+  const {scene, root, lighting}=fixture(t,"player");
+  const far=new TransformNode("parking slot",scene), near=new TransformNode("driver",scene);
+  const mesh=box(scene,"wheel",0,1,5);
+  mesh.parent=far;
+  const refresh=()=>{
+    root.position.x=root.position.x===0?3:0;
+    lighting.update(root,1,true,"medium");
+    return lighting.light.getShadowGenerator()!.getShadowMap()!.renderList!.map(m=>m.name);
+  };
+  assert.deepEqual(refresh(),["wheel"]);
+  far.position.x=100;
+  assert.deepEqual(refresh(),[]);
+  mesh.parent=near;
+  assert.deepEqual(refresh(),["wheel"]);
+  mesh.position.x=100;
+  assert.deepEqual(refresh(),[]);
+  mesh.position.x=0;
+  mesh.markAsDirty();
+  assert.deepEqual(refresh(),["wheel"]);
+  const end=new Vector3(100,0,0);
+  mesh.setBoundingInfo(new BoundingInfo(end,end.add(Vector3.One()),mesh.worldMatrixFromCache));
+  assert.deepEqual(refresh(),[]);
+  mesh.refreshBoundingInfo();
+  assert.deepEqual(refresh(),["wheel"]);
+  const replacement=box(scene,"replacement",0,1,6);
+  mesh.dispose();
+  lighting.update(root,1,true,"medium");
+  assert.deepEqual(lighting.light.getShadowGenerator()!.getShadowMap()!.renderList!.map(m=>m.name),[replacement.name]);
+  lighting.dispose();
+  assert.doesNotThrow(()=>replacement.dispose());
+});
+
 test("actual shadow frustum rejects behind/lateral/far/glass/faded/disabled casters while retaining crossing large bounds", (t) => {
   const { scene, root, lighting } = fixture(t);
   box(scene, "inside", 0, 0.6, 8);
@@ -334,6 +395,47 @@ test("actual shadow frustum rejects behind/lateral/far/glass/faded/disabled cast
     selection(scene, lighting).map((mesh) => mesh.name),
     ["behind"],
   );
+});
+
+test("a deferred disabled part moved into the beam returns even after the broad scan",t=>{
+  const {scene,root,lighting}=fixture(t);
+  const group=new TransformNode("inactive level",scene);
+  const moved=box(scene,"part",0,.6,8);
+  moved.parent=group;
+  group.position.x=100;
+  group.setEnabled(false);
+  const owner=new EnabledMeshCandidates(scene,scene.getActiveMeshCandidates);
+  lighting.update(root,1,true,"medium");
+  assert.deepEqual(selection(scene,lighting),[]);
+  group.position.x=0;
+  root.position.z+=3;
+  lighting.update(root,1,true,"medium");
+  assert.deepEqual(selection(scene,lighting),[]);
+  group.setEnabled(true);
+  assert.ok(selection(scene,lighting).includes(moved));
+  group.setEnabled(false);
+  group.position.x=100;
+  root.position.z-=3;
+  lighting.update(root,1,true,"medium");
+  owner.dispose();
+  group.setEnabled(true);
+  assert.deepEqual(selection(scene,lighting),[]);
+});
+
+test("the beam sees synchronous registration and replacement between update and draw",t=>{
+  const {scene,root,lighting}=fixture(t);
+  const owner=new EnabledMeshCandidates(scene,scene.getActiveMeshCandidates);
+  lighting.update(root,1,true,"medium");
+  const first=box(scene,"added now",0,.6,10);
+  scene.getActiveMeshCandidates();
+  assert.ok(selection(scene,lighting).includes(first));
+  first.dispose();
+  const second=box(scene,"replaced now",0,.6,9);
+  lighting.update(root,1,true,"medium");
+  const added=box(scene,"last arrival",0,.6,11);
+  scene.getActiveMeshCandidates();
+  assert.deepEqual(selection(scene,lighting).map(m=>m.name),[second.name,added.name]);
+  owner.dispose();
 });
 
 test("reactivation, low-to-shadow return, large pose changes and new meshes invalidate stale broad phase immediately", (t) => {

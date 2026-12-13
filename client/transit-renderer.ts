@@ -1,4 +1,5 @@
 import type { Scene } from "@babylonjs/core/scene";
+import type { AssetContainer } from "@babylonjs/core/assetContainer";
 import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import { Mesh } from "@babylonjs/core/Meshes/mesh";
 import { MeshBuilder } from "@babylonjs/core/Meshes/meshBuilder";
@@ -28,6 +29,7 @@ import {
 import { AvatarAnimator } from "./animation";
 import { AvatarLodController } from "./avatar-lod";
 import { acquireCarPack, CAR_PACK_MANIFEST } from "./car-pack";
+import { createBudgetBus } from "./transit-bus-geometry";
 import busManifest from "../shared/data/assets/transit-manifest.json";
 
 type VehicleVisual = {
@@ -57,6 +59,8 @@ export class TransitRenderer {
   readonly ready: Promise<void>;
   private busSources: Mesh[] = [];
   private busLowSources: Mesh[] = [];
+  private busContainers: AssetContainer[] = [];
+  private budgetBus?: ReturnType<typeof createBudgetBus>;
   private carPack?: Awaited<ReturnType<typeof acquireCarPack>>;
   private buses = new Map<string, VehicleVisual>();
   private cars = new Map<string, VehicleVisual>();
@@ -72,14 +76,11 @@ export class TransitRenderer {
   constructor(
     private scene: Scene,
     private sourceGround: (x: number, z: number) => number = groundHeight,
+    private readonly triangleBudget = false,
   ) {
     this.pool = new AvatarPrimitivePool(scene);
     this.ready = Promise.all([
-      this.loadSources("/models/transit/strahov-city-bus.glb", this.busSources),
-      this.loadSources(
-        "/models/transit/strahov-city-bus-low.glb",
-        this.busLowSources,
-      ),
+      this.loadBuses(),
       acquireCarPack(scene).then((acquired) => {
         if (this.disposed || this.scene.isDisposed) acquired.release();
         else this.carPack = acquired;
@@ -93,24 +94,47 @@ export class TransitRenderer {
         console.error("Transit models could not be loaded", error);
       });
   }
-  private async loadSources(url: string, target: Mesh[]) {
+  private async loadBuses() {
+    if (this.triangleBudget) {
+      this.budgetBus = createBudgetBus(this.scene);
+      this.busSources = this.budgetBus.meshes;
+      for (const source of this.busSources) {
+        this.setBusLamps(source);
+        this.prepareBusSource(source, "budget");
+      }
+      return;
+    }
+    await Promise.all([
+      this.loadSources(busManifest.model, this.busSources, "near"),
+      this.loadSources(busManifest.lowModel, this.busLowSources, "far"),
+    ]);
+  }
+  private setBusLamps(mesh: Mesh) {
+    const material = mesh.material;
+    if (!material || !("emissiveColor" in material)) return;
+    if (material.name === "lamp" || /headlight/i.test(material.name))
+      material.emissiveColor = new Color3(0.65, 0.62, 0.54);
+    if (material.name === "tail" || /rear light/i.test(material.name))
+      material.emissiveColor = new Color3(0.6, 0.025, 0.01);
+  }
+  private prepareBusSource(source: Mesh, lod: "near" | "far" | "budget") {
+    source.isVisible = false;
+    source.isPickable = false;
+    source.metadata = { ...source.metadata, assetId: "strahov-city-bus", lod };
+  }
+  private async loadSources(url: string, target: Mesh[], lod: "near" | "far") {
     const container = await LoadAssetContainerAsync(url, this.scene);
     if (this.disposed || this.scene.isDisposed) {
       container.dispose();
       return;
     }
-    // Blender bus is already batched. Merge car parts by material once.
+    this.busContainers.push(container);
+    // Keep independently animated door and axle groups separate.
     const groups = new Map<string, Mesh[]>();
     for (const mesh of container.meshes) {
       if (!(mesh instanceof Mesh) || !mesh.getTotalVertices()) continue;
       mesh.computeWorldMatrix(true);
-      const material = mesh.material;
-      if (material && "emissiveColor" in material) {
-        if (material.name === "lamp" || /headlight/i.test(material.name))
-          material.emissiveColor = new Color3(0.65, 0.62, 0.54);
-        if (material.name === "tail" || /rear light/i.test(material.name))
-          material.emissiveColor = new Color3(0.6, 0.025, 0.01);
-      }
+      this.setBusLamps(mesh);
       const moving = /^(Door|Wheel)/.test(mesh.name)
         ? mesh.name.split("_")[0]
         : "Body";
@@ -130,18 +154,19 @@ export class TransitRenderer {
       );
       if (!merged) continue;
       merged.name = key;
-      merged.isVisible = false;
-      merged.isPickable = false;
+      this.prepareBusSource(merged, lod);
       target.push(merged);
     }
   }
   private makeVehicle(id: string, sources: Mesh[]): VehicleVisual {
     const root = new TransformNode(id, this.scene),
       doors: InstancedMesh[] = [];
+    root.metadata = { assetId: "strahov-city-bus", lod: sources[0]?.metadata?.lod };
     const wheels = new Map<string, TransformNode>();
     for (const source of sources) {
       const instance = source.createInstance(`${id}:${source.name}`);
       instance.parent = root;
+      instance.metadata = { ...root.metadata };
       instance.isPickable = false;
       if (source.name.startsWith("Door")) doors.push(instance);
       const key = source.name.split(":")[0],
@@ -216,6 +241,7 @@ export class TransitRenderer {
       plane.position.set(p.x, p.y, p.z);
       plane.rotation.y = p.yaw;
       plane.material = material;
+      plane.metadata = { ...visual.root.metadata };
       plane.isPickable = false;
     }
   }
@@ -239,7 +265,7 @@ export class TransitRenderer {
     for (const bus of visibleBuses) {
       let visual = this.buses.get(bus.id);
       const threshold = quality === "low" ? 45 : 90,
-        low = distance(bus.position) > threshold + (visual?.low ? -10 : 10);
+        low = !this.triangleBudget && distance(bus.position) > threshold + (visual?.low ? -10 : 10);
       if (visual && visual.low !== low) {
         visual.root.dispose();
         this.buses.delete(bus.id);
@@ -305,6 +331,8 @@ export class TransitRenderer {
         const rig = this.carPack!.pack.createRig(
           "ambient-car:" + car.id,
           ["#455d6d", "#aeb5b9", "#8e3833", "#343b43"][this.cars.size % 4],
+          true,
+          this.triangleBudget ? "budget" : "adaptive",
         );
         visual = {
           root: rig.root,
@@ -436,6 +464,7 @@ export class TransitRenderer {
     };
   }
   dispose() {
+    if (this.disposed) return;
     this.disposed = true;
     for (const list of [this.buses, this.cars])
       for (const value of list.values()) {
@@ -444,8 +473,19 @@ export class TransitRenderer {
       }
     for (const p of this.passengers.values()) p.rig.root.dispose();
     this.pool.dispose();
-    for (const source of [...this.busSources, ...this.busLowSources])
-      source.dispose();
+    if (this.budgetBus) this.budgetBus.dispose();
+    else {
+      // MergeMeshes created one MultiMaterial per source. Dispose each
+      // wrapper here and its shared children once through their container.
+      for (const source of [...this.busSources, ...this.busLowSources]) {
+        const material = source.material;
+        source.dispose();
+        material?.dispose();
+      }
+      for (const container of this.busContainers) container.dispose();
+      this.busContainers.length = 0;
+      this.busSources.length = this.busLowSources.length = 0;
+    }
     for (const material of this.displays.values()) {
       material.diffuseTexture?.dispose();
       material.dispose();
@@ -453,6 +493,7 @@ export class TransitRenderer {
     this.buses.clear();
     this.cars.clear();
     this.passengers.clear();
+    this.displays.clear();
     this.carPack?.release();
     this.carPack = undefined;
   }

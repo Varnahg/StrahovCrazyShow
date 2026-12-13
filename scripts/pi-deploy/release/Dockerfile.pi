@@ -1,0 +1,29 @@
+# This suffix is appended only on the private ARM64 release builder.
+# Reuse the complete layer chains installed by 1c9f32e4, including public.
+FROM ghcr.io/varnahg/strahovcrazyshow-game@sha256:dcafdfe4bfd6cacbf288bfded56dd304ce7c00c07ff7c8e90a91667d722aa0b0 AS pi-game
+USER root
+WORKDIR /app
+# Changes are confined to the new image, never the running host or its volumes.
+RUN rm -rf /app/dist/assets /app/node_modules /app/server /app/shared /app/scripts
+RUN --mount=type=bind,source=public,target=/input-public \
+    --mount=type=bind,from=build,source=/app,target=/compiled \
+    node /compiled/scripts/pi-deploy/release/compact.mjs
+COPY --from=production-dependencies --chown=node:node /app/node_modules ./node_modules
+COPY --from=build --chown=node:node /app/package.json /app/tsconfig.json ./
+COPY --from=build --chown=node:node /app/server ./server
+COPY --from=build --chown=node:node /app/shared ./shared
+COPY --from=build --chown=node:node /app/dist ./dist
+COPY --from=build --chown=node:node /app/scripts/docker-game-entrypoint.mjs /app/scripts/docker-rag-secrets.mjs ./scripts/
+USER node
+
+FROM ghcr.io/varnahg/strahovcrazyshow-rag-tools@sha256:d1e188470b4edd3655db6f4ca3da5cacc3fbeb5569fe5b4f36345fd2c83690c5 AS pi-tools
+USER root
+WORKDIR /app
+RUN rm -rf /app/node_modules /app/server /app/shared /app/scripts
+COPY --from=rag-tools --chown=node:node /app/node_modules ./node_modules
+COPY --from=rag-tools --chown=node:node /app/package.json /app/tsconfig.json /app/pnpm-lock.yaml /app/pnpm-workspace.yaml ./
+COPY --from=rag-tools --chown=node:node /app/patches ./patches
+COPY --from=rag-tools --chown=node:node /app/server ./server
+COPY --from=rag-tools --chown=node:node /app/shared ./shared
+COPY --from=rag-tools --chown=node:node /app/scripts ./scripts
+USER node

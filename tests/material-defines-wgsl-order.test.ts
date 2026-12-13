@@ -37,6 +37,26 @@ function withPhotoGrassShape(body:{vertex:string;fragment:string}) {
     fragment,
   };
 }
+// The instance-aware tree vertex code also names the ordinary tree's root,
+// scale (one) and wind explicitly. All other historical bytes must match.
+function withTreeWindBasis(body:{vertex:string;fragment:string}) {
+  const before=`let treeWorld = mesh.world;
+let treeGust = sin(uniforms.cleanTreeWind.x*.85+treeWorld[3].x*.07+treeWorld[3].z*.11)*.55+sin(uniforms.cleanTreeWind.x*1.9+treeWorld[3].x*.21)*.22;
+let treeT = clamp((positionUpdated.y-1.5)/8.5,0.0,1.0);
+let treeWeight = smoothstep(1.5,10.0,positionUpdated.y);
+let treeOffset = uniforms.cleanTreeWind.yz*treeGust*.008;
+let treeShear = treeOffset*(6.0*treeT*(1.0-treeT)/8.5);`;
+  const after=`let treeRoot = mesh.world[3].xz;
+let treeScaleY = 1.0;
+let treeWind = uniforms.cleanTreeWind.yz;
+let treeGust = sin(uniforms.cleanTreeWind.x*.85+treeRoot.x*.07+treeRoot.y*.11)*.55+sin(uniforms.cleanTreeWind.x*1.9+treeRoot.x*.21)*.22;
+let treeY = positionUpdated.y*treeScaleY;
+let treeT = clamp((treeY-1.5)/8.5,0.0,1.0);
+let treeWeight = smoothstep(1.5,10.0,treeY);
+let treeOffset = treeWind*treeGust*.008;
+let treeShear = treeOffset*(6.0*treeT*(1.0-treeT)/8.5*treeScaleY);`;
+  return {...body,vertex:replaceOnce(body.vertex,before,after)};
+}
 function withTreeWindValues(values:Record<string,unknown>) {
   assert.equal(values.MATERIALPLUGIN_8,true,'historical shared plugin identity');
   assert.equal(Object.hasOwn(values,'MATERIALPLUGIN_9'),false);
@@ -81,7 +101,8 @@ for(const kind of kinds)test('patched distribution actual native WGSL/order reus
     const expectedMetadata=photoGrass?{...historicalMetadata,leftOverUniforms:[...historicalMetadata.leftOverUniforms,
       {name:'photoGrassShape',type:'vec3f',length:0}]}:historicalMetadata;
     assert.deepEqual(candidate.states[index].metadata,expectedMetadata);
-    assert.deepEqual(candidate.states[index].body,photoGrass?withPhotoGrassShape(baseline.states[index].body):baseline.states[index].body);
+    const body=baseline.states[index].body;
+    assert.deepEqual(candidate.states[index].body,photoGrass?withPhotoGrassShape(body):kind==="wind"?withTreeWindBasis(body):body);
     assert.deepEqual(JSON.parse(JSON.stringify(candidate.states[index].values)),expectedValues);
     assert.equal(candidate.states[index].defines,kind==='wind'?withTreeWindIdentity(expected.states[index].defines,'defines'):expected.states[index].defines);
     for(const stage of [0,1]) {

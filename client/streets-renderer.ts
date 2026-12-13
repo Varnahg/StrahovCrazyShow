@@ -27,6 +27,8 @@ import { surfaceTexturePlan } from "./surface-pack";
 import { chunkStaticMesh } from "./static-submesh-chunks";
 import { enableStaticOpaqueRanges } from "./static-opaque-ranges";
 import { registerDrapedGround } from "./draped-ground-order";
+import { compactDrapedFaces, compactGroundIndices } from "./ground-budget-geometry";
+import { compactStreetQuad, partitionStreetDetails, trimLampFaces } from "./compact-street-details";
 const buildingMasks = rawMap.buildings.map((building) => ({
   outer: building.points as GroundPoint[],
   holes: [],
@@ -41,6 +43,7 @@ export type StreetBuildContext = {
   scene: Scene;
   mat?: (hex: string) => StandardMaterial;
   lights: PointLight[];
+  compactGround?: boolean;
 };
 
 type MappedStreetSurface = {
@@ -297,6 +300,7 @@ export function streetTransitionSegments(
 export function streetTransitionVertexData(
   segments: StreetTransitionSegment[],
   width = 0.035,
+  compactGround = false,
 ) {
   const positions: number[] = [],
     normals: number[] = [],
@@ -322,6 +326,7 @@ export function streetTransitionVertexData(
     positions.push(...data.positions);
     normals.push(...data.normals);
     uvs.push(...data.uvs);
+    const retained: number[] = [];
     for (let i = 0; i < data.indices.length; i += 3) {
       const tri = data.indices.slice(i, i + 3),
         x = tri.reduce((sum, index) => sum + data.positions[index * 3], 0) / 3,
@@ -339,8 +344,10 @@ export function streetTransitionVertexData(
         )
       )
         continue;
-      indices.push(...tri.map((index) => index + offset));
+      retained.push(...tri);
     }
+    const triangles = compactGround ? compactStreetQuad({ ...data, indices: retained }) : retained;
+    for (const index of triangles) indices.push(index + offset);
   }
   const data = new VertexData();
   data.positions = positions;
@@ -357,6 +364,8 @@ let cachedMaterialTransitions: StreetTransitionSegment[] | undefined;
 export function streetVertexData(
   polygons: StreetPolygon[],
   height = STREET_SURFACE_Y,
+  compactAsphalt = false,
+  compactGround = false,
 ) {
   const positions: number[] = [],
     normals: number[] = [],
@@ -382,6 +391,7 @@ export function streetVertexData(
     for (const value of data.positions) positions.push(value);
     for (const value of data.normals) normals.push(value);
     for (const value of data.uvs) uvs.push(value);
+    const retained: number[] | undefined = (compactAsphalt || compactGround) && !containmentFallback ? [] : undefined;
     for (let i = 0; i < data.indices.length; i += 3) {
       const [a, b, c] = data.indices.slice(i, i + 3).map((index) => index * 3);
       const x = (data.positions[a] + data.positions[b] + data.positions[c]) / 3,
@@ -404,11 +414,14 @@ export function streetVertexData(
         )
       )
         continue;
-      indices.push(
-        offset + data.indices[i],
-        offset + data.indices[i + 1],
-        offset + data.indices[i + 2],
-      );
+      if (retained) retained.push(data.indices[i], data.indices[i + 1], data.indices[i + 2]);
+      else indices.push(offset + data.indices[i], offset + data.indices[i + 1], offset + data.indices[i + 2]);
+    }
+    if (retained?.length) {
+      const source = compactAsphalt ? compactDrapedFaces(data.positions, data.normals, retained) : retained;
+      const surface = compactGround ? compactGroundIndices(data.positions, data.normals, source, "pavement") : source;
+      for (const index of surface)
+        indices.push(index + offset);
     }
   }
   const data = new VertexData();
@@ -540,7 +553,7 @@ export function sourceStreetSurfaceGroups() {
 
 export function buildMappedStreetSurface(context: StreetBuildContext, surface: MappedStreetSurface): Mesh {
   const mesh = new Mesh(`mapped-surfaces:${surface.material}`, context.scene);
-  streetVertexData(surface.polygons).applyToMesh(mesh);
+  streetVertexData(surface.polygons, STREET_SURFACE_Y, surface.material === "asphalt", context.compactGround).applyToMesh(mesh);
   mesh.material = surfaceMaterial(context, surface.material);
   mesh.metadata = {
     source: "OpenStreetMap",
@@ -572,7 +585,7 @@ export function buildStreets(context: StreetBuildContext) {
   const transitions = (cachedMaterialTransitions ??=
     streetTransitionSegments());
   if (transitions.length) {
-    const data = streetTransitionVertexData(transitions);
+    const data = streetTransitionVertexData(transitions, 0.035, context.compactGround);
     if (data.indices?.length) {
       const mesh = new Mesh("mapped-flush-material-joints", context.scene),
         material = new StandardMaterial(
@@ -596,6 +609,7 @@ export function buildStreets(context: StreetBuildContext) {
         depthCaster: false,
         shadowCaster: false,
       };
+      if (context.compactGround) partitionStreetDetails(mesh, true);
       meshes.push(mesh);
     }
   }
@@ -630,7 +644,7 @@ export function buildStreets(context: StreetBuildContext) {
     height: number,
     depth: number,
     yaw = 0,
-    light = false,
+    role?: "pole" | "arm" | "lens",
   ) => {
     const mesh = MeshBuilder.CreateBox(
       name,
@@ -639,6 +653,8 @@ export function buildStreets(context: StreetBuildContext) {
     );
     mesh.position.set(x, y, z);
     mesh.rotation.y = yaw;
+    if (context.compactGround && role) trimLampFaces(mesh, role);
+    const light = role === "lens";
     mesh.material = light ? glow : fixtureBodyMaterial;
     mesh.isPickable = false;
     (light ? lightParts : fixtureParts).push(mesh);
@@ -657,6 +673,8 @@ export function buildStreets(context: StreetBuildContext) {
       0.16,
       lamp.height,
       0.16,
+      0,
+      "pole",
     );
     fixture(
       `mapped-lamp:${lamp.id}:base`,
@@ -676,6 +694,7 @@ export function buildStreets(context: StreetBuildContext) {
       0.1,
       0.8,
       lamp.yaw,
+      "arm",
     );
     fixture(
       "lamp housing",
@@ -696,7 +715,7 @@ export function buildStreets(context: StreetBuildContext) {
       0.025,
       0.63,
       lamp.yaw,
-      true,
+      "lens",
     );
     const area = new Mesh("mapped-lamp-pool", context.scene);
     const cx = lamp.x + dx * 0.8,
@@ -712,6 +731,7 @@ export function buildStreets(context: StreetBuildContext) {
       [0, 1, 3, 3, 1, 2],
       STREET_SURFACE_Y + 0.014,
     );
+    if (context.compactGround) poolData.indices = compactStreetQuad(poolData);
     poolData.uvs = [];
     for (let i = 0; i < poolData.positions.length; i += 3)
       poolData.uvs.push(
@@ -768,6 +788,15 @@ export function buildStreets(context: StreetBuildContext) {
         depthCaster: group === fixtureParts ? "opaque" : false,
       };
       mesh.freezeWorldMatrix();
+      if (context.compactGround && group === pools) {
+        partitionStreetDetails(mesh, false);
+        // The transparent overlay never writes depth or casts shadows.
+        // ArtLighting updates its alpha before each scene draw.
+        const observer = context.scene.onBeforeRenderObservable.add(() => {
+          mesh.isVisible = pool.alpha !== 0;
+        });
+        mesh.onDisposeObservable.addOnce(() => context.scene.onBeforeRenderObservable.remove(observer));
+      }
       meshes.push(mesh);
     }
   }
@@ -800,10 +829,9 @@ export function buildStreets(context: StreetBuildContext) {
         cz + crossing.dz * a * 1.35 + normalZ * b * 0.23,
       ]);
       const vd = new VertexData();
-      Object.assign(
-        vd,
-        drapeTriangles(points, [0, 1, 3, 3, 1, 2], STREET_SURFACE_Y + 0.005),
-      );
+      const data = drapeTriangles(points, [0, 1, 3, 3, 1, 2], STREET_SURFACE_Y + 0.005);
+      if (context.compactGround) data.indices = compactStreetQuad(data);
+      Object.assign(vd, data);
       vd.applyToMesh(stripe);
       stripe.material = stripeMaterial;
       stripe.isPickable = false;

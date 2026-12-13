@@ -17,8 +17,51 @@ import {
   LANDMARK_ENTRANCES,
   B6_ENTRY_REFERENCE,
 } from "../client/architecture-reality";
-import { BUILDINGS } from "../shared/world";
+import { BOUNDS, BUILDINGS } from "../shared/world";
 import { B6_LAYOUT } from "../shared/b6-interior";
+import { hasCadBuilding } from "../shared/cad-buildings";
+import { LANDMARK_BUILDING_REPLACEMENTS } from "../shared/landmark-reality";
+
+test("procedural building preview reserves each far model before upgrading detail across the map", t => {
+  const engine = new NullEngine(), scene = new Scene(engine);
+  const buildings = BUILDINGS.filter(
+    building => !LANDMARK_BUILDING_REPLACEMENTS.has(building.id) && !hasCadBuilding(building.id),
+  );
+  const architecture = buildArchitectureReality({ scene, buildings });
+  const meshes = scene.meshes.filter(mesh => mesh.metadata?.sourcePack === "architecture-reality");
+  const active = () => meshes.filter(mesh => mesh.isEnabled());
+  const count = () => active().reduce((sum, mesh) => sum + mesh.getTotalIndices() / 3, 0);
+  try {
+    architecture.update({ x: 110, z: 12 }, "medium");
+    assert.ok(count() > 60_000, "the current uncapped scene is the reference");
+    architecture.setTriangleLimit(60_000);
+    assert.equal(count(), architecture.metrics.farTriangles);
+    const farOwners = new Set(active().map(mesh => mesh.parent));
+    assert.equal(farOwners.size, buildings.length);
+    let anyNear = false, positions = 0, maximum = 0;
+    for (const quality of ["low", "medium", "high"] as const) {
+      for (let x = BOUNDS.minX; x <= BOUNDS.maxX; x += 32) {
+        for (let z = BOUNDS.minZ; z <= BOUNDS.maxZ; z += 32) {
+          architecture.update({ x, z }, quality);
+          const visible = active(), selected = new Map(visible.map(mesh => [mesh.parent, mesh.metadata.lod]));
+          assert(visible.every(mesh => selected.get(mesh.parent) === mesh.metadata.lod));
+          assert.equal(selected.size, farOwners.size);
+          const triangles = visible.reduce((sum, mesh) => sum + mesh.getTotalIndices() / 3, 0);
+          assert(triangles <= 60_000);
+          maximum = Math.max(maximum, triangles);
+          positions++;
+          anyNear ||= visible.some(mesh => mesh.metadata.lod === "near");
+        }
+      }
+    }
+    assert.ok(anyNear, "the preview keeps detail when it fits");
+    t.diagnostic(`${positions} positions and quality combinations, maximum ${maximum} procedural building triangles`);
+  } finally {
+    architecture.dispose();
+    scene.dispose();
+    engine.dispose();
+  }
+});
 
 test("headless architecture retains authored texture recipes without requesting their images", () => {
   const engine = new NullEngine(),

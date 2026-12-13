@@ -26,7 +26,7 @@ import { StableLightState } from "../client/stable-light-state";
 import { GltfLightBudget } from "../client/gltf-light-budget";
 import { prepareLightVariants } from "../client/light-preparation";
 import { prepareRenderQualities } from "../client/render-quality-preparation";
-import { MANUAL_HARDWARE_SCALING } from "../shared/render-quality";
+import { MANUAL_HARDWARE_SCALING, createRenderPreferences, toCustomRenderPreferences } from "../shared/render-quality";
 import { PhotographicGrass } from "../client/photographic-grass";
 import { acquireGrassResources } from "../client/photo-grass-resources";
 import { VegetationController, type VegetationInput } from "../client/vegetation";
@@ -538,6 +538,77 @@ test("low WebGPU actual Game prepares two car variants before original13 and sub
   for (const n of [0, 1])
     assert.deepEqual(await f.drive(n), f.stages.get(`vehicle-${n}`)!.effects);
   assert.equal(f.counts().programs, before);
+});
+
+test("manual Medium WebGPU warms the actual headlight receivers before the first drive", async t => {
+  const f = fixture(t, "medium", true);
+  f.game.adaptive.preferences = createRenderPreferences("medium");
+  const result = await f.finish(f.startAllQualities());
+  assert.equal(result.status, "complete");
+  assert.equal(f.invariant(), f.initial);
+  const oldPrograms = f.counts().programs;
+  const before = f.beam.light.getShadowGenerator()?.getShadowMap();
+  const actual = [];
+  for (const n of [0, 1, 2]) {
+    const effects = await f.drive(n);
+    const prepared = f.stages.get(`vehicle-${n}`);
+    actual.push({ n, newPrograms: f.counts().programs - oldPrograms, points: prepared?.points,
+      reuse: effects.every((effect,i) => effect === prepared?.effects[i]) });
+  }
+  t.diagnostic(JSON.stringify({ actual, stages:result.stages.length, before:before?.getSize().width }));
+  assert.ok(before, "headlight shadow map was not prepared");
+  assert.equal(before.getSize().width, 256);
+  assert.equal(before, f.beam.light.getShadowGenerator()?.getShadowMap());
+  assert.ok(actual.every(r => r.reuse && r.points === r.n && r.newPrograms === 0));
+  for (const n of [0, 1, 2]) {
+    const s = f.stages.get(`vehicle-${n}`)!;
+    assert.ok(s.car && !s.parked && s.beam && s.shadow && s.draws>=2);
+  }
+  assert.equal(f.game.preparingRenderQuality, false);
+});
+
+test("manual Medium cancels the real beam lease and keeps late quality changes on restore", async t => {
+  for (const end of ["timeout", "cancel", "higher-quality"] as const) {
+    const f = fixture(t, "medium", true);
+    f.game.adaptive.preferences = createRenderPreferences("medium");
+    const pending = f.startAllQualities();
+    await f.until("vehicle-0");
+    assert.ok(f.beam.light.isEnabled());
+    if (end === "timeout") f.advanceClock(120001);
+    else if (end === "cancel") f.game.cancelLightPreparation();
+    else {
+      f.requested.quality = "high";
+      f.game.adaptive.preferences = createRenderPreferences("high");
+    }
+    const result = await f.finish(pending);
+    assert.equal(result.status, end === "higher-quality" ? "complete" : end === "cancel" ? "disposed" : "timeout");
+    assert.equal(f.car.isEnabled(false), false);
+    assert.equal(f.parked.isEnabled(false), true);
+    assert.equal(f.beam.light.isEnabled(), false);
+    assert.equal(f.game.cancelLightPreparation, undefined);
+    assert.equal(f.game.preparingRenderQuality, false);
+    if (end === "higher-quality") {
+      assert.equal(f.game.quality, "high");
+      await f.drive(0);
+      assert.equal(f.beam.light.getShadowGenerator()?.getShadowMap()?.getSize().width,512);
+    }
+  }
+});
+
+test("in-game Medium application and Custom settings never borrow the startup car", async t => {
+  const f = fixture(t, "medium", true);
+  f.game.adaptive.preferences = createRenderPreferences("medium");
+  const change = await f.finish(f.start());
+  assert.equal(change.status,"complete");
+  assert.ok(change.stages.every((s: {stage:string})=>!s.stage.startsWith("vehicle-")));
+  const manual = toCustomRenderPreferences(f.game.getEffectiveVisualSettings());
+  f.game.adaptive.preferences = { ...manual, features: { ...manual.features, shadows: false } };
+  f.beam.setShadowsEnabled(false);
+  const custom = await f.finish(f.startAllQualities());
+  assert.equal(custom.status, "complete");
+  assert.ok(custom.stages.every((s: {stage:string})=>!s.stage.startsWith("vehicle-")));
+  assert.equal(f.counts().visualWrites,0);
+  assert.equal(f.invariant(),f.initial);
 });
 
 test("medium WebGPU and low WebGL retain original13/9 without leasing vehicle roots", async (t) => {

@@ -7,7 +7,7 @@ test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
 
 case "${1:?choose game or tools}" in
   game)
-    target=runtime
+    target=pi-game
     package=strahovcrazyshow-game
     node scripts/check-lfs-assets.mjs
     git lfs fsck --objects
@@ -18,7 +18,7 @@ case "${1:?choose game or tools}" in
     rm -rf -- "$lfs_objects"
     ;;
   tools)
-    target=rag-tools
+    target=pi-tools
     package=strahovcrazyshow-rag-tools
     ;;
   *) exit 2 ;;
@@ -28,10 +28,12 @@ df -h . /var/lib/docker
 bash scripts/pi-deploy/release/assert-private.sh "$package"
 printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 metadata=$(mktemp)
+recipe=$(mktemp)
+cat Dockerfile scripts/pi-deploy/release/Dockerfile.pi > "$recipe"
 builder="strahov-${1}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 docker buildx create --name "$builder" --driver docker-container
-trap 'docker buildx rm "$builder"; rm -f -- "$metadata"' EXIT
-docker buildx build --builder "$builder" --platform linux/arm64 --target "$target" \
+trap 'docker buildx rm "$builder"; rm -f -- "$metadata" "$recipe"' EXIT
+docker buildx build --builder "$builder" --platform linux/arm64 --target "$target" --file "$recipe" \
   --build-arg SOURCE_DATE_EPOCH=0 --provenance=false --sbom=false \
   --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
   --label "org.opencontainers.image.revision=$RELEASE_COMMIT" \

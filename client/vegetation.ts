@@ -1,6 +1,8 @@
 import { PhotographicGrass, type PhotoGrassStats } from "./photographic-grass";
 import { TreeRenderer } from "./tree-renderer";
-import { TreeLitter, type TreeLitterStats } from "./tree-litter";
+import { COMPACT_LITTER_TRIANGLES, LITTER_PREPARATION_TRIANGLES, TreeLitter, type TreeLitterStats } from "./tree-litter";
+import { FLOWER_LIMITS } from "./ground-flowers";
+import { CANDIDATE_LOD_TRIANGLES } from "./photo-grass-budget";
 import type { TreeRenderStats } from "./tree-renderer";
 import type { TreeAssetFile, TreePilotOptions } from "../shared/tree-asset-types";
 import type { TreeSeasonState } from "../shared/tree-season";
@@ -19,6 +21,7 @@ import { Vector3, Quaternion, Matrix } from "@babylonjs/core/Maths/math.vector";
 import { BoundingInfo } from "@babylonjs/core/Culling/boundingInfo";
 import { createGrassMaterial, type GrassWindState } from "./grass-material";
 import { chunkStaticMesh } from "./static-submesh-chunks";
+import { compactLandcover } from "./ground-budget-geometry";
 import { enableStaticOpaqueRanges } from "./static-opaque-ranges";
 import { registerDrapedGround } from "./draped-ground-order";
 import { GrassPatchSelection } from "./vegetation-selection";
@@ -49,7 +52,14 @@ export type VegetationTreeOptions = {
   visualFeatures?: VegetationVisualFeatures;
   treePilot?: TreePilotOptions;
   treeCatalog?: TreeAssetFile;
+  treeTriangleLimit?: number;
+  treePrototypeLimit?: number;
+  groundVegetationTriangleLimit?: number;
 };
+
+// Keep preparation independent of live roots. The retained helpers render
+// one FAR lawn clump, one FAR flower (32 triangles at most) and both litter maps.
+const preparationTriangles = CANDIDATE_LOD_TRIANGLES.far + 32 + LITTER_PREPARATION_TRIANGLES;
 
 function authoredSurfaceTexture(scene: Scene, color: string) {
   const base = Color3.FromHexString(color),
@@ -83,6 +93,7 @@ function authoredSurfaceTexture(scene: Scene, color: string) {
 export function buildLandcover(
   scene: Scene,
   excludeAreas: ReadonlySet<string> = new Set(),
+  compactGround = false,
 ) {
   const groups = new Map<string, Mesh[]>();
   const materials = new Map<string, StandardMaterial>();
@@ -124,20 +135,21 @@ export function buildLandcover(
       scene,
     );
     const data = new VertexData();
-    const draped = drapeTriangles(
-      area.points,
-      earcut(area.points.flat(), undefined, 2),
-      surfaceElevation(area),
-    );
-    Object.assign(data, draped);
-    data.uvs = [];
-    for (let i = 0; i < draped.positions.length; i += 3)
-      data.uvs.push(draped.positions[i] / 5, draped.positions[i + 2] / 5);
+    const elevation = surfaceElevation(area);
+    const draped = drapeTriangles(area.points, earcut(area.points.flat(), undefined, 2), elevation);
+    if (compactGround) Object.assign(data, compactLandcover(area.points, elevation, draped));
+    else {
+      Object.assign(data, draped);
+      data.uvs = [];
+      for (let i = 0; i < draped.positions.length; i += 3)
+        data.uvs.push(draped.positions[i] / 5, draped.positions[i + 2] / 5);
+    }
     data.applyToMesh(mesh);
     mesh.material = material;
     mesh.isPickable = false;
     mesh.metadata = {
       sourceFootprintId: area.osmId,
+      sourceTriangles: draped.indices.length / 3,
       source: area.source,
       referenceId: area.referenceId,
       provenance: area.provenance ?? "OSM mapped surface",
@@ -152,6 +164,8 @@ export function buildLandcover(
       id: mesh.metadata.sourceFootprintId,
       referenceId: mesh.metadata.referenceId,
       source: mesh.metadata.source,
+      sourceTriangles: mesh.metadata.sourceTriangles,
+      triangles: mesh.getTotalIndices() / 3,
     }));
     const merged = Mesh.MergeMeshes(
       meshes,
@@ -189,6 +203,7 @@ export type VegetationInput = {
   season?: TreeSeasonState;
 };
 export type VegetationStats = TreeRenderStats & {
+  groundVegetationTriangleLimit?: number;
   treeLitter?: TreeLitterStats;
   mappedTrees: number;
   inferredTrees: number;
@@ -264,6 +279,7 @@ export class VegetationController {
   private materials: (PBRMaterial | StandardMaterial)[] = [];
   private visualFeatures: VegetationVisualFeatures;
   private readonly legacyGrass: boolean;
+  private readonly lawnTriangleLimit?: number;
   private photographicLoading?: Promise<void>;
   private grassIndexLevels!: {
     low: number[];
@@ -303,7 +319,18 @@ export class VegetationController {
       visibleGrassTiles: 0,
       visibleGrassClumps: 0,
     };
-    this.treeRenderer = new TreeRenderer(scene, { treePilot: options.treePilot, treeCatalog: options.treeCatalog, stats: this.stats, detailMode: this.visualFeatures.trees });
+    const limit = options.groundVegetationTriangleLimit;
+    if (limit !== undefined) {
+      this.lawnTriangleLimit = limit - COMPACT_LITTER_TRIANGLES - preparationTriangles;
+      if (!Number.isSafeInteger(limit) || this.lawnTriangleLimit < FLOWER_LIMITS.high.triangles + CANDIDATE_LOD_TRIANGLES.near)
+        throw Error("Ground vegetation budget cannot cover the mandatory flower, litter and grass geometry");
+      this.stats.groundVegetationTriangleLimit = limit;
+    }
+    this.treeRenderer = new TreeRenderer(scene, {
+      treePilot: options.treePilot, treeCatalog: options.treeCatalog, treeTriangleLimit: options.treeTriangleLimit,
+      treePrototypeLimit: options.treePrototypeLimit,
+      stats: this.stats, detailMode: this.visualFeatures.trees,
+    });
     if (this.legacyGrass && this.visualFeatures.groundVegetation) this.initializeLegacyGrass();
   }
   private initializeLegacyGrass() {
@@ -375,7 +402,10 @@ export class VegetationController {
     if (this.disposed || this.scene.isDisposed || !this.visualFeatures.groundVegetation) return;
     if (this.photographicGrass) { this.photographicGrass.setEnabled(true); await this.photographicGrass.ensureFlowersLoaded(); return; }
     if (!this.photographicLoading) this.photographicLoading = (async () => {
-      const grass = await PhotographicGrass.load(this.scene, { isEnabled: () => !this.disposed && this.visualFeatures.groundVegetation });
+      const grass = await PhotographicGrass.load(this.scene, {
+        isEnabled: () => !this.disposed && this.visualFeatures.groundVegetation,
+        triangleLimit: this.lawnTriangleLimit,
+      });
       if (this.disposed || this.scene.isDisposed) { grass.dispose(); return; }
       grass.setEnabled(this.visualFeatures.groundVegetation);
       this.photographicGrass = grass; this.stats.photographicGrass = grass.stats;
@@ -396,7 +426,7 @@ export class VegetationController {
     if (this.disposed || this.scene.isDisposed || !this.visualFeatures.groundVegetation || this.treeLitter) return;
     const materials = this.treeRenderer.litterMaterials;
     if (!materials) return;
-    const litter = new TreeLitter(this.scene, materials);
+    const litter = new TreeLitter(this.scene, materials, this.lawnTriangleLimit !== undefined);
     try { litter.setTrees(this.treeRenderer.litterSources()); }
     catch (error) { litter.dispose(); throw error; }
     this.treeLitter = litter; this.stats.treeLitter = litter.stats;
@@ -422,6 +452,9 @@ export class VegetationController {
     if (this.disposed || !this.visualFeatures.groundVegetation) return;
     this.ensureTreeLitter(); this.treeLitter?.setEnabled(true);
   }
+
+  get minimumTreeTriangles() { return this.treeRenderer.minimumTriangles; }
+  setTreeTriangleLimit(limit: number) { this.treeRenderer.setTriangleLimit(limit); }
 
   setTreeTransform(id: string, position: Vec3, yaw = 0) {
     const changed = this.treeRenderer.setTreeTransform(id, position, yaw);
@@ -493,6 +526,11 @@ export class VegetationController {
       return;
     this.stats.visibleGrassTiles = selection.selected.length;
     this.stats.visibleGrassClumps = 0;
+    // Direct legacy callers share the same reservation, even while the
+    // photographic replacement is pending. Every selected tile keeps roots.
+    const perTile = this.lawnTriangleLimit === undefined || !selection.selected.length
+      ? Infinity
+      : Math.floor(this.lawnTriangleLimit / (selection.selected.length * this.sources[0].getTotalIndices() / 3));
     for (let i = 0; i < this.patches.length; i++) {
       const patch = this.patches[i];
       const enabled = selection.isSelected(i);
@@ -501,10 +539,7 @@ export class VegetationController {
         patch.enabled = enabled;
       }
       if (enabled) {
-        patch.mesh.thinInstanceCount = Math.max(
-          1,
-          Math.floor(patch.patch.points.length * lod.density),
-        );
+        patch.mesh.thinInstanceCount = Math.min(perTile, Math.max(1, Math.floor(patch.patch.points.length * lod.density)));
         this.stats.visibleGrassClumps += patch.mesh.thinInstanceCount;
       }
     }

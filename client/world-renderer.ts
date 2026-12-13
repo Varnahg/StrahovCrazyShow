@@ -116,7 +116,7 @@ export function facadeEdges(points: [number, number][]): FacadeEdge[] {
 
 export function buildWorld(
   context: WorldBuildContext,
-  options: { photogrammetry?: boolean } = {},
+  options: { photogrammetry?: boolean; compactGround?: boolean; instanceDormBlocks?: boolean } = {},
 ) {
   const exteriorPlan = options.photogrammetry
     ? undefined
@@ -130,23 +130,39 @@ export function buildWorld(
       scene: context.scene,
       rects: GROUND_RECTS,
       bounds: TERRAIN_COVERAGE,
+      compactGround: options.compactGround,
     });
     buildLandcover(
       context.scene,
       new Set(exteriorPlan!.courts.map((court) => court.osmId)),
+      options.compactGround,
     );
-    buildStreets(context);
-    buildRoadDetails(context.scene);
+    buildStreets({
+      scene: context.scene,
+      lights: context.lights,
+      mat: color => context.mat(color),
+      compactGround: options.compactGround,
+    });
+    buildRoadDetails(context.scene, options.compactGround);
     buildRealityGround({ scene: context.scene });
   }
   const base = (b: Building) =>
     blockNumber(b.name) === 6
       ? B6_LAYOUT.foundationOffset
       : buildingBaseHeight(b.points);
+  const getB6Root = () => getWorldAssetRoot(
+    context.scene,
+    osmAssetIdentity("building", "way", "53929071"),
+    { x: 8, y: B6_LAYOUT.foundationOffset, z: -55 },
+  );
+  const numberRoot = options.instanceDormBlocks && !options.photogrammetry && hasCadBuilding("53929071")
+    ? getB6Root() : undefined;
   const architecture = options.photogrammetry
     ? undefined
     : buildArchitectureReality({
         scene: context.scene,
+        instanceDormBlocks: options.instanceDormBlocks,
+        blockSixNumberRoot: numberRoot,
         baseElevation: (_x, _z, b) => base(b),
         buildings: BUILDINGS.filter(
           (b) => !LANDMARK_BUILDING_REPLACEMENTS.has(b.id) && !hasCadBuilding(b.id),
@@ -161,7 +177,7 @@ export function buildWorld(
     mesh.material = foundation;
     mesh.isPickable = false;
     mesh.freezeWorldMatrix();
-    mesh.metadata = { shadowCaster: true };
+    mesh.metadata = { shadowCaster: true, buildingFoundation: true };
     attachWorldAssetNode(
       mesh,
       getWorldAssetRoot(
@@ -172,11 +188,7 @@ export function buildWorld(
     );
   }
   const b6Fallback = new TransformNode("B6 structural fallback", context.scene);
-  const b6Root = getWorldAssetRoot(
-    context.scene,
-    osmAssetIdentity("building", "way", "53929071"),
-    { x: 8, y: B6_LAYOUT.foundationOffset, z: -55 },
-  );
+  const b6Root = numberRoot ?? getB6Root();
   const fallbackGroups = new Map<
     string,
     {
@@ -266,7 +278,7 @@ export function buildWorld(
     : undefined;
   const outdoorArtifacts = options.photogrammetry
     ? undefined
-    : createOutdoorArtifacts(context.scene, buildOutdoorWorldPlan());
+    : createOutdoorArtifacts(context.scene, buildOutdoorWorldPlan(), options.compactGround);
   for (const p of PLACES)
     if (p.worldLabel !== false && p.id !== "club6" && p.id !== "b6")
       context.label(p.name, p.x, groundHeight(p.x, p.z) + 3.4, p.z, 5.5);

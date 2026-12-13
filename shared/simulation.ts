@@ -16,6 +16,7 @@ import {
   createTerrainTiles,
   terrainCollisionData,
   PARKING_SLOTS,
+  REALITY_GROUND,
 } from "./terrain";
 import { groundRotation } from "./terrain-entities";
 import type { Vec3, Input } from "./types";
@@ -27,7 +28,10 @@ import {
   VehicleEntity,
   finiteVehiclePosition,
   vehicleExitAllowed,
-  rotateVehicleVector,
+  vehicleColliderPosition,
+  validVehicleState,
+  type VehiclePose,
+  type VehicleRotation,
   type VehicleState,
 } from "./vehicle";
 import { sampleTransitVehicles, transitObstacles } from "./transit";
@@ -45,13 +49,14 @@ import { cadDoorCollisionPartIds } from "./cad-doors";
 import { multiplyQuaternions, rotateQuaternionVector } from "./quaternion";
 export const CHARACTER_RADIUS = 0.25,
   CHARACTER_HALF_HEIGHT = 0.55;
+const UPRIGHT: VehicleRotation = { x: 0, y: 0, z: 0, w: 1 };
 let initialized: Promise<void> | undefined;
 export const initPhysics = () => (initialized ??= RAPIER.init());
 export class Simulation {
   world: RAPIER.World;
   actors = new Map<string, Actor>();
-  car: VehicleEntity;
-  carStepped = false;
+  readonly car: VehicleEntity;
+  readonly cars: ReadonlyMap<string, VehicleEntity>;
   trafficBodies = new Map<string, RAPIER.RigidBody>();
   trafficAt = -Infinity;
   trafficCache: ReturnType<typeof transitObstacles> = [];
@@ -219,27 +224,13 @@ export class Simulation {
         b.yaw,
       );
     stepRigidWorld(this.world);
-    const carSpawn = this.carSpawnPose();
-    this.car = new VehicleEntity(this.world, carSpawn.position, {
-      parked: true,
-    });
-    this.car.body.setRotation(carSpawn.rotation, true);
-    this.car.park();
+    this.car = this.createParkedCar(CAR_SPAWN);
+    const cars = new Map([[this.car.id, this.car]]);
     for (const slot of photogrammetry ? [] : PARKING_SLOTS) {
-      const body = this.world.createRigidBody(
-        RAPIER.RigidBodyDesc.fixed()
-          .setTranslation(slot.x, groundHeight(slot.x, slot.z) - 0.0112, slot.z)
-          .setRotation(groundRotation(slot.x, slot.z, slot.yaw)),
-      );
-      this.world.createCollider(
-        RAPIER.ColliderDesc.cuboid(1.02, 0.615, 1.78).setTranslation(
-          0,
-          0.945,
-          0,
-        ),
-        body,
-      );
+      if (cars.has(slot.id)) throw new Error("Duplicate vehicle ID " + slot.id);
+      cars.set(slot.id, this.createParkedCar(slot, slot.id));
     }
+    this.cars = cars;
     const rail = (x: number, z: number, nx: number, nz: number) => {
       const lo = Math.min(groundHeight(x, z), groundHeight(nx, nz)),
         hi = Math.max(groundHeight(x, z), groundHeight(nx, nz));
@@ -319,24 +310,60 @@ export class Simulation {
       : nominal;
   }
   setParkedCar(p: Vec3 | null, yaw = 0) {
-    if (p) {
+    if (p && this.car.driverId === null) {
       this.car.park();
       this.car.reset({ x: p.x, y: p.y - 0.8, z: p.z }, yaw);
     }
   }
   restorePublicCar(state: VehicleState) {
     // A remote vehicle is a replicated obstacle, never a second local driver.
-    this.car.restore({ ...state, parked: true, driverId: null });
+    const car = this.cars.get(state.id);
+    if (car?.driverId === null)
+      car.restore({ ...state, parked: true, driverId: null });
+  }
+  /** Occupancy is checked after selection, so a busy car never selects its neighbour. */
+  nearestCar(p: { x: number; z: number }, maxDistance = 5) {
+    if (!(maxDistance >= 0)) return;
+    let nearest: VehicleEntity | undefined;
+    let best = maxDistance * maxDistance;
+    for (const car of this.cars.values()) {
+      const position = car.parked ? car.parking.position : car.position;
+      const dx = p.x - position.x, dz = p.z - position.z;
+      const distance = dx * dx + dz * dz;
+      if (distance < best || (!nearest && distance === best)) {
+        nearest = car;
+        best = distance;
+      }
+    }
+    return nearest;
+  }
+  /** Exits and respawns can move cars and pedestrians between world steps.
+   * Check their current colliders even when the spatial index still lags. */
+  private placementBlocked(
+    collider: RAPIER.Collider,
+    position: Vec3,
+    rotation = UPRIGHT,
+    relocating?: VehicleEntity,
+  ) {
+    const shape = collider.shape;
+    if (this.world.intersectionWithShape(
+      position, rotation, shape, RAPIER.QueryFilterFlags.EXCLUDE_SENSORS,
+      undefined, collider, relocating?.body ?? collider.parent() ?? undefined,
+    )) return true;
+    for (const car of this.cars.values())
+      if (car !== relocating && car.collider !== collider &&
+          car.collider.intersectsShape(shape, position, rotation))
+        return true;
+    for (const actor of this.actors.values())
+      if (!actor.vehicle && actor.collider !== collider &&
+          actor.collider.intersectsShape(shape, position, rotation))
+        return true;
+    return false;
   }
   exitPosition(actor: Actor): Vec3 | null {
-    if (actor.vehicle && !vehicleExitAllowed(this.car.speed)) return null;
-    const p = actor.position;
-    for (const angle of [
-      actor.yaw + Math.PI / 2,
-      actor.yaw - Math.PI / 2,
-      actor.yaw + Math.PI,
-      actor.yaw,
-    ]) {
+    if (actor.vehicle && !vehicleExitAllowed(actor.car.speed)) return null;
+    const p = actor.position, yaw = actor.yaw;
+    for (const angle of [yaw + Math.PI / 2, yaw - Math.PI / 2, yaw + Math.PI, yaw]) {
       const candidate = {
         x: p.x + Math.sin(angle) * 2.7,
         y: 0,
@@ -354,18 +381,7 @@ export class Simulation {
         candidate.z > BOUNDS.maxZ - 1
       )
         continue;
-      if (
-        !this.world.intersectionWithShape(
-          candidate,
-          { x: 0, y: 0, z: 0, w: 1 },
-          new RAPIER.Capsule(CHARACTER_HALF_HEIGHT, CHARACTER_RADIUS),
-          RAPIER.QueryFilterFlags.EXCLUDE_SENSORS,
-          undefined,
-          actor.collider,
-          actor.body,
-        )
-      )
-        return candidate;
+      if (!this.placementBlocked(actor.collider, candidate)) return candidate;
     }
     return null;
   }
@@ -391,7 +407,7 @@ export class Simulation {
       undefined,
       undefined,
       actor.collider,
-      actor.vehicle ? this.car.body : actor.body,
+      actor.vehicle ? actor.car.body : actor.body,
       (c) => !this.walkingColliders.has(c.handle),
     );
     return hit ? Math.max(0.2, hit.time_of_impact - 0.03) : length;
@@ -409,7 +425,7 @@ export class Simulation {
       undefined,
       undefined,
       actor.collider,
-      actor.vehicle ? this.car.body : actor.body,
+      actor.vehicle ? actor.car.body : actor.body,
       (c) => !this.walkingColliders.has(c.handle),
     );
     return !hit || hit.timeOfImpact >= length - 0.3;
@@ -441,11 +457,7 @@ export class Simulation {
     const floor = this.floorHeight(x, z, foot, actor);
     if (floor === undefined || Math.abs(floor - foot) > 0.28) return;
     const pose = { x, y: floor + CHARACTER_HALF_HEIGHT + CHARACTER_RADIUS + 0.04, z };
-    if (!this.world.intersectionWithShape(
-      pose, { x: 0, y: 0, z: 0, w: 1 },
-      new RAPIER.Capsule(CHARACTER_HALF_HEIGHT, CHARACTER_RADIUS),
-      RAPIER.QueryFilterFlags.EXCLUDE_SENSORS, undefined, actor.collider, actor.body,
-    )) return pose;
+    if (!this.placementBlocked(actor.collider, pose)) return pose;
   }
   add(id: string, p: Vec3 = SPAWN) {
     if (p === SPAWN && this.photogrammetry)
@@ -459,46 +471,93 @@ export class Simulation {
   respawnActor(id: string): boolean {
     const actor = this.actors.get(id);
     if (!actor) return false;
-    this.recoverOwnedCar(actor);
-    actor.resetOnFoot({
-      ...SPAWN,
-      y: this.photogrammetry
-        ? this.surfaceHeight(SPAWN.x, SPAWN.z) + 1
-        : SPAWN.y,
-    });
+    const car = actor.ownsCar ? actor.car : undefined;
+    const destination = car && this.recoveryPose(car);
+    if (car && !destination) return false;
+    const foot = this.recoveryFoot(actor, destination);
+    if (!foot) return false;
+    // Both destinations are valid before replacing either native body.
+    if (car && destination) car.recover(destination.position, destination.rotation);
+    actor.resetOnFoot(foot);
     return true;
   }
-  private carSpawnPose() {
+  private recoveryFoot(actor: Actor, destination?: VehiclePose) {
+    const car = destination && actor.car;
+    const center = destination && vehicleColliderPosition(destination);
+    const capsule = actor.collider.shape;
+    // Prefer the exact original spawn, then test eight directions in rings
+    // spaced by one capsule diameter plus 10 cm, up to 3 m from spawn.
+    for (let ring = 0; ring <= 5; ring++) {
+      const radius = ring * (2 * CHARACTER_RADIUS + 0.1);
+      for (let i = 0; i < (ring ? 8 : 1); i++) {
+        const angle = i * Math.PI / 4;
+        const x = SPAWN.x + Math.cos(angle) * radius;
+        const z = SPAWN.z + Math.sin(angle) * radius;
+        const ground = this.surfaceHeight(x, z);
+        const position = { x, y: ground + 1, z };
+        if (this.placementBlocked(actor.collider, position, UPRIGHT, car)) continue;
+        if (car && destination && center && car.collider.shape.intersectsShape(
+          center, destination.rotation, capsule, position, UPRIGHT,
+        )) continue;
+        if (ring) {
+          const floor = this.floorHeight(x, z, ground, actor);
+          if (floor === undefined || Math.abs(floor - ground) > 0.1) continue;
+        }
+        return position;
+      }
+    }
+  }
+  private parkingPose(x: number, z: number, yaw: number): VehiclePose {
     return {
-      position: {
-        x: CAR_SPAWN.x,
-        y: this.surfaceHeight(CAR_SPAWN.x, CAR_SPAWN.z) - 0.0112,
-        z: CAR_SPAWN.z,
-      },
-      rotation: groundRotation(
-        CAR_SPAWN.x,
-        CAR_SPAWN.z,
-        CAR_SPAWN.yaw,
-        3.56,
-        2.04,
-        (x, z) => this.surfaceHeight(x, z),
-      ),
+      position: { x, y: this.surfaceHeight(x, z) - 0.0112, z },
+      rotation: groundRotation(x, z, yaw, 3.56, 2.04, (x, z) => this.surfaceHeight(x, z)),
     };
   }
-  recoverOwnedCar(actor: Actor) {
-    if (
-      (actor.vehicle || this.car.driverId === actor.id) &&
-      (this.car.driverId === null || this.car.driverId === actor.id)
-    ) {
-      const pose = this.carSpawnPose();
-      this.car.recover(pose.position, pose.rotation);
-      this.carStepped = false;
+  private createParkedCar(
+    { x, z, yaw }: { x: number; z: number; yaw: number },
+    id?: string,
+  ) {
+    const { position, rotation } = this.parkingPose(x, z, yaw);
+    return new VehicleEntity(this.world, position, {
+      id,
+      rotation,
+      parked: true,
+      deferController: id !== undefined,
+    });
+  }
+  private *recoveryPoses(car: VehicleEntity) {
+    yield car.getHomePose();
+    for (const other of this.cars.values())
+      if (other !== car) yield other.getHomePose();
+    if (this.photogrammetry) return;
+    // One sideways car can block two home bays. Try the centres between
+    // adjacent painted lines in the same north/south parking row.
+    const lines = REALITY_GROUND.paintLines;
+    for (let i = 1; i < lines.length; i++) {
+      const [[x, z], [, end]] = lines[i - 1].points;
+      const [[nx, nz], [, nextEnd]] = lines[i].points;
+      if (z === nz && end === nextEnd)
+        yield this.parkingPose((x + nx) / 2, (z + end) / 2, Math.PI);
     }
+  }
+  private recoveryPose(car: VehicleEntity) {
+    for (const pose of this.recoveryPoses(car))
+      if (!this.placementBlocked(car.collider, vehicleColliderPosition(pose), pose.rotation))
+        return pose;
+  }
+  recoverOwnedCar(actor: Actor, authority?: VehicleState) {
+    if (!actor.ownsCar) return true;
+    const car = actor.car;
+    const pose = authority?.id === car.id && authority.parked && validVehicleState(authority)
+      ? authority : this.recoveryPose(car);
+    if (!pose) return false;
+    car.recover(pose.position, pose.rotation);
+    return true;
   }
   remove(id: string) {
     const a = this.actors.get(id);
     if (a) {
-      if (a.vehicle) this.car.park();
+      if (a.car.driverId === id) a.car.park();
       this.walkingColliders.delete(a.collider.handle);
       this.world.removeRigidBody(a.body);
       this.world.removeCharacterController(a.controller);
@@ -573,10 +632,9 @@ export class Simulation {
       });
       body.setNextKinematicRotation(q);
     }
-    if (!this.carStepped && !this.car.parked)
-      this.car.step({ throttle: 0, steer: 0 });
+    for (const car of this.cars.values())
+      if (!car.parked) car.finishInputStep();
     stepRigidWorld(this.world);
-    this.carStepped = false;
   }
   doorCapsules(): CadDoorCapsuleProbe[] {
     return [...this.actors.values()].filter(actor => !actor.vehicle).map(actor => ({
@@ -601,8 +659,9 @@ export class Simulation {
       }});
     };
     const zero={x:0,y:0,z:0};
-    add("shared-car",this.car.collider,this.car.body,this.car.parked?zero:this.car.body.linvel(),
-      this.car.parked?zero:this.car.body.angvel(),.03);
+    for (const car of this.cars.values())
+      add(car.id, car.collider, car.body, car.parked ? zero : car.body.linvel(),
+        car.parked ? zero : car.body.angvel(), .03);
     for (const [id,body] of this.trafficBodies) {
       const velocity=this.trafficVelocities.get(id);
       // Timetable traffic updates its next pose inside tick(). Cover its last
@@ -623,16 +682,22 @@ export class Actor {
   controller!: RAPIER.KinematicCharacterController;
   private footYaw = 0;
   private footSpeed = 0;
+  private drivenCar?: VehicleEntity;
+  get car() {
+    return this.drivenCar ?? this.sim.car;
+  }
+  get ownsCar() {
+    return this.car.driverId === this.id ||
+      (this.drivenCar !== undefined && this.drivenCar.driverId === null);
+  }
   get yaw() {
-    if (!this.vehicle) return this.footYaw;
-    const f = rotateVehicleVector(this.sim.car.rotation, { x: 0, y: 0, z: 1 });
-    return Math.atan2(f.x, f.z);
+    return this.vehicle ? this.car.yaw : this.footYaw;
   }
   set yaw(value: number) {
     this.footYaw = value;
   }
   get speed() {
-    return this.vehicle ? this.sim.car.speed : this.footSpeed;
+    return this.vehicle ? this.car.speed : this.footSpeed;
   }
   set speed(value: number) {
     this.footSpeed = value;
@@ -674,7 +739,7 @@ export class Actor {
     this.sim.walkingColliders.delete(this.collider.handle);
     this.sim.world.removeCharacterController(this.controller);
     this.sim.world.removeRigidBody(this.body);
-    this.vehicle = false;
+    this.assignCar(undefined);
     this.footYaw = yaw;
     this.footSpeed = 0;
     this.vertical = 0;
@@ -685,14 +750,14 @@ export class Actor {
   }
   get position() {
     if (this.vehicle) {
-      const p = this.sim.car.position;
+      const p = this.car.position;
       return { x: p.x, y: p.y + 0.8, z: p.z };
     }
     return this.body.translation();
   }
   setPosition(p: Vec3) {
     if (this.vehicle) {
-      this.sim.car.reset({ x: p.x, y: p.y - 0.8, z: p.z }, this.yaw);
+      this.car.reset({ x: p.x, y: p.y - 0.8, z: p.z }, this.yaw);
       return;
     }
     this.body.setTranslation(p, true);
@@ -701,21 +766,39 @@ export class Actor {
     this.vertical = 0;
     this.grounded = false;
   }
-  setVehicle(enabled: boolean) {
-    if (enabled === this.vehicle) return;
-    const p = { ...this.position },
-      yaw = this.yaw;
-    if (enabled && !this.sim.car.unpark(this.id))
+  private availableCar(carId: string) {
+    const car = this.sim.cars.get(carId);
+    if (!car) throw new Error("Neznámé auto.");
+    if (car.driverId !== null && car.driverId !== this.id)
       throw new Error("Auto právě používá jiný hráč.");
-    if (!enabled) this.sim.car.park();
-    this.vehicle = enabled;
-    this.body.setEnabled(!enabled);
-    if (!enabled) {
-      this.footYaw = yaw;
-      this.footSpeed = 0;
-      this.body.setRotation({ x: 0, y: 0, z: 0, w: 1 }, true);
-      this.setPosition(p);
+    return car;
+  }
+  private assignCar(car: VehicleEntity | undefined) {
+    if (this.drivenCar !== car && this.drivenCar?.driverId === this.id)
+      this.drivenCar.park();
+    this.drivenCar = car;
+    this.vehicle = !!car;
+  }
+  setVehicle(enabled: boolean, carId?: string) {
+    if (enabled === this.vehicle) {
+      if (enabled && carId !== undefined && carId !== this.car.id)
+        throw new Error("Nejdřív vystup z auta.");
+      return;
     }
+    if (enabled) {
+      const car = this.availableCar(carId ?? this.sim.car.id);
+      if (!car.unpark(this.id)) throw new Error("Auto právě používá jiný hráč.");
+      this.assignCar(car);
+      this.body.setEnabled(false);
+      return;
+    }
+    const p = this.position;
+    this.footYaw = this.yaw;
+    this.assignCar(undefined);
+    this.body.setEnabled(true);
+    this.footSpeed = 0;
+    this.body.setRotation({ x: 0, y: 0, z: 0, w: 1 }, true);
+    this.setPosition(p);
   }
   capture(): ActorState {
     return {
@@ -725,12 +808,12 @@ export class Actor {
       vertical: this.vertical,
       grounded: this.grounded,
       vehicle: this.vehicle,
-      vehicleState: this.vehicle ? this.sim.car.capture() : undefined,
+      vehicleState: this.vehicle ? this.car.capture() : undefined,
     };
   }
   restore(state: ActorState, hard = false) {
     if (hard && !state.vehicle) {
-      this.sim.recoverOwnedCar(this);
+      if (!this.sim.recoverOwnedCar(this, state.vehicleState)) return;
       this.resetOnFoot(state.position, state.yaw);
       this.footSpeed = Number.isFinite(state.speed) ? state.speed : 0;
       this.vertical = Number.isFinite(state.vertical) ? state.vertical : 0;
@@ -738,8 +821,11 @@ export class Actor {
       return;
     }
     if (state.vehicle && state.vehicleState) {
-      this.sim.car.restore({ ...state.vehicleState, driverId: this.id });
-      this.vehicle = true;
+      // Prediction uses the local actor ID, even when the authoritative peer
+      // has a different session ID. Validate the new car before releasing the old one.
+      const car = this.availableCar(state.vehicleState.id);
+      car.restore({ ...state.vehicleState, driverId: this.id, parked: false });
+      this.assignCar(car);
       this.body.setEnabled(false);
       this.vertical = state.vertical;
       this.grounded = state.grounded;
@@ -761,13 +847,13 @@ export class Actor {
   }
   step(input: Input, dt = FIXED_DT) {
     if (this.vehicle) {
-      this.sim.car.step(
+      const car = this.car;
+      car.step(
         { throttle: input.z, steer: input.x, handbrake: input.jump },
         dt,
       );
-      this.sim.carStepped = true;
-      this.grounded = this.sim.car.capture().wheelContact.some(Boolean);
-      this.vertical = this.sim.car.body.linvel().y;
+      this.grounded = car.grounded;
+      this.vertical = car.body.linvel().y;
       return;
     }
     const n = Math.max(1, Math.hypot(input.x, input.z)),

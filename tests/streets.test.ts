@@ -86,7 +86,7 @@ test("joined pavement has upward triangle normals, preserves holes and avoids fo
     roundingSlivers = 0,
     maxSliverWidth = 0;
   for (const surface of STREET_SURFACES) {
-    const data = streetVertexData(surface.polygons);
+    const data = streetVertexData(surface.polygons, undefined, surface.material === "asphalt");
     const positions = data.positions as number[],
       indices = data.indices as number[];
     for (let i = 0; i < indices.length; i += 3) {
@@ -171,6 +171,28 @@ test("joined pavement has upward triangle normals, preserves holes and avoids fo
     maxSliverWidth,
     sourceCoordinateQuantum: STREET_QUANTUM,
   });
+});
+
+test("asphalt compaction reduces real render indices while retaining source attributes and coverage", () => {
+  const { polygons } = STREET_SURFACES.find((surface) => surface.material === "asphalt")!;
+  const reference = streetVertexData(polygons);
+  const compact = streetVertexData(polygons, undefined, true);
+  assert.equal(reference.indices!.length / 3, 104_301);
+  assert.equal(compact.indices!.length / 3, 95_863);
+  assert.deepEqual(compact.positions, reference.positions);
+  assert.deepEqual(compact.normals, reference.normals);
+  assert.deepEqual(compact.uvs, reference.uvs);
+  const area = ({ indices, positions }: typeof compact) => {
+    let result = 0;
+    for (let i = 0; i < indices!.length; i += 3) {
+      const a = indices![i] * 3, b = indices![i + 1] * 3, c = indices![i + 2] * 3;
+      const xs = positions!;
+      result += ((xs[b] - xs[a]) * (xs[c + 2] - xs[a + 2]) -
+        (xs[c] - xs[a]) * (xs[b + 2] - xs[a + 2])) / 2;
+    }
+    return result;
+  };
+  assert.ok(Math.abs(area(compact) - area(reference)) < 1e-6);
 });
 
 test("real shared junction nodes outside documented building cutouts have a continuous fallback rendered surface", () => {

@@ -63,6 +63,8 @@ export const VEHICLE_WHEELS = Object.freeze([
   { x: 0.85, y: 0.68, z: -1.05 },
 ]);
 export const VEHICLE_EXIT_MAX_SPEED = 1;
+const IDLE_INPUT: VehicleInput = { throttle: 0, steer: 0 };
+const COLLIDER_OFFSET = { x: 0, y: 0.945, z: 0 };
 export const vehicleExitAllowed = (speed: number) =>
   Number.isFinite(speed) && Math.abs(speed) <= VEHICLE_EXIT_MAX_SPEED;
 const IDENTITY: VehicleRotation = { x: 0, y: 0, z: 0, w: 1 };
@@ -159,6 +161,9 @@ export function arcadeDriveCommand(speed: number, input: VehicleInput) {
 export function rotateVehicleVector(q: VehicleRotation, v: Vec3): Vec3 {
   return rotateQuaternionVector(q, v);
 }
+export function vehicleColliderPosition(pose: VehiclePose): Vec3 {
+  return plus(pose.position, rotateVehicleVector(pose.rotation, COLLIDER_OFFSET));
+}
 function copyPose(pose: VehiclePose): VehiclePose {
   return { position: { ...pose.position }, rotation: { ...pose.rotation } };
 }
@@ -173,7 +178,9 @@ export class VehicleEntity {
   readonly id: string;
   body!: RAPIER.RigidBody;
   collider!: RAPIER.Collider;
-  controller!: RAPIER.DynamicRayCastVehicleController;
+  private wheelController?: RAPIER.DynamicRayCastVehicleController;
+  private readonly deferController: boolean;
+  private stepped = false;
   driverId: string | null = null;
   parked = false;
   parking: VehiclePose;
@@ -187,17 +194,25 @@ export class VehicleEntity {
   constructor(
     readonly world: RAPIER.World,
     position: Vec3,
-    options: { id?: string; yaw?: number; parked?: boolean } = {},
+    options: {
+      id?: string;
+      yaw?: number;
+      rotation?: VehicleRotation;
+      parked?: boolean;
+      deferController?: boolean;
+    } = {},
   ) {
     this.id = options.id ?? "campus-car";
+    this.deferController = options.deferController ?? false;
     const yaw = options.yaw ?? 0,
-      rotation = { x: 0, y: Math.sin(yaw / 2), z: 0, w: Math.cos(yaw / 2) };
+      rotation = options.rotation ?? { x: 0, y: Math.sin(yaw / 2), z: 0, w: Math.cos(yaw / 2) };
     if (!validPose({ position, rotation }))
       throw new TypeError("Invalid vehicle initial pose");
     this.home = copyPose({ position, rotation });
     this.parking = copyPose(this.home);
     this.createPhysics(position, rotation);
     if (options.parked) this.park();
+    else this.attachController();
   }
 
   private createPhysics(position: Vec3, rotation: VehicleRotation) {
@@ -224,45 +239,70 @@ export class VehicleEntity {
     );
     this.collider = world.createCollider(
       RAPIER.ColliderDesc.cuboid(1.02, 0.615, 1.78)
-        .setTranslation(0, 0.945, 0)
+        .setTranslation(COLLIDER_OFFSET.x, COLLIDER_OFFSET.y, COLLIDER_OFFSET.z)
         .setDensity(0)
         .setFriction(0.35)
         .setRestitution(0),
       this.body,
     );
-    this.controller = world.createVehicleController(this.body);
-    this.controller.indexUpAxis = 1;
+  }
+
+  get controller() {
+    if (!this.wheelController)
+      throw new Error("Parked vehicle has no active wheel controller");
+    return this.wheelController;
+  }
+
+  private attachController() {
+    if (this.wheelController) return;
+    const controller = this.world.createVehicleController(this.body);
+    this.wheelController = controller;
+    controller.indexUpAxis = 1;
     // The Rapier 0.21 setter really is named setIndexForwardAxis (not a typo here).
-    this.controller.setIndexForwardAxis = 2;
+    controller.setIndexForwardAxis = 2;
     for (const connection of VEHICLE_WHEELS) {
-      this.controller.addWheel(
+      controller.addWheel(
         connection,
         { x: 0, y: -1, z: 0 },
         { x: -1, y: 0, z: 0 },
         VEHICLE_TUNING.suspensionRest,
         VEHICLE_TUNING.wheelRadius,
       );
-      const i = this.controller.numWheels() - 1;
-      this.controller.setWheelMaxSuspensionTravel(
+      const i = controller.numWheels() - 1;
+      controller.setWheelMaxSuspensionTravel(
         i,
         VEHICLE_TUNING.suspensionTravel,
       );
-      this.controller.setWheelSuspensionStiffness(
+      controller.setWheelSuspensionStiffness(
         i,
         VEHICLE_TUNING.suspensionStiffness,
       );
-      this.controller.setWheelSuspensionCompression(
+      controller.setWheelSuspensionCompression(
         i,
         VEHICLE_TUNING.suspensionCompression,
       );
-      this.controller.setWheelSuspensionRelaxation(
+      controller.setWheelSuspensionRelaxation(
         i,
         VEHICLE_TUNING.suspensionRelaxation,
       );
-      this.controller.setWheelMaxSuspensionForce(i, 9_000);
-      this.controller.setWheelFrictionSlip(i, 2.3);
-      this.controller.setWheelSideFrictionStiffness(i, 0.8);
+      controller.setWheelMaxSuspensionForce(i, 9_000);
+      controller.setWheelFrictionSlip(i, 2.3);
+      controller.setWheelSideFrictionStiffness(i, 0.8);
     }
+  }
+
+  private detachController() {
+    if (!this.wheelController) return;
+    this.world.removeVehicleController(this.wheelController);
+    this.wheelController = undefined;
+  }
+
+  get grounded() {
+    return this.wheelContact.some(Boolean);
+  }
+
+  getHomePose() {
+    return copyPose(this.home);
   }
 
   get position(): Vec3 {
@@ -294,7 +334,9 @@ export class VehicleEntity {
         "VehicleEntity requires the shared fixed 1/60s physics step",
       );
     if (this.parked) return;
-    const speed = this.speed,
+    this.stepped = true;
+    const controller = this.controller,
+      speed = this.speed,
       throttle = clamp(input.throttle, -1, 1),
       requestedBrake = clamp(input.brake ?? 0, 0, 1);
     const { brake, speedLimit, engine, desiredSteer } = arcadeDriveCommand(
@@ -309,15 +351,15 @@ export class VehicleEntity {
     const neutralBrake =
       Math.abs(throttle) < 0.01 ? (Math.abs(speed) < 0.35 ? 1 : 0.04) : 0;
     for (let i = 0; i < 4; i++) {
-      this.controller.setWheelSteering(i, i < 2 ? this.steering : 0);
-      this.controller.setWheelEngineForce(i, engine / 4);
+      controller.setWheelSteering(i, i < 2 ? this.steering : 0);
+      controller.setWheelEngineForce(i, engine / 4);
       // Rapier wheelBrake is an IMPULSE, hence force * fixed dt, not raw force.
-      this.controller.setWheelBrake(
+      controller.setWheelBrake(
         i,
         ((VEHICLE_TUNING.brakeForce * dt) / 4) *
           Math.max(brake, neutralBrake, input.handbrake && i >= 2 ? 1 : 0),
       );
-      this.controller.setWheelFrictionSlip(
+      controller.setWheelFrictionSlip(
         i,
         input.handbrake && i >= 2 ? 0.9 : 2.3,
       );
@@ -328,7 +370,7 @@ export class VehicleEntity {
       requestedBrake > 0.01
     )
       this.body.wakeUp();
-    this.controller.updateVehicle(
+    controller.updateVehicle(
       dt,
       RAPIER.QueryFilterFlags.EXCLUDE_SENSORS,
       undefined,
@@ -336,8 +378,8 @@ export class VehicleEntity {
     );
     for (let i = 0; i < 4; i++) {
       this.suspension[i] =
-        this.controller.wheelSuspensionLength(i) ?? this.suspension[i];
-      this.wheelContact[i] = this.controller.wheelIsInContact(i);
+        controller.wheelSuspensionLength(i) ?? this.suspension[i];
+      this.wheelContact[i] = controller.wheelIsInContact(i);
       this.wheelSpin[i] =
         (this.wheelSpin[i] + (speed * dt) / VEHICLE_TUNING.wheelRadius) %
         (Math.PI * 2);
@@ -356,6 +398,12 @@ export class VehicleEntity {
     }
   }
 
+  /** One fallback per active chassis when its driver had no input this tick. */
+  finishInputStep() {
+    if (!this.stepped) this.step(IDLE_INPUT);
+    this.stepped = false;
+  }
+
   unpark(driverId: string): boolean {
     if (
       this.disposed ||
@@ -366,6 +414,7 @@ export class VehicleEntity {
     this.driverId = driverId;
     this.parked = false;
     this.body.setBodyType(RAPIER.RigidBodyType.Dynamic, true);
+    this.attachController();
     return true;
   }
 
@@ -377,6 +426,9 @@ export class VehicleEntity {
     });
     this.driverId = null;
     this.parked = true;
+    this.stepped = false;
+    if (this.deferController) this.detachController();
+    else this.attachController();
     this.steering = 0;
     this.body.setLinvel(ZERO, false);
     this.body.setAngvel(ZERO, false);
@@ -423,7 +475,7 @@ export class VehicleEntity {
     if (this.disposed) throw new Error("Cannot recover a disposed vehicle");
     const pose = { position, rotation };
     if (!validPose(pose)) throw new TypeError("Invalid vehicle recovery pose");
-    this.world.removeVehicleController(this.controller);
+    this.detachController();
     this.world.removeRigidBody(this.body);
     this.createPhysics(position, rotation);
     this.driverId = null;
@@ -469,7 +521,10 @@ export class VehicleEntity {
       throw new TypeError("Invalid vehicle physical state");
     this.driverId = state.driverId;
     this.parked = state.parked;
-    this.parking = copyPose(state.parking);
+    this.stepped = false;
+    // A fixed remote replica is parked at the replicated position, not at
+    // the last bay used by its driver. Keep proximity checks allocation-free.
+    this.parking = copyPose(state.parked ? state : state.parking);
     this.steering = state.steering;
     this.wheelSpin = [...state.wheelSpin];
     this.suspension = [...state.wheelSuspension];
@@ -486,8 +541,12 @@ export class VehicleEntity {
     this.body.resetTorques(false);
     this.body.addForce(state.force, false);
     this.body.addTorque(state.torque, false);
-    for (let i = 0; i < 4; i++)
-      this.controller.setWheelSteering(i, i < 2 ? state.steering : 0);
+    if (state.parked && this.deferController) this.detachController();
+    else {
+      this.attachController();
+      for (let i = 0; i < 4; i++)
+        this.controller.setWheelSteering(i, i < 2 ? state.steering : 0);
+    }
     if (state.sleeping) this.body.sleep();
     else this.body.wakeUp();
     this.world.propagateModifiedBodyPositionsToColliders();
@@ -526,7 +585,7 @@ export class VehicleEntity {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
-    this.world.removeVehicleController(this.controller);
+    this.detachController();
     this.world.removeRigidBody(this.body);
   }
 }

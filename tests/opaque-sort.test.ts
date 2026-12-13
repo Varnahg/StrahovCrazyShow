@@ -19,6 +19,7 @@ import { FreeCamera } from "@babylonjs/core/Cameras/freeCamera";
 import { Camera } from "@babylonjs/core/Cameras/camera";
 import { Vector3 } from "@babylonjs/core/Maths/math.vector";
 import {
+  createOpaqueOrder,
   createSkyFirstOpaqueComparator,
   createSkyFirstMaterialComparator,
   readNativeLod,
@@ -356,6 +357,57 @@ test("material-first actual PBR dispatch groups shared materials and reduces rea
     }
   } finally {
     for (const { host, method } of originals) host._mustRebind = method;
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test("opaque permutation uses fresh slots, pass materials and ranges even after ties or resizing", () => {
+  const { engine, scene, box, sky } = setup();
+  const mesh = box("multi", 12), other = box("other", 8);
+  const first = new StandardMaterial("first", scene),
+    second = new StandardMaterial("second", scene);
+  const base = new MultiMaterial("base", scene),
+    override = new MultiMaterial("override", scene);
+  base.subMaterials = [second, first];
+  override.subMaterials = [first, second];
+  mesh.material = base;
+  mesh.releaseSubMeshes();
+  const part = (material: number, start: number) =>
+    new SubMesh(material, 0, mesh.getTotalVertices(), start, 6, mesh);
+  const a = part(0, 0), b = part(1, 6), c = part(0, 12), tie = part(0, 12);
+  const pass = engine.createRenderPassId("ordering"),
+    previousPass = engine.currentRenderPassId;
+  const sort = createOpaqueOrder(scene, sky),
+    compare = createSkyFirstMaterialComparator(scene, sky);
+  const check = (...items: SubMesh[]) => {
+    const expected = items.slice().sort(compare);
+    sort(items);
+    assert.equal(items.length, expected.length);
+    items.forEach((value, i) => assert.ok(value === expected[i], "slot " + i));
+  };
+  try {
+    mesh.setMaterialForRenderPass(pass, override);
+    const checkLive = () => check(c, tie, b, a, other.subMeshes[0], sky.subMeshes[0]);
+    checkLive();
+    check(tie, c, b, a, other.subMeshes[0], sky.subMeshes[0]);
+    engine.currentRenderPassId = pass;
+    checkLive();
+    override.subMaterials = [null, second];
+    checkLive();
+    c.materialIndex = 1;
+    a.indexStart = 18;
+    checkLive();
+    check();
+    check(c, b);
+    checkLive();
+    check(part(1, 12), tie, b, a, other.subMeshes[0], sky.subMeshes[0]);
+    engine.currentRenderPassId = previousPass;
+    other.material = null;
+    checkLive();
+  } finally {
+    engine.currentRenderPassId = previousPass;
+    engine.releaseRenderPassId(pass);
     scene.dispose();
     engine.dispose();
   }

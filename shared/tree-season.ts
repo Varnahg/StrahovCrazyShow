@@ -115,18 +115,24 @@ export function getTreeSeasonState(instant: number, source: TreeSeasonSource = "
   return state;
 }
 
-/** Art variation only: seed0 is neutral; finite numeric seeds are truncated to
- * uint32 and hashed into 17 offsets over +/-4 model days. No per-tree map grows. */
-export function phenologyForTree(state: TreeSeasonState, family: TreeFamily, seed = 0): TreePhenology {
-  const familyIndex = TREE_FAMILIES.indexOf(family), slots = profiles.get(state);
-  if (familyIndex < 0 || !slots) throw new RangeError("Unknown tree family or season state");
+/** Same-family instances may share a draw range only if this offset matches,
+ * including on days when their leaves happen to have identical colours. */
+export function treePhenologyBucket(seed: number) {
   if (!Number.isFinite(seed)) throw new RangeError("Invalid tree phenology seed");
   let hash = Math.trunc(seed) >>> 0;
   const neutral = hash === 0;
   hash = Math.imul(hash ^ (hash >>> 16), 0x7feb352d);
   hash = Math.imul(hash ^ (hash >>> 15), 0x846ca68b);
   hash ^= hash >>> 16;
-  const bucket = neutral ? (art.seedBuckets - 1) / 2 : (hash >>> 0) % art.seedBuckets;
+  return neutral ? (art.seedBuckets - 1) / 2 : (hash >>> 0) % art.seedBuckets;
+}
+
+/** Art variation only: seed0 is neutral; finite numeric seeds are truncated to
+ * uint32 and hashed into 17 offsets over +/-4 model days. No per-tree map grows. */
+export function phenologyForTree(state: TreeSeasonState, family: TreeFamily, seed = 0): TreePhenology {
+  const familyIndex = TREE_FAMILIES.indexOf(family), slots = profiles.get(state);
+  if (familyIndex < 0 || !slots) throw new RangeError("Unknown tree family or season state");
+  const bucket = treePhenologyBucket(seed);
   const index = familyIndex * art.seedBuckets + bucket;
   return slots[index] ??= sample(wrap(state.phaseDay - (bucket / (art.seedBuckets - 1) * 2 - 1) * art.seedOffsetDays), family);
 }

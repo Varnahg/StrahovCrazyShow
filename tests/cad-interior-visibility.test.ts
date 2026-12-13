@@ -11,9 +11,11 @@ import { LoadAssetContainerAsync } from "@babylonjs/core/Loading/sceneLoader";
 import "@babylonjs/loaders/glTF";
 import { cadEntryZones, cadInteriorAt, cadMeshRole, createCadInteriorVisibility, configureCadWindowGlass } from "../client/cad-interior-visibility";
 import { loadCadBuildings } from "../client/cad-buildings";
+import { staticChunkSource } from "../client/static-submesh-chunks";
 import { CAD_BUILDINGS } from "../shared/cad-buildings";
 import { cadLocalToWorld } from "../shared/cad-building-geometry";
 import release from "../shared/data/assets/geometry-release-20261111.json";
+import repaired from "../shared/data/assets/cad-surface-repair-20261114.json";
 
 const building = CAD_BUILDINGS[1];
 const zones = cadEntryZones(building.site, building.model.interactiveDoors!);
@@ -139,4 +141,59 @@ test("finální B6 GLB: 383280 interiérových tris mimo scénu, dveře a výře
   t.diagnostic(JSON.stringify({ ...stats, openMainEntryTriangles: outsideTriangles }));
   controller.dispose();
   assert.equal(scene.meshes.length,0);
+});
+
+test("pilot B6 dělí skutečné indexy podle okrsku a zachovává portálové rozsahy", async t => {
+  const { scene } = fixture(t);
+  const pin = repaired.b06;
+  const bytes = new Uint8Array(readFileSync("public" + pin.url));
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    assert.equal(url, `${pin.url}?v=${pin.sha256}`);
+    return new Response(bytes);
+  });
+  const controller = await loadCadBuildings(scene, [building], { partitionB6Interior: true });
+  const stats = controller.visibility[0];
+  assert.deepEqual(stats.spatial, { chunkedMeshes: 143, ranges: 998 });
+  assert.equal(stats.enabledPotentialTriangles, 0);
+
+  const chunked = scene.meshes.filter((mesh): mesh is Mesh =>
+    mesh instanceof Mesh && mesh.metadata?.exactStaticSubmeshes === true);
+  const portals = scene.meshes.filter(mesh => mesh.metadata?.cadEntrySlice);
+  assert.equal(chunked.length, stats.spatial.chunkedMeshes);
+  assert.equal(portals.length, stats.entryMeshes);
+  assert.ok(portals.length > 0 && portals.every(mesh => mesh.subMeshes.length === 1));
+  for (const mesh of chunked) {
+    assert.ok(cadMeshRole(mesh).startsWith("interior-"));
+    const source = staticChunkSource(mesh)!;
+    const indices = mesh.getIndices()!;
+    const positions = mesh.getVerticesData(VertexBuffer.PositionKind)!;
+    assert.deepEqual(mesh.subMeshes.map(sub => [sub.indexStart, sub.indexCount]),
+      source.ranges.map(range => [range.indexStart, range.indexCount]));
+    assert.equal(mesh.subMeshes.reduce((sum, sub) => sum + sub.indexCount, 0), indices.length);
+    for (let i = 0; i < source.sourceTriangles.length; i++) {
+      const target = i * 3, original = source.sourceTriangles[i] * 3;
+      assert.equal(indices[target], source.indices[original]);
+      assert.equal(indices[target + 1], source.indices[original + 1]);
+      assert.equal(indices[target + 2], source.indices[original + 2]);
+    }
+    for (const sub of mesh.subMeshes) {
+      const { boundingBox: { minimum, maximum } } = sub.getBoundingInfo();
+      for (let i = sub.indexStart; i < sub.indexStart + sub.indexCount; i++) {
+        const index = indices[i] * 3;
+        const x = positions[index], y = positions[index + 1], z = positions[index + 2];
+        assert.ok(x >= minimum.x && x <= maximum.x && y >= minimum.y && y <= maximum.y &&
+          z >= minimum.z && z <= maximum.z, "mez okrsku zahrnuje každý vrchol, i přes jeho hranu");
+      }
+    }
+  }
+
+  const furnishedZone = portals[0].metadata.cadEntryDoors[0];
+  controller.setDoorStates([{ id: furnishedZone, open: true }]);
+  assert.ok(portals.some(mesh => mesh.isEnabled()));
+  assert.ok(chunked.every(mesh => !mesh.isEnabled()));
+  controller.updateVisibility(cadLocalToWorld(atEntry(1), building.placement));
+  assert.ok(chunked.every(mesh => mesh.isEnabled()));
+  assert.ok(portals.every(mesh => !mesh.isEnabled()));
+  assert.equal(stats.enabledPotentialTriangles, stats.interiorTriangles);
+  controller.dispose();
 });

@@ -6,6 +6,7 @@ import { NullEngine } from "@babylonjs/core/Engines/nullEngine";
 import { Scene } from "@babylonjs/core/scene";
 import { FreeCamera } from "@babylonjs/core/Cameras/freeCamera";
 import { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial";
+import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
 import { InstancedMesh } from "@babylonjs/core/Meshes/instancedMesh";
 import { Vector3, Quaternion } from "@babylonjs/core/Maths/math.vector";
 import {
@@ -305,6 +306,107 @@ test("production loadCar adapter uses the reviewed shared pack with 24 independe
   } finally {
     models.dispose();
     owner.release();
+    assert.equal(scene.meshes.length, 0);
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test("the budget player car keeps the same original FAR kit on both sides of boarding", async () => {
+  const { engine, scene } = setup();
+  const owner = await acquireCarPack(scene, { assetSources: sources });
+  const models = await loadCar(scene, { playerLod: "far", sourceParking: false });
+  const camera = new FreeCamera("player car budget", Vector3.Zero(), scene);
+  scene.activeCamera = camera;
+  try {
+    for (const quality of ["low", "medium", "high"]) {
+      models.setQuality(quality);
+      models.updateLighting(1);
+      for (const driving of [true, false]) {
+        models.car.setEnabled(driving);
+        models.parked.setEnabled(!driving);
+        const root = driving ? models.car : models.parked;
+        camera.position.copyFrom(root.position);
+        const parts = visibleParts({ root } as CarRig);
+        assert.equal(parts.length, partCount);
+        const triangles = parts.reduce((sum, mesh) => {
+          assert.ok(mesh instanceof InstancedMesh);
+          const selected = mesh.getLOD(camera)!;
+          assert.equal(selected.metadata.lod, "far");
+          return sum + selected.getTotalIndices() / 3;
+        }, 0);
+        assert.equal(triangles, 9_277);
+      }
+    }
+  } finally {
+    models.dispose();
+    owner.release();
+    scene.dispose();
+    engine.dispose();
+  }
+});
+
+test("the scene budget preview uses actual fixed FAR draws for all parking bays", async t => {
+  const { engine, scene } = setup();
+  const owner = await acquireCarPack(scene, { assetSources: sources });
+  const models = await loadCar(scene, { parkingLod: "far" });
+  const camera = new FreeCamera("parking budget camera", Vector3.Zero(), scene);
+  scene.activeCamera = camera;
+  const material = new StandardMaterial("parking dispatch witness", scene);
+  material.disableLighting = true;
+  const expected = CAR_PACK_MANIFEST.lods.find(lod => lod.level === "far")!.triangles;
+  try {
+    assert.equal(models.parkingRoots.size, PARKING_SLOTS.length);
+    models.setQuality("high");
+    models.updateLighting(1);
+    let triangles = 0;
+    for (const slot of PARKING_SLOTS) {
+      const root = models.parkingRoots.get(slot.id)!;
+      assert.equal(root.position.x, slot.x);
+      assert.equal(root.position.z, slot.z);
+      const parts = visibleParts({ root } as CarRig);
+      assert.equal(parts.length, partCount);
+      for (const mesh of parts) {
+        assert(mesh instanceof InstancedMesh);
+        const selected = mesh.getLOD(camera)!;
+        assert.equal(selected, mesh.sourceMesh);
+        assert.equal(selected.metadata.lod, "far");
+        triangles += selected.getTotalIndices() / 3;
+        if (mesh.material?.metadata?.vehicleLensRole)
+          assert.ok((mesh.material as PBRMaterial).emissiveColor.asArray().every(channel => channel === 0));
+      }
+    }
+    assert.equal(triangles, 222_648);
+    assert.equal(scene.geometries.length, sourceGeometryCount + shadowGeometryCount);
+    assert.ok(visibleParts({ root: models.car } as CarRig).every(mesh =>
+      mesh instanceof InstancedMesh && mesh.sourceMesh.metadata.lod === "near"));
+
+    // Exercise native dispatch, including LOD-owned stock masters. Neutral
+    // shaders keep the proof independent of NullEngine texture preparation.
+    const sample = models.parkingRoots.get(PARKING_SLOTS[0].id)!;
+    models.parked.setEnabled(false);
+    for (const root of models.parkingRoots.values()) root.setEnabled(root === sample);
+    for (const mesh of visibleParts({ root: sample } as CarRig)) {
+      assert(mesh instanceof InstancedMesh);
+      mesh.sourceMesh.material = material;
+    }
+    camera.position.copyFrom(sample.position.add(new Vector3(3, 3, 8)));
+    camera.setTarget(sample.position.add(new Vector3(0, 0.6, 0)));
+    let submitted = 0;
+    const draw = engine.drawElementsType;
+    t.mock.method(engine, "drawElementsType", (mode: number, start: number, count: number, instances?: number) => {
+      submitted += count * (instances || 1) / 3;
+      return draw.call(engine, mode, start, count, instances);
+    });
+    for (let i = 0; i < 12 && !submitted; i++) {
+      scene.render();
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    assert.equal(submitted, expected);
+  } finally {
+    models.dispose();
+    owner.release();
+    material.dispose();
     assert.equal(scene.meshes.length, 0);
     scene.dispose();
     engine.dispose();

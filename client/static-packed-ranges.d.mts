@@ -17,6 +17,12 @@ export interface PackedSource {
   source: Mesh; sub: SubMesh; geometry: Geometry; packedStart: number; count: number;
   baseVertex: number; vertexCount: number;
 }
+export declare function attachLogicalPackedSource(mesh: Mesh, range: {
+  vertexStart: number; vertexCount: number; indexStart: number; indexCount: number;
+  min: number[]; max: number[];
+}, properties: {
+  family: "district"; group: number; paletteMaterial: import("@babylonjs/core/Materials/material").Material;
+}): PackedSource;
 export interface PackedRegistration {
   dispose(): void;
   sources: ReadonlyMap<Mesh, PackedSource>;

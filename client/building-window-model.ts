@@ -9,6 +9,8 @@ export type WindowModelPrimitive = {
   normals: number[];
   uvs: number[];
   indices: number[];
+  /** Draw subset for exterior meshes. Resizing uses the source indices. */
+  renderIndices?: number[];
   resizeWeights: number[];
   normalMode?: string;
 };
@@ -51,6 +53,36 @@ export type WindowModelPlacement = {
 /** Actual Blender evaluated topology; highest authoring geometry is archived
  * separately and is never downloaded by the runtime. All dimensions are metres. */
 export const BUILDING_WINDOW_KIT = source;
+
+function exteriorGasketIndices(gasket: WindowModelPrimitive): number[] {
+  let rearDepth = Infinity;
+  for (let i = 2; i < gasket.positions.length; i += 3)
+    rearDepth = Math.min(rearDepth, gasket.positions[i]);
+
+  const indices: number[] = [];
+  for (let i = 0; i < gasket.indices.length; i += 3) {
+    const face = gasket.indices.slice(i, i + 3);
+    const facesInterior = face.every(
+      (vertex) =>
+        gasket.positions[vertex * 3 + 2] === rearDepth &&
+        gasket.normals[vertex * 3 + 2] < -0.99999,
+    );
+    if (!facesInterior) indices.push(...face);
+  }
+  return indices;
+}
+
+/** Reuse the authored attributes and triangulation for profile resizing. */
+export const EXTERIOR_BUILDING_WINDOW_KIT: WindowModelKit = {
+  ...source,
+  primitives: {
+    ...source.primitives,
+    gasket: {
+      ...source.primitives.gasket,
+      renderIndices: exteriorGasketIndices(source.primitives.gasket),
+    },
+  },
+};
 
 /** Apply the inverse transpose of a general 3x3 row-major affine transform.
  * Corner-anchored profile resizing is piecewise affine, not uniform scaling. */
@@ -122,7 +154,7 @@ export function resizeWindowPrimitive(
     ),
     normals: new Array<number>(normals.length).fill(0),
     uvs: primitive.uvs.slice(),
-    indices,
+    indices: primitive.renderIndices ?? indices,
   };
   if (deltas.every((delta) => delta === 0)) {
     result.normals = normals.slice();
@@ -207,7 +239,9 @@ export function resizeWindowPrimitive(
 
 /** Shared only during one architecture build. There are no per-frame window
  * objects, async asset loads, scene observers or retained global shape caches. */
-export function createBuildingWindowModelCache(kit: WindowModelKit = source) {
+export function createBuildingWindowModelCache(
+  kit: WindowModelKit = EXTERIOR_BUILDING_WINDOW_KIT,
+) {
   const primitives = kit.primitives,
     FRAME = kit.construction.outerFrameWidth,
     MULLION = kit.construction.mullionWidth,

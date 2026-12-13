@@ -87,6 +87,9 @@ export async function loadEnvironment(scene: Scene) {
 }
 export type CarLoadOptions = {
   sourceParking?: boolean;
+  /** Fixed slots share a single geometry family independently of moving cars. */
+  parkingLod?: "far" | "budget";
+  playerLod?: "far";
   /** Same GLB bytes can be loaded directly in an offline loader regression. */
   assetSource?: Parameters<typeof LoadAssetContainerAsync>[0];
 };
@@ -94,11 +97,13 @@ export type CarModelController = {
   car: TransformNode;
   parked: TransformNode;
   parkingRoots: ReadonlyMap<string, TransformNode>;
-  updateWheels(state: VehicleState): void;
+  updateParkingWheels?(id: string, state: CarWheelState): void;
+  updateWheels(state: CarWheelState): void;
   setQuality(quality: string): void;
   updateLighting(night: number): void;
   dispose(): void;
 };
+type CarWheelState = Pick<VehicleState, "parked" | "steering" | "wheelSpin" | "wheelSuspension" | "wheelContact">;
 type CarPart = { source: Mesh; id: string; wheel?: number; position: Vector3 };
 const CAR_ASSET_ID = "strahov-compact",
   CAR_ENTITY_ID = "campus-car";
@@ -121,7 +126,7 @@ export function createCarWheelUpdater(
   parked: readonly TransformNode[],
   isDisposed: () => boolean,
 ): CarModelController["updateWheels"] {
-  const groups = [driving, parked];
+  const groups = parked.length ? [driving, parked] : [driving];
   const rotations = Array.from({ length: 4 }, () => Quaternion.Identity());
   const lastSteering: (number | undefined)[] = [],
     lastSpin: (number | undefined)[] = [];
@@ -447,10 +452,14 @@ async function loadReviewedCar(
 ): Promise<CarModelController> {
   const acquired = await acquireCarPack(scene);
   const rigs: CarRig[] = [];
+  const parkingWheels = new Map<string, TransformNode[]>();
+  const updaters = new Map<string, CarModelController["updateWheels"]>();
   let disposed = false;
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    updaters.clear();
+    parkingWheels.clear();
     for (const rig of rigs) rig.dispose();
     acquired.release();
   };
@@ -459,8 +468,9 @@ async function loadReviewedCar(
     representation: string,
     colour?: string,
     lightingEnabled = true,
+    lod?: CarLoadOptions["parkingLod"],
   ) => {
-    const rig = acquired.pack.createRig(id, colour, lightingEnabled);
+    const rig = acquired.pack.createRig(id, colour, lightingEnabled, lod);
     rigs.push(rig);
     rig.root.metadata = { ...rig.root.metadata, representation };
     return rig;
@@ -475,8 +485,8 @@ async function loadReviewedCar(
     rig.root.rotationQuaternion = new Quaternion(q.x, q.y, q.z, q.w);
   };
   try {
-    const driving = create("campus-car:driving", "driving"),
-      parked = create("campus-car:parked", "parked", undefined, false);
+    const driving = create("campus-car:driving", "driving", undefined, true, options.playerLod),
+      parked = create("campus-car:parked", "parked", undefined, false, options.playerLod);
     for (const rig of [driving, parked]) {
       rig.root.metadata.entityId = "campus-car";
       for (const mesh of rig.root.getChildMeshes())
@@ -494,6 +504,7 @@ async function loadReviewedCar(
         "parking-bay",
         PARKING_COLOURS[index % PARKING_COLOURS.length],
         false,
+        options.parkingLod,
       );
       position(rig, slot.x, slot.z, slot.yaw);
       rig.root.metadata = {
@@ -503,11 +514,23 @@ async function loadReviewedCar(
         dimensionsProvenance: slot.dimensionsProvenance,
       };
       parkingRoots.set(slot.id, rig.root);
+      parkingWheels.set(slot.id, rig.wheels);
     }
     return {
       car: driving.root,
       parked: parked.root,
       parkingRoots,
+      updateParkingWheels(id, state) {
+        if (disposed) return;
+        const wheels = parkingWheels.get(id);
+        if (!wheels) return;
+        let update = updaters.get(id);
+        if (!update) {
+          update = createCarWheelUpdater(wheels, [], () => disposed);
+          updaters.set(id, update);
+        }
+        update(state);
+      },
       dispose,
       setQuality: (quality) => acquired.pack.setQuality(quality),
       updateLighting: (night) => acquired.pack.updateLighting(night),

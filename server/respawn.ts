@@ -34,14 +34,15 @@ export function respawnServerPlayer(
 ): { authority: Authority; carRecovered: boolean } | null {
   const actor = simulation.actors.get(player.id);
   if (!actor) return null;
-  const carRecovered =
-    simulation.car.driverId === player.id ||
-    (actor.vehicle && simulation.car.driverId === null);
-  queue.reset(recovery.inputEpoch, recovery.tick);
+  // Keep the actual entity: after recovery a walking actor's car getter
+  // again points to the default campus car.
+  const vehicle = actor.car;
+  const carRecovered = actor.ownsCar;
   if (!simulation.respawnActor(player.id)) return null;
+  queue.reset(recovery.inputEpoch, recovery.tick);
   synchronizePlayer(player, actor, queue.ack);
   const state = actor.capture(),
-    car = simulation.car.capture();
+    car = vehicle.capture();
   // The same forced reset supplies a safe public car pose before the next
   // rendered frame. Never serialize invalid third-party vehicle physics.
   if (validVehicleState(car)) state.vehicleState = car;

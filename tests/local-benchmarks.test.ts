@@ -270,6 +270,14 @@ test("local CPU and AA diagnostics whitelist numeric stages and real context att
   );
 });
 
+test("avatar counts retain the budget level as well as previous three-level records", () => {
+  const legacy = { near: 1, medium: 2, far: 3 };
+  for (const avatarLod of [legacy, { ...legacy, budget: 10 }]) {
+    const projected = projectLocalBenchmark({ ...sample(), avatarLod: { ...avatarLod, extra: "private" } });
+    assert.deepEqual(projected.avatarLod, avatarLod);
+  }
+});
+
 test("virtual camera projection preserves only finite bounded geometry metadata", () => {
   const matrix = Array.from({ length: 16 }, (_, i) => (i % 5 === 0 ? 1 : 0));
   const camera = {

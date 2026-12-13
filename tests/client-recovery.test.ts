@@ -8,7 +8,7 @@ import { Game } from "../client/game";
 import { NetworkTimeline } from "../client/network-timeline";
 import { sessionDiagnostics } from "../client/session-diagnostics";
 import { sanitizeDiagnosticsData } from "../shared/session-diagnostics";
-import { initPhysics, Simulation } from "../shared/simulation";
+import { CHARACTER_RADIUS, initPhysics, Simulation } from "../shared/simulation";
 import {
   FIXED_DT,
   PredictionHistory,
@@ -341,28 +341,32 @@ test("forced authority restores safely without reading the old vehicle pose, rep
   c.dispose();
 });
 
-test("the shared local recovery action restores on foot and leaves other actors in the world", () => {
-  const c = context(false),
-    other = c.simulation.add("other");
-  const body = other.body;
-  c.actor.setVehicle(true);
-  assert.equal(c.game.requestRespawn(), true);
-  assert.equal(c.game.actor, c.actor);
-  assert.equal(c.actor.vehicle, false);
-  assert.ok(
-    Math.hypot(
-      c.actor.position.x - SPAWN.x,
-      c.actor.position.y - SPAWN.y,
-      c.actor.position.z - SPAWN.z,
-    ) < 1e-5,
-  );
-  assert.equal(c.game.carSnapshots.length, 0);
-  assert.equal(c.game.previousCarPose, undefined);
-  assert.equal(c.game.vehicleCameraSnap, true);
-  assert.equal(c.simulation.actors.get("other"), other);
-  assert.equal(other.body, body);
-  c.dispose();
-});
+for (const occupied of [false, true]) {
+  test(`the shared local recovery action restores on foot with ${occupied ? "occupied" : "free"} spawn`, (t) => {
+    const c = context(false);
+    t.after(() => c.dispose());
+    const other = c.simulation.add("other", occupied ? SPAWN : { ...SPAWN, x: SPAWN.x + 5 });
+    const body = other.body, otherBefore = other.capture();
+    c.actor.setVehicle(true);
+
+    assert.equal(c.game.requestRespawn(), true);
+    assert.equal(c.game.actor, c.actor);
+    assert.equal(c.actor.vehicle, false);
+    // The occupied fixture leaves the first candidate on the nearest ring free.
+    const x = occupied ? SPAWN.x + 2 * CHARACTER_RADIUS + 0.1 : SPAWN.x;
+    const y = occupied ? c.simulation.surfaceHeight(x, SPAWN.z) + 1 : SPAWN.y;
+    assert.deepEqual({ ...c.actor.position }, {
+      x: Math.fround(x), y: Math.fround(y), z: Math.fround(SPAWN.z),
+    });
+    assert.equal(c.actor.collider.contactCollider(other.collider, 0), null);
+    assert.equal(c.game.carSnapshots.length, 0);
+    assert.equal(c.game.previousCarPose, undefined);
+    assert.equal(c.game.vehicleCameraSnap, true);
+    assert.equal(c.simulation.actors.get("other"), other);
+    assert.equal(other.body, body);
+    assert.deepEqual(other.capture(), otherBefore);
+  });
+}
 
 test("rejected or disconnected respawn does not strand a client in a pending state", () => {
   const c = context();

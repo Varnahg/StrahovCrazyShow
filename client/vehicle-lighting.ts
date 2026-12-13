@@ -10,13 +10,37 @@ import type { AbstractMesh } from "@babylonjs/core/Meshes/abstractMesh";
 import type { RenderTargetTexture } from "@babylonjs/core/Materials/Textures/renderTargetTexture";
 import { Color3 } from "@babylonjs/core/Maths/math.color";
 import type { Scene } from "@babylonjs/core/scene";
-import type { TransformNode } from "@babylonjs/core/Meshes/transformNode";
+import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
+import type { Observer } from "@babylonjs/core/Misc/observable";
 import manifest from "../shared/data/assets/vehicles-manifest.json";
 import { installStaticSubmeshShadowCull } from "./static-submesh-shadows";
+import { EnabledMeshCandidates } from "./active-mesh-candidates";
+import { framePriority } from "./frame-priority";
 
 type BeamQuality = "low" | "medium" | "high";
 const shadowMapSize = (quality: BeamQuality) =>
   quality === "high" ? 512 : quality === "medium" ? 256 : 128;
+
+// Read Babylon's own live bounds, including geometry replacements. A second
+// copy keyed by mesh would also have to track changes to the whole hierarchy.
+function beamSphere(mesh: AbstractMesh, renderId: number) {
+  const synchronized = mesh.isSynchronized();
+  if (mesh.computeWorldMatrix !== TransformNode.prototype.computeWorldMatrix) {
+    mesh.computeWorldMatrix(!synchronized);
+  } else if (!synchronized) {
+    // Force also updates every ancestor, invalidating the cached transform of
+    // every sibling. Across render ids a clean parent needs no such update.
+    const parent = mesh.parent;
+    const force = mesh._currentRenderId === renderId || !parent ||
+      parent["_isDirty"] !== false || !parent.isSynchronized();
+    mesh.computeWorldMatrix(force);
+  } else if (mesh["_isDirty"] !== false) {
+    // Node.isSynchronized checks the parent and local vectors, but doesn't
+    // cover the node's own explicit markAsDirty() in Babylon 9.30.
+    mesh.computeWorldMatrix();
+  }
+  return mesh.getBoundingInfo().boundingSphere;
+}
 
 /** Bounded spotlight and shared shadow lifecycle for the car or local torch.
  * These artistic units are not measured photometry. Only one is used by the
@@ -31,6 +55,8 @@ export class VehicleLighting {
   private shadowQuality = "";
   private lastPosition = new Vector3(Infinity, Infinity, Infinity);
   private lastMeshCount = -1;
+  private meshRemoved?: Observer<AbstractMesh>;
+  private deferredRevision?: number;
   private shadowPlanes = Frustum.GetPlanes(Matrix.Identity());
   private visibleCasters: AbstractMesh[] = [];
   private wrappers = new Map<ShaderMaterial, ShadowDepthWrapper>();
@@ -135,7 +161,7 @@ export class VehicleLighting {
     }
     // The close-range torch retains a small occlusion map even on low.
     this.light.shadowEnabled =
-      this.shadowsAllowed && (this.kind === "player" || resolvedQuality !== "low");
+      this.shadowsAllowed && (this.kind === "player" || (resolvedQuality !== "low" && !framePriority(this.scene)));
     if (!this.light.shadowEnabled) {
       this.lastSelection = -Infinity;
       return;
@@ -151,6 +177,10 @@ export class VehicleLighting {
         0.02,
       );
       this.shadowQuality = resolvedQuality;
+      // remove + add in the same task may preserve scene.meshes.length.
+      this.meshRemoved = this.scene.onMeshRemovedObservable.add(() => {
+        this.lastMeshCount = -1;
+      });
       this.shadow.usePercentageCloserFiltering = true;
       this.shadow.filteringQuality = ShadowGenerator.QUALITY_LOW;
       this.shadow.bias = 0.0007;
@@ -164,6 +194,15 @@ export class VehicleLighting {
           !candidates
         )
           return this.visibleCasters;
+        // A disabled LOD may be enabled (or reparented) after updateBeam.
+        // Re-evaluate the broad query before it can cast a shadow.
+        if (this.candidatesChanged()) {
+          const owned = this.shadow!.getShadowMap()!.renderList;
+          if (owned && owned === candidates) {
+            this.selectCandidates(owned);
+            length = owned.length;
+          }
+        }
         Frustum.GetPlanesToRef(
           this.shadow!.getTransformMatrix(),
           this.shadowPlanes,
@@ -217,49 +256,66 @@ export class VehicleLighting {
       shadowMap.getCustomRenderList = this.customRenderList;
     if (
       now - this.lastSelection > 250 ||
-      this.scene.meshes.length !== this.lastMeshCount ||
+      this.candidatesChanged() ||
       Vector3.DistanceSquared(this.lastPosition, this.light.position) > 4
     ) {
       this.lastSelection = now;
       this.lastPosition.copyFrom(this.light.position);
-      this.lastMeshCount = this.scene.meshes.length;
       const candidates = shadowMap.renderList ?? (shadowMap.renderList = []);
-      let count = 0;
-      for (const mesh of this.scene.meshes) {
-        if (
-          mesh.isDisposed() ||
-          !mesh.getTotalVertices() ||
-          mesh.metadata?.depthCaster === false ||
-          mesh.metadata?.shadowCaster === false ||
-          mesh.infiniteDistance
-        )
-          continue;
-        mesh.computeWorldMatrix(!mesh.isSynchronized());
-        const sphere = mesh.getBoundingInfo().boundingSphere;
-        const reach = this.light.range + 4 + sphere.radiusWorld;
-        if (
-          !(
-            Vector3.DistanceSquared(sphere.centerWorld, this.light.position) <
-            reach * reach
-          )
-        )
-          continue;
-        // Babylon observes renderList mutators to dirty shadow defines when
-        // the list becomes empty/nonempty. Preserve that notification once,
-        // while reusing the same array for ordinary broad-phase refreshes.
-        if (candidates.length === 0) candidates.push(mesh);
-        else candidates[count] = mesh;
-        count++;
-      }
-      if (count === 0 && candidates.length > 0) {
-        candidates.length = 1;
-        candidates.pop();
-      } else candidates.length = count;
+      this.selectCandidates(candidates);
     }
   }
+
+  private candidatesChanged() {
+    return this.scene.meshes.length !== this.lastMeshCount ||
+      this.deferredRevision !== EnabledMeshCandidates.activationRevision(this.scene);
+  }
+
+  private selectCandidates(candidates: AbstractMesh[]) {
+    this.lastMeshCount = this.scene.meshes.length;
+    const revision = EnabledMeshCandidates.activationRevision(this.scene);
+    const reuseDisabled = revision !== undefined && this.deferredRevision !== undefined;
+    this.deferredRevision = revision;
+    let count = 0;
+    const renderId = this.scene.getRenderId();
+    for (const mesh of this.scene.meshes) {
+      if (
+        mesh.isDisposed() ||
+        !mesh.getTotalVertices() ||
+        mesh.metadata?.depthCaster === false ||
+        mesh.metadata?.shadowCaster === false ||
+        mesh.infiniteDistance
+      )
+        continue;
+      const sphere = reuseDisabled && !mesh.isEnabled()
+        ? mesh.getBoundingInfo().boundingSphere
+        : beamSphere(mesh, renderId);
+      const reach = this.light.range + 4 + sphere.radiusWorld;
+      if (
+        !(
+          Vector3.DistanceSquared(sphere.centerWorld, this.light.position) <
+          reach * reach
+        )
+      )
+        continue;
+      // Babylon observes renderList mutators to dirty shadow defines when
+      // the list becomes empty/nonempty. Preserve that notification once,
+      // while reusing the same array for ordinary broad-phase refreshes.
+      if (candidates.length === 0) candidates.push(mesh);
+      else candidates[count] = mesh;
+      count++;
+    }
+    if (count === 0 && candidates.length > 0) {
+      candidates.length = 1;
+      candidates.pop();
+    } else candidates.length = count;
+  }
+
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.meshRemoved) this.scene.onMeshRemovedObservable.remove(this.meshRemoved);
+    this.meshRemoved = undefined;
     this.shadow?.dispose();
     for (const [material, wrapper] of this.wrappers) {
       if (material.shadowDepthWrapper === wrapper)
