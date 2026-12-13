@@ -372,7 +372,24 @@ for (const kind of ["pbr", "standard", "custom"] as const)
           }),
         )
         .digest("hex");
-      assert.equal(digest, glslDigests[kind]);
+      if (kind === "pbr") {
+        // The only permitted change in the pinned source is the addition of
+        // instance-local tree wind. Verify both the new output and the original
+        // wrapper digest with exactly the pre-instance wind block restored.
+        assert.equal(digest,"035ecf292e2903819f1329e9ec36039558159aaa7dcd45f7c20915425fd2153e");
+        const start=source.vertexSource.indexOf("      #if defined(INSTANCES) && !defined(THIN_INSTANCES)\n      vec2 treeRoot=");
+        const end=source.vertexSource.indexOf("      positionUpdated.xz+=treeOffset*treeWeight;",start);
+        assert.ok(start>=0 && end>start);
+        const oldWind=`      float treeGust=sin(cleanTreeWind.x*.85+world[3].x*.07+world[3].z*.11)*.55+sin(cleanTreeWind.x*1.9+world[3].x*.21)*.22;
+      float treeT=clamp((positionUpdated.y-1.5)/8.5,0.0,1.0);
+      float treeWeight=smoothstep(1.5,10.0,positionUpdated.y);
+      vec2 treeOffset=cleanTreeWind.yz*treeGust*.008;
+      vec2 treeShear=treeOffset*(6.0*treeT*(1.0-treeT)/8.5);
+`;
+        const historical={vertexSource:source.vertexSource.slice(0,start)+oldWind+source.vertexSource.slice(end),
+          fragmentSource:source.fragmentSource};
+        assert.equal(createHash("sha256").update(JSON.stringify({source:historical,options})).digest("hex"),glslDigests.pbr);
+      } else assert.equal(digest, glslDigests[kind]);
     } finally {
       f.dispose();
     }

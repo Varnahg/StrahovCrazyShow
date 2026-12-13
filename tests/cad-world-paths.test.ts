@@ -46,7 +46,9 @@ function tinyWorld(options: { wall?: boolean; wallX?: number; recovery?: boolean
   if (options.wall) world.createCollider(RAPIER.ColliderDesc.cuboid(.01, 1.5, 2).setTranslation(options.wallX ?? -1, 41.5, 0));
   const actors = new Map<string, Actor>();
   const runtime = {
-    world, actors, walkingColliders: new Set<number>(), groundColliders: new Set<number>(),
+    // The pedestrian fixture has no driver. Actor.car still consults the
+    // world's default car when Simulation.remove releases vehicle ownership.
+    world, actors, car: { driverId: null }, walkingColliders: new Set<number>(), groundColliders: new Set<number>(),
     add(id: string, position: Vec3) { const actor = new Actor(runtime as unknown as Simulation, id, position); actors.set(id, actor); return actor; },
     remove(id: string) { removed++; Simulation.prototype.remove.call(runtime, id); },
     tick() {
