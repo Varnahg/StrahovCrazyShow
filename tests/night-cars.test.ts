@@ -148,8 +148,13 @@ test("primary signed movement, brake input, distance, suspension, cockpit and ex
   cabin.dispose(camera);
   fleet.updateLights(1,camera.position,6,true);
   assert.ok(mesh.isVisible);
+  const interrupted=new DriverCockpit(root,VEHICLES.octavia);
+  interrupted.update(camera,{speed:1,steering:0});
   fleet.setSuspended(true);
   assert.ok(!mesh.isVisible);
+  interrupted.dispose(camera);
+  fleet.updateLights(1,camera.position,6.5,true);
+  assert.ok(!mesh.isVisible,"opening the chase view cannot restore stale lights");
   fleet.setSuspended(false);
   fleet.updateLights(1,camera.position,7,false);
   assert.ok(mesh.isVisible);

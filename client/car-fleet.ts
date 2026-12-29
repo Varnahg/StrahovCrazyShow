@@ -125,11 +125,17 @@ export class CarFleet {
   }
 
   updateLights(night:number,eye:Vector3,timeMs:number,localBrake?:boolean) {
-    if(this.suspended || !this.occupants.size)return;
+    if(!this.occupants.size)return;
     for(const [id,row] of this.occupants) {
       const {root}=row;
       if(root.isDisposed()){
         this.vacate(id);
+        continue;
+      }
+      // Leaving the cockpit can restore exterior visibility after the
+      // suspension event. Retire that stale signal before the next draw.
+      if(this.suspended){
+        row.lenses?.hide();
         continue;
       }
       if(row.slowed) {

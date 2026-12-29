@@ -133,7 +133,7 @@ import { installPipelineOwners } from "./pipeline-owner";
 import { Scene } from "@babylonjs/core/scene";
 import { Color3, Color4 } from "@babylonjs/core/Maths/math.color";
 import { Vector3, Matrix, Quaternion } from "@babylonjs/core/Maths/math.vector";
-import { vehicleExitAllowed, type VehicleState } from "../shared/vehicle";
+import { VEHICLE_TUNING, vehicleExitAllowed, type VehicleState } from "../shared/vehicle";
 import {
   movementFromKeys,
   vehicleChaseYaw,
@@ -369,6 +369,11 @@ type Avatar = AvatarRig & {
   lod: AvatarLodController;
   floorQuery?: (x: number, z: number) => number | undefined;
 };
+
+/** While airborne the pedal only controls thrust. The handbrake still brakes. */
+export function driverBrakeLight(speed: number, pedal: number, handbrake: boolean, flying: boolean) {
+  return handbrake || (!flying && speed * pedal < -VEHICLE_TUNING.directionChangeSpeed);
+}
 
 export class Game {
   race?: RaceSession;
@@ -3360,8 +3365,7 @@ export class Game {
       if (this.actor.vehicle) {
         const pedal = Number(this.keys.has("KeyW") || this.keys.has("ArrowUp")) -
           Number(this.keys.has("KeyS") || this.keys.has("ArrowDown"));
-        // The opposite pedal brakes until the normal car changes direction.
-        braking = this.keys.has("Space") || this.actor.speed * pedal < -.2;
+        braking = driverBrakeLight(this.actor.speed, pedal, this.keys.has("Space"), !!this.actor.car?.flying);
       }
       this.carFleet.updateLights(lighting.night, this.camera.position, time * 1000, braking);
     }

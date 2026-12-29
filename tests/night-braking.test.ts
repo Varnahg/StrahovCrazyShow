@@ -2,10 +2,20 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createCar, stepCar, stopCar } from "../shared/race/dynamics";
 import { RaceManager } from "../server/race/manager";
+import { driverBrakeLight } from "../client/game";
 import type { RaceControl, RaceFrame } from "../shared/race/contract";
 
 const gas: RaceControl = { throttle: 1, steer: 0, boost: false, brake: false };
 const back: RaceControl = { ...gas, throttle: -1 };
+
+test("the pedal brakes on the ground but only the handbrake brakes an airborne Roadster", () => {
+  for (const sign of [-1,1]) {
+    assert.ok(driverBrakeLight(12*sign, -sign, false, false));
+    assert.ok(!driverBrakeLight(12*sign, -sign, false, true));
+    assert.ok(driverBrakeLight(12*sign, -sign, true, true));
+    assert.ok(!driverBrakeLight(.1*sign, -sign, false, false));
+  }
+});
 
 test("brake lamps follow deceleration from the controls, not coasting or steady reverse", () => {
   const car = createCar(0,0,0);
