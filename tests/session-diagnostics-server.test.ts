@@ -16,6 +16,7 @@ import { join, relative } from "node:path";
 import { Readable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { SessionDiagnostics } from "../client/session-diagnostics";
+import { diagnosticsByteLength, sanitizeDiagnosticsRecordData } from "../shared/session-diagnostics";
 import {
   createSessionDiagnosticsHandler,
   readDiagnosticsSource,
@@ -238,6 +239,13 @@ test("the normal recorder sends both hitch stages through the real loopback coll
     rendererId: 3,
     sourceEngineFrameId: 41,
     nextEngineFrameId: 42,
+    pipelineHistory: {
+      complete: true,
+      frames: Array.from({length: 4}, (_, i) => ({
+        frameId: 38+i, fromMs: 939+i*20, toMs: i===3?1034:949+i*20,
+        generation: 1, sync: i===1?2:0, async: 0, modules: i,
+      })),
+    },
     intervalStartMs: 1000,
     intervalEndMs: 1315,
     intervalMs: 315,
@@ -309,6 +317,9 @@ test("the normal recorder sends both hitch stages through the real loopback coll
     .filter((r) => r.kind === "hitch-engine");
   assert.equal(rows.length, 2);
   const [a, b] = rows.map((r) => r.data);
+  assert.deepEqual(a.pipelineHistory, common.pipelineHistory);
+  assert.deepEqual(b.pipelineHistory, common.pipelineHistory);
+  assert(diagnosticsByteLength({pipelineHistory:b.pipelineHistory}) < 1500);
   assert.deepEqual(a.previous, common.previous);
   assert.deepEqual(a.next, common.next);
   assert.equal(a.gpu.receivedPasses, 0);
@@ -373,6 +384,9 @@ test("the server independently strips free-text attribution and projects hostile
           stage: "detected",
           rendererId: 0,
           source: privateText,
+          pipelineHistory: {complete:true, frames:Array.from({length:5}, (_,i)=>({
+            frameId:i, fromMs:i, toMs:i+1, generation:1, sync:-1, async:0, modules:0, source:privateText,
+          }))},
           previous: { gameState: privateText },
           gpu: {
             status: "partial",
@@ -401,6 +415,9 @@ test("the server independently strips free-text attribution and projects hostile
     .flatMap((row) => row.records ?? []);
   assert.equal(loaf.data.scripts[0].endTime, 7.5);
   assert.equal(engine.data.gpu.pairs.length, 16);
+  assert.equal(engine.data.pipelineHistory.complete, false);
+  assert.equal(engine.data.pipelineHistory.frames.length, 4);
+  assert.equal(engine.data.pipelineHistory.frames[0].sync, null);
   assert.equal(engine.data.gpu.coverageComplete, false);
   assert.deepEqual(engine.data.gpu.pairs[0], {
     submitId: null, passIndex: null, scope: null, status: null, beginNs: null, endNs: null, mapDeliveryMs: null,
@@ -409,6 +426,34 @@ test("the server independently strips free-text attribution and projects hostile
   assert.equal(engine.data.previous.gameState, null);
   assert.equal(engine.data.gpu.reason, null);
   assert.equal(engine.data.gpu.passes.length, 16);
+});
+
+test("pipeline coverage survives projection only for the four consecutive frames before the hitch",()=>{
+  const valid=()=>({sourceEngineFrameId:9,nextEngineFrameId:10,previous:{engineBeginMs:30,engineEndMs:39},pipelineHistory:{
+    complete:true,frames:Array.from({length:4},(_,i)=>({frameId:6+i,fromMs:10*i,toMs:10*i+9,generation:1,sync:0,async:0,modules:0})),
+  }});
+  const project=(row:unknown)=>sanitizeDiagnosticsRecordData("hitch-engine",row);
+  assert(!("pipelineHistory" in project({sourceEngineFrameId:9})));
+  assert.deepEqual(project(valid()).pipelineHistory,valid().pipelineHistory);
+  assert.equal((project({...valid(),previous:undefined}).pipelineHistory as {complete:boolean}).complete,false);
+  for(const change of [
+    (r:ReturnType<typeof valid>)=>r.sourceEngineFrameId++,
+    (r:ReturnType<typeof valid>)=>r.nextEngineFrameId++,
+    (r:ReturnType<typeof valid>)=>r.previous.engineBeginMs++,
+    (r:ReturnType<typeof valid>)=>r.previous.engineEndMs++,
+    (r:ReturnType<typeof valid>)=>r.pipelineHistory.frames.pop(),
+    (r:ReturnType<typeof valid>)=>r.pipelineHistory.frames[2].sync=-1,
+    (r:ReturnType<typeof valid>)=>r.pipelineHistory.frames[1].modules=1.5,
+    (r:ReturnType<typeof valid>)=>r.pipelineHistory.frames[3].fromMs=0,
+    (r:ReturnType<typeof valid>)=>r.pipelineHistory.frames[1].generation++,
+    (r:ReturnType<typeof valid>)=>r.pipelineHistory.frames[2].frameId++,
+    (r:ReturnType<typeof valid>)=>r.pipelineHistory.frames.unshift({...r.pipelineHistory.frames[0]}),
+  ]){
+    const row=valid();
+    change(row);
+    const saved=project(project(row)).pipelineHistory as {complete:boolean};
+    assert.equal(saved.complete,false);
+  }
 });
 
 test("uppercase UUIDs use the same canonical local session file", async (t) => {

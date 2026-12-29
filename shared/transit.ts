@@ -1,11 +1,15 @@
 import rawFeed from "./data/transit.json";
-import rawNavigation from "./data/transit-navigation.json";
+import bakedNavigation from "./data/transit-navigation.json";
+import { DORM_COPIES_ENABLED } from "./dorm-mode";
+import { createCopyEntranceHeight, nativePassengerHeight } from "./transit-entrances";
 import { groundHeight } from "./terrain";
 import { groundRotation, rotateGroundVector } from "./terrain-entities";
 import { b6EntranceHeight } from "./b6-interior";
-import { hasCadBuilding, cadB6EntranceHeight } from "./cad-buildings";
+import { hasCadBuilding } from "./cad-buildings";
 import {commonEntranceHeight} from './landmark-reality';
 import type { Vec3, AvatarConfig } from "./types";
+import type { RoadTraffic, TrafficWorld } from "./traffic/controller";
+import { CAR_SIZE } from "./traffic/routes";
 
 export type TransitPoint = [number, number];
 type ShapePoint = [number, number, number];
@@ -32,7 +36,9 @@ export type TransitFeed = {
   stops: Record<string, { name: string; x: number; z: number }>;
 };
 export const TRANSIT_FEED = rawFeed as unknown as TransitFeed;
-export const TRANSIT_NAVIGATION = rawNavigation;
+export const TRANSIT_NAVIGATION = DORM_COPIES_ENABLED
+  ? { ...bakedNavigation, ...bakedNavigation.dormCopies }
+  : bakedNavigation;
 export type TransitBus = {
   id: string;
   sourceTripId: string;
@@ -62,6 +68,8 @@ export type TransitCar = {
   position: Vec3;
   yaw: number;
   speed: number;
+  braking?: boolean;
+  turn?: number;
 };
 export type TransitFrame = {
   buses: TransitBus[];
@@ -328,10 +336,11 @@ export function passengerCount(
     hour >= 15 && hour <= 23 ? 10 : hour >= 6 && hour <= 9 ? 5 : 7;
   return Math.floor(r() * (maximum + 1));
 }
+const dormEntranceHeight = DORM_COPIES_ENABLED ? createCopyEntranceHeight() : commonEntranceHeight;
 export function passengerSupportHeight(x: number, z: number, terrainY = groundHeight(x, z)) {
   return Math.max(terrainY,
-    (hasCadBuilding("53929071") ? cadB6EntranceHeight(x, z) : b6EntranceHeight(x, z)) ?? -Infinity,
-    commonEntranceHeight(x, z) ?? -Infinity);
+    (hasCadBuilding("53929071") ? nativePassengerHeight(x, z) : b6EntranceHeight(x, z)) ?? -Infinity,
+    dormEntranceHeight(x, z) ?? -Infinity);
 }
 export function sampleWalkingPath(points: TransitPoint[], distance: number) {
   let remaining = Math.max(0, distance);
@@ -383,8 +392,8 @@ function daysFor(now: number) {
     }));
   return schedule;
 }
-const journeysByStop = new Map<string, typeof rawNavigation.journeys>();
-for (const journey of rawNavigation.journeys) {
+const journeysByStop = new Map<string, typeof TRANSIT_NAVIGATION.journeys>();
+for (const journey of TRANSIT_NAVIGATION.journeys) {
   const list = journeysByStop.get(journey.stopId) || [];
   list.push(journey);
   journeysByStop.set(journey.stopId, list);
@@ -396,7 +405,7 @@ const boardingPaths = new Map<
 export function passengerWalkingRoute(
   trip: TransitTrip,
   stop: StopTime,
-  journey: (typeof rawNavigation.journeys)[number],
+  journey: (typeof TRANSIT_NAVIGATION.journeys)[number],
 ) {
   const key = `${trip.shape}:${stop[0]}:${journey.buildingId}`;
   const cached = boardingPaths.get(key);
@@ -484,18 +493,20 @@ function sampleScheduledTransit(now: number, passengers?: TransitPassenger[]) {
 export type TransitVehicleFrame = Pick<TransitFrame, "buses" | "traffic">;
 
 /** Exact collision vehicles without passenger routes, avatars or UI status. */
-export function sampleTransitVehicles(now: number): TransitVehicleFrame {
+export function sampleTransitVehicles(now: number, roads?: RoadTraffic, world?: TrafficWorld): TransitVehicleFrame {
+  const buses = sampleScheduledTransit(now);
+  if (roads && world) roads.advance(now, world, buses);
   return {
-    buses: sampleScheduledTransit(now),
-    traffic: sampleAmbientTraffic(now),
+    buses,
+    traffic: roads ? roads.sample(now) : sampleAmbientTraffic(now),
   };
 }
-export function sampleTransit(now: number): TransitFrame {
+export function sampleTransit(now: number, roads?: RoadTraffic): TransitFrame {
   const passengers: TransitPassenger[] = [];
   return {
     buses: sampleScheduledTransit(now, passengers),
     passengers,
-    traffic: sampleAmbientTraffic(now),
+    traffic: roads ? roads.sample(now) : sampleAmbientTraffic(now),
     status: transitStatus(now),
   };
 }
@@ -566,6 +577,6 @@ export function transitObstacles(frame: TransitVehicleFrame) {
   };
   return [
     ...frame.buses.map((b) => obstacle(b, { x: 2.5, y: 3, z: 11.8 })),
-    ...frame.traffic.map((c) => obstacle(c, { x: 2.04, y: 1.56, z: 3.56 })),
+    ...frame.traffic.map((c) => obstacle(c, CAR_SIZE)),
   ];
 }

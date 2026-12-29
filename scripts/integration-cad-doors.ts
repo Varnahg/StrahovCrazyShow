@@ -6,9 +6,12 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { Client, type Room } from "@colyseus/sdk";
 import {
   CAD_B6_ENTRY,
+  CAD_BUILDINGS,
   CAD_DOOR_DEFINITIONS,
   CAD_DOOR_DEFINITION_HASH,
 } from "../shared/cad-buildings";
+import { DORM_COPIES_ENABLED } from "../shared/dorm-mode";
+import { DORM_PLACEMENTS } from "../shared/dorm-placements";
 import { CadDoorTimeline } from "../shared/cad-door-timeline";
 import type {
   CadDoorDelta,
@@ -41,6 +44,13 @@ type Approach = {
 const approach: Approach | undefined = boundaryOnly
   ? undefined
   : JSON.parse(readFileSync(args[1], "utf8"));
+const templateHash = CAD_BUILDINGS.find(b => b.id === "b06")!.model.doorDefinitionHash;
+assert.ok(templateHash, "Missing source door hash");
+const expectedHash = DORM_COPIES_ENABLED
+  ? createHash("sha256").update(JSON.stringify([templateHash, DORM_PLACEMENTS])).digest("hex")
+  : templateHash;
+assert.equal(CAD_DOOR_DEFINITION_HASH, expectedHash, "Door catalogue and placements disagree");
+assert.equal(CAD_DOOR_DEFINITIONS.length, DORM_COPIES_ENABLED ? 4275 : 475);
 if (approach) {
   assert.equal(approach.schemaVersion, 1);
   assert.equal(approach.definitionHash, CAD_DOOR_DEFINITION_HASH);
@@ -60,7 +70,7 @@ if (approach) {
   );
 }
 const native = CAD_DOOR_DEFINITIONS.find(
-  (d) => d.definition.sourceDoorId === CAD_B6_ENTRY.doorId,
+  (d) => d.definition.buildingId === "b06" && d.definition.sourceDoorId === CAD_B6_ENTRY.doorId,
 );
 assert.ok(
   native,
@@ -72,6 +82,7 @@ const evidence = {
   endpoint,
   protocol: PROTOCOL_VERSION,
   definitionHash: CAD_DOOR_DEFINITION_HASH,
+  doorCount: CAD_DOOR_DEFINITIONS.length,
   harnessSha256: createHash("sha256")
     .update(readFileSync(import.meta.filename))
     .digest("hex"),
@@ -119,6 +130,7 @@ async function until(check: () => boolean, label: string, timeout = 8000) {
 type Probe = {
   room: Room;
   id: string;
+  token: string;
   inputs: ScriptTimelineClient;
   authority?: ScriptAuthority;
   timeline?: CadDoorTimeline;
@@ -132,13 +144,14 @@ type Probe = {
 };
 const sdk = new Client(endpoint),
   probes: Probe[] = [];
-async function join(nickname: string) {
+async function join(nickname: string, resumeToken?: string) {
   const response = await fetch(endpoint + "/api/session", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       mode: "multiplayer",
       profile: { ...DEFAULT_PROFILE, nickname },
+      resumeToken,
     }),
   });
   assert.equal(response.status, 200);
@@ -165,6 +178,7 @@ async function join(nickname: string) {
   const p: Probe = {
     room,
     id: session.id,
+    token: session.token,
     inputs: new ScriptTimelineClient({
       send: (batch) => room.send("inputs", batch),
     }),
@@ -293,6 +307,7 @@ try {
     bob = await join("door-bob");
   assert.equal(alice.snapshot!.worldEpoch, bob.snapshot!.worldEpoch);
   assert.equal(alice.snapshot!.states.length, CAD_DOOR_DEFINITIONS.length);
+  assert.deepEqual(bob.snapshot!.states, alice.snapshot!.states);
   assert.equal(
     alice.snapshot!.revision,
     0,
@@ -324,6 +339,29 @@ try {
   evidence.checks.push(
     "far request and foreign world rejected without fanout; explicit resync is complete",
   );
+  if (DORM_COPIES_ENABLED && boundaryOnly) {
+    const copy = CAD_DOOR_DEFINITIONS.find(d => d.definition.buildingId === "b10" &&
+      d.definition.sourceDoorId === native.definition.sourceDoorId);
+    assert.ok(copy && copy.id !== native.id);
+    const request = { ...packet(alice, 2, true), doorId: copy.id };
+    assert.equal((await send(alice, request)).reason, "out-of-range");
+    assert.equal((await send(alice, {
+      ...request, requestId: 3, definitionHash: templateHash,
+    })).reason, "wrong-world");
+    assert.equal(alice.deltas.length, 0);
+    assert.equal(bob.deltas.length, 0);
+    assert.deepEqual(bob.snapshot!.states, alice.snapshot!.states);
+    await bob.room.leave();
+    await until(() => bob.closed, "old door connection closed");
+    const resumed = await join("door-resumed", bob.token);
+    assert.equal(resumed.id, bob.id);
+    assert.equal(resumed.snapshot!.worldEpoch, alice.snapshot!.worldEpoch);
+    assert.deepEqual(resumed.snapshot!.states, alice.snapshot!.states);
+    assert.equal(resumed.timeline!.revision, alice.timeline!.revision);
+    evidence.checks.push(
+      "B10 rejected from spawn, B6-only hash rejected, same player resumes with all 4275 doors before authority",
+    );
+  }
   if (approach) {
     for (const point of approach.waypoints) await walk(alice, point);
     const e = CAD_B6_ENTRY,
@@ -391,7 +429,7 @@ try {
   for (const p of probes) {
     p.inputs.dispose();
     p.timeline?.dispose();
-    await p.room.leave();
+    if (!p.closed) await p.room.leave();
   }
   evidence.openConnectionsAfterCleanup = probes.filter((p) => !p.closed).length;
   assert.equal(evidence.openConnectionsAfterCleanup, 0);

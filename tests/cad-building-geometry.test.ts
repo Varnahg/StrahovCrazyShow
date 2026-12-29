@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { Matrix, Quaternion, Vector3 } from "@babylonjs/core/Maths/math.vector";
+import { DORM_COPIES_ENABLED } from "../shared/dorm-mode";
 import {
   cadLocalToWorld, cadWorldToLocal, transformCadPositions,
   cadPolygonContainsXZ, cadSurfaceHeightAtXZ, cadSpaceAtLocalPosition,
@@ -112,4 +114,83 @@ test("intermediate stair landing supports a covered centre without using the flo
   assert.equal(space?.supportHeight, 1.35);
   assert.equal(space?.coverHeight, 3.7);
   assert.equal(space?.floor, "n02");
+});
+
+test("cell seams keep outline tolerance, holes, height ties and original surface identity", () => {
+  const first = surface("first", 0), second = surface("second", 0, { floor: "n02" });
+  const top = surface("top", 2), next = surface("next", 2);
+  const fixture = site([first, second], [top, next]);
+  for (const x of [-.9e-7, 0, 2, 4, 4 + .9e-7, 6, 10, 10 + .9e-7]) {
+    for (const y of [-1e-5, .8, 2 + 1e-5]) {
+      const actual = cadSpaceAtLocalPosition(fixture, { x, y, z: 5 });
+      assert.equal(actual?.support, first);
+      assert.equal(actual?.cover, top);
+      assert.equal(actual?.floor, "n01");
+    }
+  }
+  for (const x of [-1.1e-7, 4 + 1.1e-7, 5, 10 + 1.1e-7, NaN, -Infinity, Infinity])
+    assert.equal(cadSpaceAtLocalPosition(fixture, { x, y: 1, z: 5 }), undefined);
+  const shifted = surface("negative", 0, {
+    bounds: { minX: -4, maxX: -2, minZ: -6, maxZ: -4 },
+    loops: [[[-4, -6], [-2, -6], [-2, -4], [-4, -4]]],
+  });
+  const low = site([shifted], [{ ...shifted, plane: { a: 0, b: .5, c: 6 } }]);
+  const point = { x: -4 - .9e-7, z: -6 - .9e-7, y: 1 };
+  assert.equal(cadSpaceAtLocalPosition(low, point)?.support, shifted);
+  assert.equal(cadSpaceAtLocalPosition(low, { ...point, z: -6 - 1.1e-7 }), undefined);
+});
+
+test("oversized surface lists fall back intact even at unsafe coordinates", () => {
+  for (const size of [1e6, Number.MAX_VALUE, Infinity]) {
+    const huge = surface("huge", 0, { bounds: { minX: -size, maxX: size, minZ: -size, maxZ: size } });
+    const high = surface("high", 3);
+    const fixture = site([surface("basement", -2), huge], [high]);
+    const query = () => cadSpaceAtLocalPosition(fixture, { x: 1, z: 1, y: 1 });
+    assert.equal(query()?.support, huge);
+    assert.equal(query()?.cover, high);
+  }
+});
+
+test("replicas reuse only identical arrays, with independent support and cover selection", () => {
+  let visits = 0;
+  const distant = surface("far", 10, { bounds: { minX: 45, maxX: 46, minZ: -4, maxZ: 4 } });
+  const tracked = { ...distant, get bounds() { visits++; return distant.bounds; } };
+  const fixture = site([tracked, surface("floor", 0)], [tracked, surface("top", 2)]);
+  const center = { x: 2, y: 1, z: 2 };
+  assert.equal(cadSpaceAtLocalPosition(fixture, center)?.supportHeight, 0);
+  visits = 0;
+  const replica = { ...fixture, id: "another" };
+  assert.equal(cadSpaceAtLocalPosition(replica, center)?.coverHeight, 2);
+  assert.equal(visits, DORM_COPIES_ENABLED ? 0 : 2);
+  const raised = { ...replica, supportSurfaces: [surface("raised", .5)] };
+  assert.equal(cadSpaceAtLocalPosition(raised, center)?.supportHeight, .5);
+  const lowered = { ...raised, coverSurfaces: [surface("lower", 1.25)] };
+  assert.equal(cadSpaceAtLocalPosition(lowered, center)?.coverHeight, 1.25);
+});
+
+test("the first boundary vertex of every real support and cover matches exhaustive selection", () => {
+  for (const id of ["b01", "b06"]) {
+    const url = new URL(`../shared/data/cad-buildings/${id}-site.json`, import.meta.url);
+    const model: CadBuildingSite = JSON.parse(readFileSync(url, "utf8"));
+    for (const face of [...model.supportSurfaces, ...model.coverSurfaces]) {
+      const [x, z] = face.loops[0][0];
+      const y = face.plane.a * x + face.plane.b * z + face.plane.c;
+      const nearest = (surfaces: readonly CadSurface[], up: boolean) => {
+        let best: CadSurface | undefined;
+        let distance = Infinity;
+        for (const s of surfaces) {
+          const height = cadSurfaceHeightAtXZ(s, x, z);
+          if (height === undefined || (up ? height < y - 1e-5 : height > y + 1e-5)) continue;
+          const delta = up ? height - y : y - height;
+          if (delta < distance) { best = s; distance = delta; }
+        }
+        return best;
+      };
+      const floor = nearest(model.supportSurfaces, false);
+      const cover = nearest(model.coverSurfaces, true);
+      const space = cadSpaceAtLocalPosition(model, { x, y, z });
+      assert.equal(space?.support, cover && floor, face.id);
+      assert.equal(space?.cover, floor && cover, face.id);
+    }
+  }
 });

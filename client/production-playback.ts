@@ -4,6 +4,7 @@ import {
   PLAYBACK_MAX_FRAMES,
   PLAYBACK_MAX_PROBES,
   PLAYBACK_MAX_WINDOW_MS,
+  type PlaybackFramePhases,
   type PlaybackSummary,
 } from "../shared/production-playback";
 import type { ProbeMeasurement } from "./network-probe";
@@ -18,6 +19,14 @@ export class ProductionPlayback {
   private hitch100 = 0;
   private hitch500 = 0;
   private maxFrameMs = 0;
+  private readonly maxFramePhases: PlaybackFramePhases = {
+    beforeRenderMs: 0, renderMs: 0, afterRenderMs: 0, pipelineCacheMisses: null,
+  };
+  private hasMaxPhases = false;
+  private renderStarted = 0;
+  private renderEnded = 0;
+  private completedAt: number | null = null;
+  private pipelineCacheMisses: number | null = null;
   private rttSamples = 0;
   private maxRttMs = 0;
   private overlapSamples = 0;
@@ -30,7 +39,7 @@ export class ProductionPlayback {
   }
 
   frame(now: number, visible: boolean): void {
-    if (!visible || !this.isPlaying()) {
+    if (!visible || !Number.isFinite(now) || !this.isPlaying()) {
       if (this.windowStartedAt !== null) this.reset();
       return;
     }
@@ -44,13 +53,40 @@ export class ProductionPlayback {
       this.windowStartedAt = this.lastFrameAt = now;
       return;
     }
+    const completedAt = this.completedAt;
+    this.completedAt = null;
     if (now === previous) return;
     this.lastFrameAt = now;
-    const interval = Math.floor(now - previous);
+    const interval = now - previous;
     this.frames++;
     if (interval >= 100) this.hitch100++;
     if (interval >= 500) this.hitch500++;
-    this.maxFrameMs = Math.max(this.maxFrameMs, interval);
+    if (interval <= this.maxFrameMs) return;
+    this.maxFrameMs = interval;
+    this.hasMaxPhases = false;
+    if (interval < 100 || completedAt === null || completedAt > now) return;
+    // Round cumulative boundaries so all four parts share the same millisecond grid.
+    const phases = this.maxFramePhases;
+    const renderEndMs = Math.floor(this.renderEnded - previous);
+    phases.beforeRenderMs = Math.floor(this.renderStarted - previous);
+    phases.renderMs = renderEndMs - phases.beforeRenderMs;
+    phases.afterRenderMs = Math.floor(completedAt - previous) - renderEndMs;
+    phases.pipelineCacheMisses = this.pipelineCacheMisses;
+    this.hasMaxPhases = true;
+  }
+
+  /** The next frame start closes this interval, even if a probe took the previous window. */
+  finishFrame(start: number, renderStarted: number, renderEnded: number, end: number,
+    missesBefore?: number, missesAfter?: number): void {
+    if (start !== this.lastFrameAt || this.completedAt !== null ||
+      !(start <= renderStarted && renderStarted <= renderEnded && renderEnded <= end)) return;
+    this.renderStarted = renderStarted;
+    this.renderEnded = renderEnded;
+    this.completedAt = end;
+    this.pipelineCacheMisses =
+      missesBefore !== undefined && missesAfter !== undefined &&
+      Number.isSafeInteger(missesBefore) && Number.isSafeInteger(missesAfter) &&
+      missesBefore >= 0 && missesAfter >= missesBefore ? missesAfter - missesBefore : null;
   }
 
   recordRoundTrip(measurement: ProbeMeasurement): void {
@@ -90,7 +126,7 @@ export class ProductionPlayback {
       frames: this.frames,
       hitch100: this.hitch100,
       hitch500: this.hitch500,
-      maxFrameMs: this.maxFrameMs,
+      maxFrameMs: Math.floor(this.maxFrameMs),
       rttSamples: this.rttSamples,
       maxRttMs: this.maxRttMs,
       overlapSamples: this.overlapSamples,
@@ -99,6 +135,7 @@ export class ProductionPlayback {
       lastServerTick: this.lastServerTick,
       buildId: this.buildId,
     };
+    if (this.hasMaxPhases) summary.maxFramePhases = { ...this.maxFramePhases };
     this.lastReportAt = now;
     this.clearCounters();
     // The next measured interval begins at this completed frame boundary.
@@ -108,10 +145,12 @@ export class ProductionPlayback {
 
   reset(): void {
     this.windowStartedAt = this.lastFrameAt = null;
+    this.completedAt = null;
     this.clearCounters();
   }
 
   private clearCounters(): void {
+    this.hasMaxPhases = false;
     this.frames = this.hitch100 = this.hitch500 = this.maxFrameMs = 0;
     this.rttSamples = this.maxRttMs = this.overlapSamples = this.incompleteCoverageSamples = this.timeouts = 0;
     this.lastServerTick = null;

@@ -1,0 +1,1685 @@
+diff --git a/Engines/Processors/shaderProcessor.d.ts b/Engines/Processors/shaderProcessor.d.ts
+index f2075d1..f70f296 100644
+--- a/Engines/Processors/shaderProcessor.d.ts
++++ b/Engines/Processors/shaderProcessor.d.ts
+@@ -4,6 +4,61 @@ import { type LoadFileError } from "../../Misc/fileTools.js";
+ import { type IOfflineProvider } from "../../Offline/IOfflineProvider.js";
+ import { type IFileRequest } from "../../Misc/fileRequest.js";
+ import { type AbstractEngine } from "../abstractEngine.js";
++import { type IShaderProcessor } from "./iShaderProcessor.js";
++/** @internal Syntax-only cache budgets; UTF-16 units/counts are not heap bytes. */
++export interface ShaderSyntaxCacheOptions {
++    enabled?: boolean;
++    maxEntries?: number;
++    maxTextUnits?: number;
++    maxNodes?: number;
++    maxOperators?: number;
++}
++/** @internal Primitive snapshot only; never exposes cached source or AST. */
++export interface ShaderSyntaxCacheStats {
++    enabled: boolean;
++    disposed: boolean;
++    generation: number;
++    requests: number;
++    hits: number;
++    misses: number;
++    evictions: number;
++    oversized: number;
++    unsupported: number;
++    parseErrors: number;
++    deferred: number;
++    promotions: number;
++    promotionSkips: number;
++    bypasses: number;
++    probationEntries: number;
++    residentEntries: number;
++    bypassEntries: number;
++    entries: number;
++    sourceUnits: number;
++    nodeStringUnits: number;
++    textUnits: number;
++    nodes: number;
++    operators: number;
++    peakEntries: number;
++    peakTextUnits: number;
++    peakNodes: number;
++    peakOperators: number;
++    maxEntries: number;
++    maxTextUnits: number;
++    maxNodes: number;
++    maxOperators: number;
++}
++/** @internal One owner per processor. Off by default; dispose is idempotent.
++ * reset clears entries/counters and advances generation, preserving enabled.
++ * Disabling clears entries but preserves counters. A disposed lease cannot be
++ * re-enabled/reset; its final primitive snapshot remains readable. */
++export interface ShaderSyntaxCacheLease {
++    setEnabled(enabled: boolean): void;
++    reset(): void;
++    snapshot(): ShaderSyntaxCacheStats;
++    dispose(): void;
++}
++/** @internal Keeps only immutable syntax for exact post-include prepared text. */
++export declare function CreateShaderSyntaxCache(processor: IShaderProcessor, options?: ShaderSyntaxCacheOptions): ShaderSyntaxCacheLease;
+ /** @internal */
+ export declare function Initialize(options: _IProcessingOptions): void;
+ /** @internal */
+diff --git a/Engines/Processors/shaderProcessor.js b/Engines/Processors/shaderProcessor.js
+index b93e097..40a88be 100644
+--- a/Engines/Processors/shaderProcessor.js
++++ b/Engines/Processors/shaderProcessor.js
+@@ -83,6 +83,207 @@ function FindShaderIncludes(sourceCode, matches) {
+     }
+ }
+ const MoveCursorRegex = /(#ifdef)|(#else)|(#elif)|(#endif)|(#ifndef)|(#if)/;
++// Project opt-in: syntax only. No Effect, Scene, device or variant state is kept.
++const ShaderSyntaxCacheOwners = new WeakMap();
++const SyntaxCacheDefaults = { maxEntries: 16, maxTextUnits: 2097152, maxNodes: 32768, maxOperators: 8192 };
++const SyntaxCacheHardLimits = { maxEntries: 64, maxTextUnits: 8388608, maxNodes: 131072, maxOperators: 32768 };
++const SyntaxSizeKeys = ["sourceUnits", "nodeStringUnits", "textUnits", "nodes", "operators"];
++function SyntaxCacheCounters() {
++    return { requests: 0, hits: 0, misses: 0, evictions: 0, oversized: 0, unsupported: 0, parseErrors: 0,
++        deferred: 0, promotions: 0, promotionSkips: 0, bypasses: 0,
++        probationEntries: 0, residentEntries: 0, bypassEntries: 0,
++        sourceUnits: 0, nodeStringUnits: 0, textUnits: 0, nodes: 0, operators: 0,
++        peakEntries: 0, peakTextUnits: 0, peakNodes: 0, peakOperators: 0 };
++}
++function ClearSyntaxCache(state) {
++    state.entries.clear();
++    state.stats.sourceUnits = state.stats.nodeStringUnits = state.stats.textUnits = state.stats.nodes = state.stats.operators = 0;
++    state.stats.probationEntries = state.stats.residentEntries = state.stats.bypassEntries = 0;
++}
++/** @internal Bounded per-processor syntax ownership. Default off; counts are
++ * UTF-16 units/objects, never JavaScript heap bytes. Snapshots contain no trees. */
++export function CreateShaderSyntaxCache(processor, options = {}) {
++    if (!processor || (typeof processor !== "object" && typeof processor !== "function")) {
++        throw new TypeError("Shader syntax cache requires a processor object");
++    }
++    if (ShaderSyntaxCacheOwners.has(processor)) {
++        throw new Error("Shader syntax cache processor already has an owner");
++    }
++    const enabled = options.enabled;
++    if (enabled !== undefined && typeof enabled !== "boolean") {
++        throw new TypeError("Shader syntax cache enabled must be boolean");
++    }
++    const limits = {};
++    for (const key of Object.keys(SyntaxCacheDefaults)) {
++        const provided = options[key], value = provided === undefined ? SyntaxCacheDefaults[key] : provided;
++        if (!Number.isSafeInteger(value) || value < 1 || value > SyntaxCacheHardLimits[key]) {
++            throw new RangeError("Invalid shader syntax cache limit: " + key);
++        }
++        limits[key] = value;
++    }
++    if (ShaderSyntaxCacheOwners.has(processor)) throw new Error("Shader syntax cache processor already has an owner");
++    const state = { enabled: enabled ?? false, disposed: false, generation: 1,
++        limits, entries: new Map(), stats: SyntaxCacheCounters() };
++    let owner = processor;
++    ShaderSyntaxCacheOwners.set(owner, state);
++    const check = () => {
++        if (state.disposed) throw new Error("Shader syntax cache owner was disposed");
++    };
++    return Object.freeze({
++        setEnabled(enabled) {
++            check();
++            if (typeof enabled !== "boolean") throw new TypeError("Shader syntax cache enabled must be boolean");
++            if (enabled === state.enabled) return;
++            state.enabled = enabled;
++            state.generation++;
++            if (!enabled) ClearSyntaxCache(state);
++        },
++        reset() {
++            check();
++            ClearSyntaxCache(state);
++            state.stats = SyntaxCacheCounters();
++            state.generation++;
++        },
++        snapshot() {
++            return { enabled: state.enabled, disposed: state.disposed, generation: state.generation,
++                ...state.stats, entries: state.entries.size, ...state.limits };
++        },
++        dispose() {
++            if (state.disposed) return;
++            state.disposed = true;
++            state.enabled = false;
++            state.generation++;
++            ClearSyntaxCache(state);
++            if (ShaderSyntaxCacheOwners.get(owner) === state) ShaderSyntaxCacheOwners.delete(owner);
++            owner = undefined;
++        },
++    });
++}
++// One miss-only bounded traversal of the pinned data-only node shapes. A known
++// prefix may be frozen on a fallback, but native processing never mutates it.
++// Nothing is retained/evicted until the complete tree passed every limit.
++function FreezeShaderSyntax(root, sourceUnits, limits) {
++    const pendingNodes = [root], pendingOperators = [];
++    let nodes = 0, operators = 0, nodeStringUnits = 0;
++    while (pendingNodes.length) {
++        const node = pendingNodes.pop(), prototype = Object.getPrototypeOf(node);
++        if ((prototype !== ShaderCodeNode.prototype && prototype !== ShaderCodeConditionNode.prototype && prototype !== ShaderCodeTestNode.prototype) ||
++            !Array.isArray(node.children) || node.line !== undefined && typeof node.line !== "string" ||
++            node.additionalDefineKey !== undefined && typeof node.additionalDefineKey !== "string" ||
++            node.additionalDefineValue !== undefined && typeof node.additionalDefineValue !== "string") return false;
++        nodes++;
++        nodeStringUnits += (node.line?.length ?? 0) + (node.additionalDefineKey?.length ?? 0) + (node.additionalDefineValue?.length ?? 0);
++        if (nodes + pendingNodes.length + node.children.length > limits.maxNodes || sourceUnits + nodeStringUnits > limits.maxTextUnits) return null;
++        for (let i = 0; i < node.children.length; i++) pendingNodes.push(node.children[i]);
++        if (node.testExpression) pendingOperators.push(node.testExpression);
++        while (pendingOperators.length) {
++            const operator = pendingOperators.pop(), prototype = Object.getPrototypeOf(operator);
++            const logical = prototype === ShaderDefineAndOperator.prototype || prototype === ShaderDefineOrOperator.prototype;
++            if (logical) {
++                if (!operator.leftOperand || !operator.rightOperand) return false;
++                pendingOperators.push(operator.leftOperand, operator.rightOperand);
++            } else if (prototype === ShaderDefineIsDefinedOperator.prototype) {
++                if (typeof operator.define !== "string" || typeof operator.not !== "boolean") return false;
++            } else if (prototype === ShaderDefineArithmeticOperator.prototype) {
++                if (typeof operator.define !== "string" || typeof operator.operand !== "string" || typeof operator.testValue !== "string") return false;
++            } else return false;
++            operators++;
++            nodeStringUnits += (operator.define?.length ?? 0) + (operator.operand?.length ?? 0) + (operator.testValue?.length ?? 0);
++            if (operators + pendingOperators.length > limits.maxOperators || sourceUnits + nodeStringUnits > limits.maxTextUnits) return null;
++            Object.freeze(operator);
++        }
++        Object.freeze(node.children);
++        Object.freeze(node);
++    }
++    return { sourceUnits, nodeStringUnits, textUnits: sourceUnits + nodeStringUnits, nodes, operators };
++}
++function TouchShaderSyntax(state, sourceCode, entry) {
++    state.entries.delete(sourceCode);
++    state.entries.set(sourceCode, entry);
++    return entry.root;
++}
++function SyntaxEntryCounter(entry) {
++    return entry.kind === "resident" ? "residentEntries" : entry.kind === "probation" ? "probationEntries" : "bypassEntries";
++}
++function RemoveShaderSyntax(state, key, entry) {
++    state.entries.delete(key);
++    for (const field of SyntaxSizeKeys) state.stats[field] -= entry[field];
++    state.stats[SyntaxEntryCounter(entry)]--;
++}
++function StoreShaderSyntax(state, sourceCode, entry) {
++    while (state.entries.size >= state.limits.maxEntries ||
++        state.stats.textUnits + entry.textUnits > state.limits.maxTextUnits ||
++        state.stats.nodes + entry.nodes > state.limits.maxNodes ||
++        state.stats.operators + entry.operators > state.limits.maxOperators) {
++        const key = state.entries.keys().next().value;
++        RemoveShaderSyntax(state, key, state.entries.get(key));
++        state.stats.evictions++;
++    }
++    state.entries.set(sourceCode, entry);
++    for (const field of SyntaxSizeKeys) state.stats[field] += entry[field];
++    state.stats[SyntaxEntryCounter(entry)]++;
++    state.stats.peakEntries = Math.max(state.stats.peakEntries, state.entries.size);
++    state.stats.peakTextUnits = Math.max(state.stats.peakTextUnits, state.stats.textUnits);
++    state.stats.peakNodes = Math.max(state.stats.peakNodes, state.stats.nodes);
++    state.stats.peakOperators = Math.max(state.stats.peakOperators, state.stats.operators);
++}
++function ShaderSyntaxMarker(kind, sourceUnits) {
++    return { kind, root: null, sourceUnits, nodeStringUnits: 0, textUnits: sourceUnits, nodes: 0, operators: 0 };
++}
++function CachedShaderSyntax(sourceCode, preProcessorsFromCode, state) {
++    const generation = state.generation;
++    state.stats.requests++;
++    const retainable = sourceCode.length <= state.limits.maxTextUnits;
++    const observed = retainable ? state.entries.get(sourceCode) : undefined;
++    if (observed?.kind === "resident") {
++        state.stats.hits++;
++        return TouchShaderSyntax(state, sourceCode, observed);
++    }
++    state.stats.misses++;
++    let root;
++    try { root = ParseShaderSource(sourceCode, preProcessorsFromCode); }
++    catch (error) {
++        if (state.generation === generation) state.stats.parseErrors++;
++        throw error;
++    }
++    // A parser hook (for example the expression cache clock) can synchronously
++    // reset/release ownership. Never publish a stale generation afterward.
++    if (!state.enabled || state.disposed || state.generation !== generation) return root;
++    if (!retainable) { state.stats.oversized++; state.stats.bypasses++; return root; }
++    const current = state.entries.get(sourceCode);
++    if (current?.kind === "resident") return TouchShaderSyntax(state, sourceCode, current);
++    // Reentrant eviction/refill must not turn an old probation observation into
++    // a promotion. A nested completed resident can still be reused above.
++    if (current !== observed) { if (current) TouchShaderSyntax(state, sourceCode, current); return root; }
++    if (!current) {
++        // First use keeps only a bounded key, never the mutable parsed tree.
++        StoreShaderSyntax(state, sourceCode, ShaderSyntaxMarker("probation", sourceCode.length));
++        state.stats.deferred++;
++        return root;
++    }
++    if (current.kind !== "probation") {
++        TouchShaderSyntax(state, sourceCode, current);
++        state.stats.bypasses++;
++        state.stats[current.kind]++;
++        return root;
++    }
++    const measured = FreezeShaderSyntax(root, sourceCode.length, state.limits);
++    if (!state.enabled || state.disposed || state.generation !== generation) return root;
++    const afterFreeze = state.entries.get(sourceCode);
++    if (afterFreeze?.kind === "resident") return TouchShaderSyntax(state, sourceCode, afterFreeze);
++    if (afterFreeze !== observed) return root;
++    RemoveShaderSyntax(state, sourceCode, observed);
++    if (measured === null || measured === false) {
++        const kind = measured === null ? "oversized" : "unsupported";
++        state.stats[kind]++;
++        state.stats.promotionSkips++;
++        StoreShaderSyntax(state, sourceCode, ShaderSyntaxMarker(kind, sourceCode.length));
++        return root;
++    }
++    StoreShaderSyntax(state, sourceCode, { kind: "resident", root, ...measured });
++    state.stats.promotions++;
++    return root;
++}
+ /** @internal */
+ export function Initialize(options) {
+     if (options.processor && options.processor.initializeShaders) {
+@@ -289,15 +490,23 @@ function MoveCursor(cursor, rootNode, preProcessorsFromCode) {
+     }
+     return false;
+ }
+-function EvaluatePreProcessors(sourceCode, preprocessors, options, preProcessorsFromCode) {
++function ParseShaderSource(sourceCode, preProcessorsFromCode) {
+     const rootNode = new ShaderCodeNode();
+     const cursor = new ShaderCodeCursor();
+     cursor.lineIndex = -1;
+     cursor.lines = sourceCode.split("\n");
+     // Decompose (We keep it in 2 steps so it is easier to maintain and perf hit is insignificant)
+     MoveCursor(cursor, rootNode, preProcessorsFromCode);
++    return rootNode;
++}
++function EvaluatePreProcessors(sourceCode, preprocessors, options, preProcessorsFromCode) {
++    const state = options.processor && ShaderSyntaxCacheOwners.get(options.processor);
++    const rootNode = state?.enabled && typeof sourceCode === "string"
++        ? CachedShaderSyntax(sourceCode, preProcessorsFromCode, state)
++        : ParseShaderSource(sourceCode, preProcessorsFromCode);
++    // Every variant still evaluates conditions, declarations and bindings with
++    // its own dictionaries/options/context. Only syntax is shared.
+     options.conditionalsEvaluated = true;
+-    // Recompose
+     return rootNode.process(preprocessors, options, preProcessorsFromCode);
+ }
+ function PreparePreProcessors(options, engine) {
+@@ -490,4 +699,4 @@ export const _FunctionContainer = {
+         throw _WarnImport("FileTools");
+     },
+ };
+-//# sourceMappingURL=shaderProcessor.js.map
+\ No newline at end of file
++//# sourceMappingURL=shaderProcessor.js.map
+diff --git a/Engines/WebGPU/Extensions/engine.computeShader.pure.js b/Engines/WebGPU/Extensions/engine.computeShader.pure.js
+index 7f7d343..82f9736 100644
+--- a/Engines/WebGPU/Extensions/engine.computeShader.pure.js
++++ b/Engines/WebGPU/Extensions/engine.computeShader.pure.js
+@@ -251,6 +251,8 @@ export function RegisterEnginesWebGPUExtensionsEngineComputeShader() {
+         }
+         if (gpuPerfCounter) {
+             this._timestampQuery.startPass(ComputePassDescriptor, this._timestampIndex);
++        } else {
++            ComputePassDescriptor.timestampWrites = undefined;
+         }
+         const computePass = this._renderEncoder.beginComputePass(ComputePassDescriptor);
+         computePass.setPipeline(contextPipeline.computePipeline);
+@@ -265,7 +267,7 @@ export function RegisterEnginesWebGPUExtensionsEngineComputeShader() {
+         }
+         computePass.end();
+         if (gpuPerfCounter) {
+-            this._timestampQuery.endPass(this._timestampIndex, gpuPerfCounter);
++            this._timestampQuery.endPass(this._timestampIndex, gpuPerfCounter, "compute");
+             this._timestampIndex += 2;
+         }
+     };
+diff --git a/Engines/WebGPU/webgpuTimestampQuery.d.ts b/Engines/WebGPU/webgpuTimestampQuery.d.ts
+index 6d36aeb..655ff01 100644
+--- a/Engines/WebGPU/webgpuTimestampQuery.d.ts
++++ b/Engines/WebGPU/webgpuTimestampQuery.d.ts
+@@ -2,49 +2,61 @@ import { type WebGPUBufferManager } from "./webgpuBufferManager.js";
+ import { PerfCounter } from "../../Misc/perfCounter.js";
+ import { type WebGPUEngine } from "../webgpuEngine.js";
+ import { type WebGPUPerfCounter } from "./webgpuPerfCounter.js";
++export type OrderedTimestampPass = "main" | "rtt" | "compute" | "frame" | "other";
++export interface OrderedTimestampSample {
++    epoch: number;
++    frameId: number;
++    passIndex: number | null;
++    scope: OrderedTimestampPass;
++    submitId: number;
++    durationNs: number;
++    mapDeliveryMs: number;
++}
++interface EncodedTimestampReadback {
++    readonly epoch: number;
++    readonly first: number;
++    readonly bytes: number;
++}
+ /** @internal */
+ export declare class WebGPUTimestampQuery {
+-    private _engine;
+-    private _device;
+-    private _bufferManager;
+-    private _enabled;
++    framesSuspended?: boolean;
+     private _gpuFrameTimeCounter;
+-    private _measureDuration;
+-    private _measureDurationState;
+-    /**
+-     * Set while the engine records a frame of its own, as the depth clear of a resize does: that frame is not measured,
+-     * and it neither starts nor ends the sample of a frame it is recorded in.
+-     */
+-    framesSuspended: boolean;
+     get gpuFrameTimeCounter(): PerfCounter;
+     constructor(engine: WebGPUEngine, device: GPUDevice, bufferManager: WebGPUBufferManager);
+     get enable(): boolean;
+     set enable(value: boolean);
+-    startFrame(commandEncoder: GPUCommandEncoder): void;
++    startFrame(commandEncoder: GPUCommandEncoder, sourceFrameId?: number): void;
+     endFrame(commandEncoder: GPUCommandEncoder): void;
+     startPass(descriptor: GPURenderPassDescriptor | GPUComputePassDescriptor, index: number): void;
+-    endPass(index: number, gpuPerfCounter?: WebGPUPerfCounter): void;
++    endPass(index: number, gpuPerfCounter?: WebGPUPerfCounter, scope?: "main" | "rtt" | "compute" | "other"): void;
++    encode(encoder: GPUCommandEncoder): EncodedTimestampReadback | null;
++    submitted(ticket: EncodedTimestampReadback | null): void;
++    submitFailed(ticket: EncodedTimestampReadback | null): void;
++    retireDevice(): void;
+     dispose(): void;
++    orderedSnapshot(): {
++        enabled: boolean;
++        epoch: number;
++        samples: OrderedTimestampSample[];
++        stats: {
++            submissions: number; submittedReadbacks: number; maps: number; dropped: number; droppedFlushes: number;
++            invalid: number; errors: number; lastError: string | null; slots: number; busySlots: number;
++            samples: number; historyOverwritten: number; readbackPoolLimit: number; maxBusySlots: number;
++            capacityDroppedSamples: number; encodeFailedSamples: number; submitFailedSamples: number; mapFailedSamples: number;
++            retiredSamples: number; zeroDurationSamples: number; unavailablePairs: number; invalidPairs: number;
++            occupancyAtAcquire: number[];
++            mapLatency: { completed: number; totalMs: number; maxMs: number | null; upperBoundsMs: (number | null)[]; counts: number[] };
++        };
++    };
+ }
+ /** @internal */
+ export declare class WebGPUDurationMeasure {
+-    private _engine;
+     private _querySet;
+     private _count;
+-    private _startDescriptor;
+-    private _stopDescriptor;
+-    private _lastRecordingSubmission;
+-    /**
+-     * Whether commands of the engine's encoders that are not submitted yet reference the query set: it must not be destroyed before they are
+-     */
+-    get isReferencedByUnsubmittedCommands(): boolean;
+     constructor(engine: WebGPUEngine, device: GPUDevice, bufferManager: WebGPUBufferManager, count?: number, querySetLabel?: string);
+     start(encoder: GPUCommandEncoder): void;
+     stop(encoder: GPUCommandEncoder): Promise<number | null>;
+     startPass(descriptor: GPURenderPassDescriptor | GPUComputePassDescriptor, index: number): void;
+-    stopPass(index: number, encoder?: GPUCommandEncoder): Promise<number | null>;
+-    /**
+-     * Destroys the query set and its buffers now: commands not submitted yet must not reference it (see isReferencedByUnsubmittedCommands)
+-     */
++    stopPass(index: number): Promise<number | null>;
+     dispose(): void;
+ }
+diff --git a/Engines/WebGPU/webgpuTimestampQuery.js b/Engines/WebGPU/webgpuTimestampQuery.js
+index 774347a..bf8358a 100644
+--- a/Engines/WebGPU/webgpuTimestampQuery.js
++++ b/Engines/WebGPU/webgpuTimestampQuery.js
+@@ -3,157 +3,304 @@
+ import { PerfCounter } from "../../Misc/perfCounter.js";
+ import { WebGPUQuerySet } from "./webgpuQuerySet.js";
+ import { Logger } from "../../Misc/logger.js";
+-/** @internal */
++const QUERY_COUNT = 2000;
++const MAX_SLOTS = 16;
++const HISTORY = 512;
++const QUERY_RESOLVE_COPY_SRC = 512 | 4;
++const MAP_READ_COPY_DST = 1 | 8;
++const DELAY_BOUNDS_MS = [4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 160, 192, 256, 512, 1024];
++/** Native timestamp writes and their resolve/copy share one render submission.
++ * Readback is asynchronous and bounded. Metrics identify the source frame,
++ * pass and actual submission independently of callback delivery order.
++ * @internal */
+ export class WebGPUTimestampQuery {
+-    get gpuFrameTimeCounter() {
+-        return this._gpuFrameTimeCounter;
++  constructor(engine, device, _bufferManager) {
++    this.engine = engine;
++    this.device = device;
++    this._gpuFrameTimeCounter = new PerfCounter();
++    this.enabled = false;
++    this.retired = false;
++    this.epoch = 0;
++    this.submission = 0;
++    this.pending = [];
++    this.slots = [];
++    this.history = [];
++    this.sampleCount = 0;
++    this.lastWholeFrame = -1;
++    this.referencesQueued = false;
++    this.stats = { submittedReadbacks: 0, maps: 0, dropped: 0, droppedFlushes: 0, invalid: 0, errors: 0,
++      readbackPoolLimit: MAX_SLOTS, maxBusySlots: 0, capacityDroppedSamples: 0, encodeFailedSamples: 0, submitFailedSamples: 0,
++      mapFailedSamples: 0, retiredSamples: 0, zeroDurationSamples: 0, unavailablePairs: 0, invalidPairs: 0 };
++    this.occupancy = new Uint32Array(MAX_SLOTS + 1);
++    this.delays = new Uint32Array(DELAY_BOUNDS_MS.length + 1);
++    this.mapCompletions = 0;
++    this.mapMaxMs = 0;
++    this.mapTotalMs = 0;
++    // A long-lived device promise must not keep an old renderer alive.
++    const weak = new WeakRef(this);
++    device.lost?.then(() => weak.deref()?.retireDevice(), () => weak.deref()?.retireDevice());
++  }
++  get gpuFrameTimeCounter() { return this._gpuFrameTimeCounter; }
++  get enable() { return this.enabled; }
++  set enable(value) {
++    if (this.retired || this.enabled === value) return;
++    this.epoch++;
++    if (!value) this.stats.retiredSamples += this.pending.length;
++    this.open = undefined;
++    this.whole = undefined;
++    this.pending.length = 0;
++    if (value && !this.querySet) {
++      try {
++        this.querySet = this.device.createQuerySet({ type: "timestamp", count: QUERY_COUNT, label: "Ordered pass timestamps" });
++      } catch (error) {
++        this.error(error);
++        Logger.Error("Could not initialize WebGPU timestamp queries: " + this.lastError);
++        return;
++      }
+     }
+-    constructor(engine, device, bufferManager) {
+-        this._enabled = false;
+-        this._gpuFrameTimeCounter = new PerfCounter();
+-        this._measureDurationState = 0;
+-        /**
+-         * Set while the engine records a frame of its own, as the depth clear of a resize does: that frame is not measured,
+-         * and it neither starts nor ends the sample of a frame it is recorded in.
+-         */
+-        this.framesSuspended = false;
+-        this._engine = engine;
+-        this._device = device;
+-        this._bufferManager = bufferManager;
++    // Previously encoded writes may not yet be submitted. Preserve the single
++    // query set across toggles and ignore results from the earlier epoch.
++    this.enabled = value;
++  }
++  error(error) {
++    this.stats.errors++;
++    this.lastError = String(error?.message ?? error).slice(0, 180);
++  }
++  startFrame(encoder, frameId = this.engine.frameId) {
++    if (!this.enabled || this.whole || typeof encoder.writeTimestamp !== "function") return;
++    encoder.writeTimestamp(this.querySet, 0);
++    this.referencesQueued = true;
++    this.whole = { frameId, first: 0, scope: "frame", passIndex: null };
++  }
++  endFrame(encoder) {
++    const whole = this.whole;
++    this.whole = undefined;
++    if (!this.enabled || !whole || whole.frameId !== this.engine.frameId || typeof encoder.writeTimestamp !== "function") return;
++    encoder.writeTimestamp(this.querySet, 1);
++    this.referencesQueued = true;
++    this.pending.push(whole);
++  }
++  startPass(descriptor, index) {
++    this.open = undefined;
++    if (!this.enabled || index + 3 >= QUERY_COUNT) {
++      if (this.enabled) this.stats.dropped++;
++      descriptor.timestampWrites = undefined;
++      return;
+     }
+-    get enable() {
+-        return this._enabled;
++    const first = index + 2;
++    descriptor.timestampWrites = { querySet: this.querySet, beginningOfPassWriteIndex: first, endOfPassWriteIndex: first + 1 };
++    this.referencesQueued = true;
++    this.open = { frameId: this.engine.frameId, passIndex: index / 2, first };
++  }
++  endPass(index, counter, scope = "other") {
++    const pass = this.open;
++    this.open = undefined;
++    if (!this.enabled || !counter || !pass || pass.first !== index + 2) return;
++    this.pending.push({ ...pass, counter, scope });
++  }
++  acquire() {
++    let idle, busy = 0;
++    for (const slot of this.slots) {
++      if (slot.busy) busy++;
++      else idle ??= slot;
+     }
+-    set enable(value) {
+-        if (this._enabled === value) {
+-            return;
+-        }
+-        this._enabled = value;
+-        this._measureDurationState = 0;
+-        if (value) {
+-            try {
+-                this._measureDuration = new WebGPUDurationMeasure(this._engine, this._device, this._bufferManager, 2000, "QuerySet_TimestampQuery");
+-            }
+-            catch (e) {
+-                this._enabled = false;
+-                Logger.Error("Could not create a WebGPUDurationMeasure!\nError: " + e.message + "\nMake sure timestamp query is supported and enabled in your browser.");
+-                return;
+-            }
+-        }
+-        else {
+-            // Capture stops now, but commands recorded and not submitted yet can reference the query set (the start stamp of the frame,
+-            // pass stamps, a resolve): destroying it before they are submitted would invalidate the whole submission. A capture that
+-            // none of them references is released now, so that toggling it on an engine that does not render keeps nothing alive
+-            const measureDuration = this._measureDuration;
+-            if (measureDuration.isReferencedByUnsubmittedCommands) {
+-                // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
+-                this._engine._whenSubmittedAsync().then(() => measureDuration.dispose());
+-            }
+-            else {
+-                measureDuration.dispose();
+-            }
+-        }
++    if (busy === MAX_SLOTS) return null;
++    if (!idle) {
++      const buffer = this.device.createBuffer({ label: "Ordered timestamp staging", size: QUERY_COUNT * 8, usage: MAP_READ_COPY_DST });
++      idle = { busy: false, buffer };
++      this.slots.push(idle);
+     }
+-    startFrame(commandEncoder) {
+-        if (this._enabled && this._measureDurationState === 0 && !this.framesSuspended) {
+-            this._measureDuration.start(commandEncoder);
+-            this._measureDurationState = 1;
+-        }
++    this.occupancy[busy + 1]++;
++    this.stats.maxBusySlots = Math.max(this.stats.maxBusySlots, busy + 1);
++    return idle;
++  }
++  encode(encoder) {
++    if (!this.enabled || !this.pending.length) return null;
++    const records = this.pending;
++    this.pending = [];
++    let slot;
++    try {
++      slot = this.acquire();
++      if (!slot) {
++        this.stats.dropped += records.length;
++        this.stats.droppedFlushes++;
++        this.stats.capacityDroppedSamples += records.length;
++        return null;
++      }
++      slot.busy = true;
++      this.resolveBuffer ??= this.device.createBuffer({ label: "Ordered timestamp resolve", size: QUERY_COUNT * 8, usage: QUERY_RESOLVE_COPY_SRC });
++      let first = QUERY_COUNT, end = 0;
++      for (const record of records) {
++        first = Math.min(first, record.first);
++        end = Math.max(end, record.first + 2);
++      }
++      const bytes = (end - first) * 8;
++      // Offset zero meets resolveQuerySet's 256-byte alignment. All pass
++      // timestamp writes precede this resolve on the SAME render encoder.
++      encoder.resolveQuerySet(this.querySet, first, end - first, this.resolveBuffer, 0);
++      encoder.copyBufferToBuffer(this.resolveBuffer, 0, slot.buffer, 0, bytes);
++      return { epoch: this.epoch, records, slot, first, bytes };
++    } catch (error) {
++      if (slot) slot.busy = false;
++      this.stats.dropped += records.length;
++      this.stats.encodeFailedSamples += records.length;
++      this.error(error);
++      return null;
+     }
+-    endFrame(commandEncoder) {
+-        if (this._measureDurationState === 1 && !this.framesSuspended) {
+-            this._measureDurationState = 2;
+-            const measureDuration = this._measureDuration;
+-            // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
+-            measureDuration.stop(commandEncoder).then((duration) => {
+-                // A readback of a capture disabled since then: no sample, and the state belongs to the capture enabled after it, if any
+-                if (measureDuration !== this._measureDuration || !this._enabled) {
+-                    return;
+-                }
+-                if (duration !== null && duration >= 0) {
+-                    this._gpuFrameTimeCounter.fetchNewFrame();
+-                    this._gpuFrameTimeCounter.addCount(duration, true);
+-                }
+-                this._measureDurationState = 0;
+-            });
+-        }
++  }
++  submitFailed(ticket) {
++    if (ticket) {
++      ticket.slot.busy = false;
++      this.stats.dropped += ticket.records.length;
++      this.stats.submitFailedSamples += ticket.records.length;
+     }
+-    startPass(descriptor, index) {
+-        if (this._enabled) {
+-            this._measureDuration.startPass(descriptor, index);
+-        }
+-        else {
+-            descriptor.timestampWrites = undefined;
+-        }
++  }
++  submitted(ticket) {
++    const submitId = ++this.submission;
++    this.referencesQueued = false;
++    if (ticket) {
++      this.stats.submittedReadbacks++;
++      if (this.enabled && ticket.epoch === this.epoch) void this.read(ticket, submitId);
++      else {
++        this.stats.retiredSamples += ticket.records.length;
++        ticket.slot.busy = false;
++      }
+     }
+-    endPass(index, gpuPerfCounter) {
+-        if (!this._enabled || !gpuPerfCounter) {
+-            return;
++    if (this.retired) this.destroy();
++  }
++  current(epoch) {
++    return !this.retired && this.enabled && this.epoch === epoch && !this.engine.isDisposed && this.engine._device === this.device;
++  }
++  recordLatency(ms) {
++    let bucket = 0;
++    while (bucket < DELAY_BOUNDS_MS.length && ms > DELAY_BOUNDS_MS[bucket]) bucket++;
++    this.delays[bucket]++;
++    this.mapCompletions++;
++    this.mapTotalMs += ms;
++    this.mapMaxMs = Math.max(this.mapMaxMs, ms);
++  }
++  async read(ticket, submitId) {
++    const { slot, epoch } = ticket;
++    let mapped = false, consumed = 0;
++    try {
++      this.stats.maps++;
++      const startMs = performance.now();
++      await slot.buffer.mapAsync(1, 0, ticket.bytes);
++      const mapDeliveryMs = performance.now() - startMs;
++      mapped = true;
++      if (!this.current(epoch)) {
++        this.stats.retiredSamples += ticket.records.length;
++        return;
++      }
++      this.recordLatency(mapDeliveryMs);
++      const ticks = new BigUint64Array(slot.buffer.getMappedRange(0, ticket.bytes));
++      // A local gameplay recorder can request the actual pairs on this ticket only.
++      // Consume the same mapped range. The perf counters and positive history keep their original contract.
++      const captureFrame = ticket.hitchFrameId;
++      let pairsLeft = 16;
++      if (captureFrame !== undefined) {
++        ticket.hitchSubmitId = submitId;
++        ticket.hitchMapDeliveryMs = mapDeliveryMs;
++      }
++      for (const rec of ticket.records) {
++        const index = rec.first - ticket.first, begin = ticks[index], end = ticks[index + 1];
++        if (rec.frameId === captureFrame && pairsLeft > 0) {
++          rec.hitchBeginNs = begin;
++          rec.hitchEndNs = end;
++          pairsLeft--;
+         }
+-        const currentFrameId = this._engine.frameId;
+-        // eslint-disable-next-line @typescript-eslint/no-floating-promises, github/no-then
+-        this._measureDuration.stopPass(index, this._engine._renderEncoder).then((duration_) => {
+-            if (duration_ !== null) {
+-                gpuPerfCounter._addDuration(currentFrameId, duration_ > 0 ? duration_ : 0);
+-            }
+-        });
+-    }
+-    dispose() {
+-        // A disabled capture has already given its query set to the next submission, which the engine disposal releases
+-        if (this._enabled) {
+-            this._measureDuration.dispose();
++        const ns = Number(end - begin);
++        consumed++;
++        if (begin === 0n || end === 0n || end <= begin || !Number.isSafeInteger(ns)) {
++          this.stats.invalid++;
++          if (begin === 0n || end === 0n) this.stats.unavailablePairs++;
++          else if (end === begin) this.stats.zeroDurationSamples++;
++          else this.stats.invalidPairs++;
++          continue;
+         }
++        const { frameId, passIndex, scope } = rec;
++          this.history[this.sampleCount++ % HISTORY] = { epoch, frameId, passIndex, scope, submitId, durationNs: ns, mapDeliveryMs };
++        if (scope === "frame") {
++          if (frameId > this.lastWholeFrame) {
++            this.lastWholeFrame = frameId;
++            this.gpuFrameTimeCounter.fetchNewFrame();
++            this.gpuFrameTimeCounter.addCount(ns, true);
++          }
++        } else rec.counter._addDuration(frameId, ns);
++      }
++    } catch (error) {
++      if (this.current(epoch)) {
++        this.stats.mapFailedSamples += ticket.records.length - consumed;
++        this.error(error);
++      } else this.stats.retiredSamples += ticket.records.length - consumed;
++    } finally {
++      if (mapped && !slot.destroyed) {
++        try { slot.buffer.unmap(); }
++        catch (error) { if (!this.retired) this.error(error); }
++      }
++      slot.busy = false;
+     }
++  }
++  orderedSnapshot() {
++    const at = this.sampleCount > HISTORY ? this.sampleCount % HISTORY : 0;
++    const samples = this.history.slice(at).concat(this.history.slice(0, at)).map(row => ({ ...row }));
++    const snapshot = { enabled: this.enabled, epoch: this.epoch, samples, stats: { ...this.stats, lastError: this.lastError ?? null,
++      submissions: this.submission, slots: this.slots.length, busySlots: this.slots.filter(s => s.busy).length,
++      samples: this.sampleCount, historyOverwritten: Math.max(0, this.sampleCount - HISTORY) } };
++    snapshot.stats.occupancyAtAcquire = Array.from(this.occupancy);
++    snapshot.stats.mapLatency = { completed: this.mapCompletions, totalMs: this.mapTotalMs,
++      maxMs: this.mapCompletions ? this.mapMaxMs : null, upperBoundsMs: [...DELAY_BOUNDS_MS, null],
++      counts: Array.from(this.delays) };
++    return snapshot;
++  }
++  dispose() {
++    if (!this.retired) {
++      this.enable = false;
++      this.retired = true;
++    }
++    // Explicit retirement before a live flush must not invalidate an encoded
++    // pass. Engine disposal/device loss discards unsubmitted work immediately.
++    if (!this.referencesQueued || this.engine.isDisposed || this.engine._device !== this.device) this.destroy();
++  }
++  retireDevice() {
++    this.dispose();
++    this.destroy();
++  }
++  destroy() {
++    for (const slot of this.slots) { slot.destroyed = true; slot.buffer.destroy(); }
++    this.slots.length = 0;
++    this.resolveBuffer?.destroy(); this.resolveBuffer = undefined;
++    this.querySet?.destroy(); this.querySet = undefined;
++  }
+ }
+ /** @internal */
+ export class WebGPUDurationMeasure {
+-    /**
+-     * Whether commands of the engine's encoders that are not submitted yet reference the query set: it must not be destroyed before they are
+-     */
+-    get isReferencedByUnsubmittedCommands() {
+-        return this._lastRecordingSubmission === this._engine._submissionCount;
+-    }
+     constructor(engine, device, bufferManager, count = 2, querySetLabel) {
+-        // The engine submission the commands last recorded with the query set go in (see WebGPUEngine._submissionCount)
+-        this._lastRecordingSubmission = -1;
+-        this._engine = engine;
+         this._count = count;
+         this._querySet = new WebGPUQuerySet(engine, count, "timestamp" /* WebGPUConstants.QueryType.Timestamp */, device, bufferManager, true, querySetLabel);
+-        // timestamps are written by passes: an empty compute pass stamps the start of the commands, another one their end
+-        this._startDescriptor = { timestampWrites: { querySet: this._querySet.querySet, beginningOfPassWriteIndex: 0 } };
+-        this._stopDescriptor = { timestampWrites: { querySet: this._querySet.querySet, endOfPassWriteIndex: 1 } };
+     }
+     start(encoder) {
+-        this._lastRecordingSubmission = this._engine._submissionCount;
+-        encoder.beginComputePass(this._startDescriptor).end();
++        encoder.writeTimestamp?.(this._querySet.querySet, 0);
+     }
+     async stop(encoder) {
+-        this._lastRecordingSubmission = this._engine._submissionCount;
+-        encoder.beginComputePass(this._stopDescriptor).end();
+-        return await this._querySet.readTwoValuesAndSubtract(0, encoder);
++        encoder.writeTimestamp?.(this._querySet.querySet, 1);
++        return encoder.writeTimestamp ? await this._querySet.readTwoValuesAndSubtract(0) : 0;
+     }
+     startPass(descriptor, index) {
+         if (index + 3 > this._count) {
+             throw new Error("WebGPUDurationMeasure: index out of range (" + index + ")");
+         }
+-        this._lastRecordingSubmission = this._engine._submissionCount;
+         descriptor.timestampWrites = {
+             querySet: this._querySet.querySet,
+             beginningOfPassWriteIndex: index + 2,
+             endOfPassWriteIndex: index + 3,
+         };
+     }
+-    async stopPass(index, encoder) {
+-        if (encoder) {
+-            this._lastRecordingSubmission = this._engine._submissionCount;
+-        }
+-        return await this._querySet.readTwoValuesAndSubtract(index + 2, encoder);
++    async stopPass(index) {
++        return await this._querySet.readTwoValuesAndSubtract(index + 2);
+     }
+-    /**
+-     * Destroys the query set and its buffers now: commands not submitted yet must not reference it (see isReferencedByUnsubmittedCommands)
+-     */
+     dispose() {
+-        this._querySet.dispose(true);
++        this._querySet.dispose();
+     }
+ }
+ //# sourceMappingURL=webgpuTimestampQuery.js.map
+\ No newline at end of file
+diff --git a/Engines/thinWebGPUEngine.js b/Engines/thinWebGPUEngine.js
+index a4c060a..9062f75 100644
+--- a/Engines/thinWebGPUEngine.js
++++ b/Engines/thinWebGPUEngine.js
+@@ -80,9 +80,9 @@ export class ThinWebGPUEngine extends AbstractEngine {
+             this._bundleList.reset();
+         }
+         this._currentRenderPass.end();
+-        this._timestampQuery.endPass(this._timestampIndex, (this._currentRenderTarget && this._currentRenderTarget.gpuTimeInFrame
+-            ? this._currentRenderTarget.gpuTimeInFrame
+-            : this.gpuTimeInFrameForMainPass));
++        this._timestampQuery.endPass(this._timestampIndex,
++            currentPassIndex === 2 ? this.gpuTimeInFrameForMainPass : this._currentRenderTarget?.gpuTimeInFrame,
++            currentPassIndex === 2 ? "main" : "rtt");
+         this._timestampIndex += 2;
+         this._debugPendingPop(this._currentRenderPass);
+         this._currentRenderPass = null;
+diff --git a/Engines/webgpuEngine.pure.js b/Engines/webgpuEngine.pure.js
+index 8b37d8f..3af6dca 100644
+--- a/Engines/webgpuEngine.pure.js
++++ b/Engines/webgpuEngine.pure.js
+@@ -716,6 +716,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
+             this._cacheSampler = new WebGPUCacheSampler(this._device);
+             this._cacheBindGroups = new WebGPUCacheBindGroups(this._device, this._cacheSampler, this);
+             this._cacheTextureViews = new WebGPUCacheTextureView();
++            this._timestampQuery?.retireDevice();
+             this._timestampQuery = new WebGPUTimestampQuery(this, this._device, this._bufferManager);
+             this._occlusionQuery = this._device.createQuerySet ? new WebGPUOcclusionQuery(this, this._device, this._bufferManager) : undefined;
+             this._bundleList = new WebGPUBundleList(this._device);
+@@ -3117,7 +3118,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
+      * Begin a new frame
+      */
+     beginFrame() {
+-        this._timestampQuery.startFrame(this._uploadEncoder);
++        if (!this._timestampQuery.framesSuspended) this._timestampQuery.startFrame(this._uploadEncoder);
+         this._measureFps();
+         if (this._snapshotRecordAgain) {
+             this._snapshotRecordAgain = false;
+@@ -3144,7 +3145,7 @@ export class WebGPUEngine extends ThinWebGPUEngine {
+             }
+         }
+         this._snapshotRendering.endFrame();
+-        this._timestampQuery.endFrame(this._renderEncoder);
++        if (!this._timestampQuery.framesSuspended) this._timestampQuery.endFrame(this._renderEncoder);
+         this._timestampIndex = 0;
+         this._internalFrameCounter = 0;
+         this.flushFramebuffer(true);
+@@ -3222,9 +3223,16 @@ export class WebGPUEngine extends ThinWebGPUEngine {
+         // we need to end the current render pass (main or rtt) if any as we are not allowed to submit the command buffers when being in a pass
+         this._endCurrentRenderPass();
+         this._debugPopBeforeEndOfEncoder();
+-        this._commandBuffers[0] = this._uploadEncoder.finish();
+-        this._commandBuffers[1] = this._renderEncoder.finish();
+-        this._device.queue.submit(this._commandBuffers);
++        const timestampTicket = this._timestampQuery.encode(this._renderEncoder);
++        try {
++            this._commandBuffers[0] = this._uploadEncoder.finish();
++            this._commandBuffers[1] = this._renderEncoder.finish();
++            this._device.queue.submit(this._commandBuffers);
++        } catch (error) {
++            this._timestampQuery.submitFailed(timestampTicket);
++            throw error;
++        }
++        this._timestampQuery.submitted(timestampTicket);
+         this._submissionCount++;
+         this._notifySubmitted();
+         const frameCounter = this._internalFrameCounter++;
+diff --git a/Materials/imageProcessing.js b/Materials/imageProcessing.js
+index 49ba489..d89076d 100644
+--- a/Materials/imageProcessing.js
++++ b/Materials/imageProcessing.js
+@@ -63,7 +63,12 @@ export function ImageProcessingMixin(base) {
+             }
+             // Attaches observer
+             if (this._imageProcessingConfiguration) {
+-                this._imageProcessingObserver = this._imageProcessingConfiguration.onUpdateParameters.add(() => {
++                this._imageProcessingObserver = this._imageProcessingConfiguration.onUpdateParameters.add((_configuration, state) => {
++                    // Keep all notifications (notably bloom exposure), but do not scan
++                    // every scene submesh for a value-only exposure uniform change.
++                    if (state.userInfo && state.userInfo === this._imageProcessingConfiguration._exposureValueUpdate) {
++                        return;
++                    }
+                     // Ensure the effect will be rebuilt.
+                     if (this._markAllSubMeshesAsImageProcessingDirty) {
+                         this._markAllSubMeshesAsImageProcessingDirty();
+diff --git a/Materials/imageProcessingConfiguration.pure.js b/Materials/imageProcessingConfiguration.pure.js
+index 13847e9..ebf9c89 100644
+--- a/Materials/imageProcessingConfiguration.pure.js
++++ b/Materials/imageProcessingConfiguration.pure.js
+@@ -263,8 +263,10 @@ let ImageProcessingConfiguration = (() => {
+                 if (this._exposure === value) {
+                     return;
+                 }
++                // Exposure is a uniform while its enabled shader variant stays unchanged.
++                const valueOnly = (this._exposure !== 1.0) === (value !== 1.0);
+                 this._exposure = value;
+-                this._updateParameters();
++                this._updateParameters(valueOnly);
+             }
+             /**
+              * Gets whether the tone mapping effect is enabled.
+@@ -538,8 +540,19 @@ let ImageProcessingConfiguration = (() => {
+             /**
+              * Method called each time the image processing information changes requires to recompile the effect.
+              */
+-            _updateParameters() {
+-                this.onUpdateParameters.notifyObservers(this);
++            _updateParameters(exposureValueOnly = false) {
++                // Tag this dispatch, not the configuration: a direct nested notification
++                // must remain a full update. Observables reuse EventState during nesting.
++                const state = this.onUpdateParameters._eventState;
++                const previousUserInfo = state.userInfo;
++                const marker = exposureValueOnly ? (this._exposureValueUpdate ??= {}) : undefined;
++                try {
++                    this.onUpdateParameters.notifyObservers(this, -1, undefined, undefined, marker);
++                }
++                finally {
++                    // Preserve the enclosing dispatch also when an observer throws.
++                    state.userInfo = previousUserInfo;
++                }
+             }
+             /**
+              * Gets the current class name.
+@@ -557,6 +570,10 @@ let ImageProcessingConfiguration = (() => {
+                 if (forPostProcess !== this.applyByPostProcess || !this._isEnabled) {
+                     defines.WHITEBALANCE = false;
+                     defines.VIGNETTE = false;
++                    defines.VIGNETTEBLENDMODEMULTIPLY = false;
++                    defines.VIGNETTEBLENDMODEOPAQUE = false;
++                    defines.SAMPLER3DGREENDEPTH = false;
++                    defines.SAMPLER3DBGRMAP = false;
+                     defines.TONEMAPPING = 0;
+                     defines.CONTRAST = false;
+                     defines.EXPOSURE = false;
+diff --git a/Materials/materialDefines.js b/Materials/materialDefines.js
+index 265bd1e..5cc2dac 100644
+--- a/Materials/materialDefines.js
++++ b/Materials/materialDefines.js
+@@ -1,3 +1,42 @@
++// QA metadata-only fastpath: state exists before class binding for ESM cycles.
++var defineSchemas = new WeakMap();
++var defineSchemaReady = false;
++var defineSchemaInterns = [];
++var defineSchemaInternUnits = 0;
++function findInternedDefineSchema(count, names, previousNames) {
++    for (const entry of defineSchemaInterns) {
++        const candidate = entry.schema;
++        if (candidate.names.length !== count) continue;
++        // Cheap miss rejection only; a hit still requires the entire sequence.
++        if (count > 0 && (candidate.names[0] !== (names ? names[0] : previousNames[0]) ||
++            candidate.names[count - 1] !== (names ? names[count - 1] : previousNames[count - 1]))) continue;
++        let equal = true;
++        for (let index = 0; index < count; index++) {
++            if (candidate.names[index] !== (names ? names[index] : previousNames[index])) { equal = false; break; }
++        }
++        if (equal) return candidate;
++    }
++    return undefined;
++}
++function internDefineSchema(names, order, units) {
++    // Re-check in case a reentrant completed call published the same shape.
++    const prior = findInternedDefineSchema(names.length, names, undefined);
++    if (prior) return prior;
++    const schema = Object.freeze({ names: Object.freeze(names), order: Object.freeze(order), validNames: true });
++    while (defineSchemaInterns.length >= 32 || defineSchemaInternUnits + units > 262144) {
++        const oldest = defineSchemaInterns.shift();
++        defineSchemaInternUnits -= oldest.units;
++    }
++    defineSchemaInterns.push(Object.freeze({ schema, units }));
++    defineSchemaInternUnits += units;
++    return schema;
++}
++
++
++const schemaNamePattern = /^[A-Za-z_][A-Za-z0-9_]*(?![\s\S])/;
++const schemaLiteralPattern = /^[+-]?(?:(?:0|[1-9][0-9]*)(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?![\s\S])/;
++const SCHEMA_MAX_NAMES = 1024, SCHEMA_MAX_NAME_UNITS = 32768;
++
+ /**
+  * Manages the defines for the Material
+  */
+@@ -212,24 +251,120 @@ export class MaterialDefines {
+      * @returns - String of material define information
+      */
+     toString() {
+-        let result = "";
++        const cacheable = this !== null && (typeof this === "object" || typeof this === "function");
++        let schema = cacheable && defineSchemaReady ? defineSchemas.get(this) : undefined;
++        const fragments = { __proto__: null };
++        let names = schema ? null : { __proto__: null };
++        let matches = !!schema, count = 0, chars = 0, rows = 0, safeValues = true;
+         for (let index = 0; index < this._keys.length; index++) {
+             const prop = this._keys[index];
+             const value = this[prop];
+             const type = typeof value;
++            let fragment;
+             switch (type) {
+                 case "number":
+                 case "string":
+-                    result += "#define " + prop + " " + value + "\n";
++                    fragment = "#define " + prop + " " + value + "\n";
+                     break;
+                 default:
+                     if (value) {
+-                        result += "#define " + prop + "\n";
++                        fragment = "#define " + prop + "\n";
+                     }
+                     break;
+             }
++            fragments[index] = fragment;
++            if (fragment !== undefined) { chars += fragment.length; rows++; }
++            if (type === "number") safeValues = safeValues && Number.isFinite(value);
++            else if (type === "string") safeValues = safeValues && ((schemaLiteralPattern.test(value) && Number.isFinite(Number(value))) || isPluginLayout(prop, value));
++            else if (type !== "boolean" && type !== "undefined" && value !== null) safeValues = false;
++            if (matches && schema.names[index] !== prop) {
++                matches = false;
++                names = { __proto__: null };
++                for (let previous = 0; previous < index && previous < SCHEMA_MAX_NAMES; previous++) names[previous] = schema.names[previous];
++            }
++            if (names && index < SCHEMA_MAX_NAMES) names[index] = prop;
++            count++;
++        }
++        if (matches && count !== schema.names.length) matches = false;
++        let sharedPointer = false;
++        if (cacheable && defineSchemaReady && !matches && count <= SCHEMA_MAX_NAMES) {
++            const shared = findInternedDefineSchema(count, names, schema?.names);
++            if (shared) { schema = shared; matches = true; sharedPointer = true; }
++        }
++        if (matches && safeValues && chars <= 32768 && rows <= 1024) {
++            let result = "";
++            for (const index of schema.order) { const fragment = fragments[index]; if (fragment !== undefined) result += fragment; }
++            if (sharedPointer) defineSchemas.set(this, schema);
++            return result;
++        }
++        let raw = "";
++        for (let index = 0; index < count; index++) { const fragment = fragments[index]; if (fragment !== undefined) raw += fragment; }
++        const result = canonicalResult(raw);
++        if (sharedPointer) defineSchemas.set(this, schema);
++        if (cacheable && defineSchemaReady && count <= SCHEMA_MAX_NAMES && !matches) {
++            const observed = [], seen = new Set();
++            let units = 0, valid = true;
++            for (let index = 0; index < count; index++) {
++                const name = names ? names[index] : schema.names[index];
++                if (typeof name !== "string" || !schemaNamePattern.test(name) || name.includes("__") || name.startsWith("GL_") || reserved.has(name) || seen.has(name)) { valid = false; break; }
++                units += name.length;
++                if (units > SCHEMA_MAX_NAME_UNITS) { valid = false; break; }
++                seen.add(name); observed.push(name);
++            }
++            if (valid) {
++                const order = observed.map((_, index) => index).sort((a, b) => observed[a] < observed[b] ? -1 : observed[a] > observed[b] ? 1 : 0);
++                defineSchemas.set(this, internDefineSchema(observed, order, units));
++            }
+         }
+         return result;
+     }
+ }
+-//# sourceMappingURL=materialDefines.js.map
+\ No newline at end of file
++// Project QA: bounded flat-literal serialization only. Custom order-sensitive
++// processors are outside the verified contract; no universal API guarantee.
++/** Project QA candidate derived from the accepted isolated CPU proof.
++ * Input contract: a completed flat literal define block, not arbitrary shader
++ * preprocessor text. No property reads, _keys changes or persistent cache.
++ */
++const MAX_CHARS = 32768;
++const MAX_DEFINES = 1024;
++// Signed decimal constants cover native -1 indices and PBR numeric strings.
++// Hex/suffixes/expressions are deliberately outside this proof's contract.
++const literal = '[+-]?(?:(?:0|[1-9][0-9]*)(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?';
++const linePattern = new RegExp(`^#define ([A-Za-z_][A-Za-z0-9_]*)(?: (${literal}))?$`);
++const reserved = new Set(['defined', 'true', 'false', 'WEBGPU', 'WEBGL1', 'WEBGL2', 'NATIVE', 'IS_NDC_HALF_ZRANGE', 'USE_REVERSE_DEPTHBUFFER', 'USE_EXACT_SRGB_CONVERSIONS', ...Object.getOwnPropertyNames(Object.prototype)]);
++// Babylon 9.40 keys shader programs by the exact, ordered layout of plugin uniforms.
++// Only accept the native single-line grammar. Never sort fields inside the layout.
++const layoutPattern = /^L(?:[A-Za-z_][A-Za-z0-9_]*:[A-Za-z_][A-Za-z0-9_]*:[0-9]+(?::[0-9]+)?(?:,[A-Za-z_][A-Za-z0-9_]*:[A-Za-z_][A-Za-z0-9_]*:[0-9]+(?::[0-9]+)?)*)?(?:;[A-Za-z0-9_]*;[A-Za-z0-9_]*)?$/;
++function isPluginLayout(name, value) {
++    return name === "MATERIALPLUGIN_UNIFORMLAYOUT" && value.length > 1 && value.length <= MAX_CHARS && layoutPattern.test(value);
++}
++function canonicalResult(text) {
++    if (!text || text.length > MAX_CHARS || !text.endsWith('\n') || /[^\x20-\x7e\n]/.test(text))
++        return text;
++    const lines = text.slice(0, -1).split('\n');
++    if (lines.length > MAX_DEFINES)
++        return text;
++    const seen = new Set();
++    const records = [];
++    for (const line of lines) {
++        if (line.startsWith("#define MATERIALPLUGIN_UNIFORMLAYOUT L")) {
++            const key = "MATERIALPLUGIN_UNIFORMLAYOUT";
++            if (seen.has(key) || !isPluginLayout(key, line.slice(key.length + 9))) return text;
++            seen.add(key);
++            records.push({ name: key, line });
++            continue;
++        }
++        const match = linePattern.exec(line);
++        if (!match)
++            return text;
++        const [, name, value] = match;
++        if (name.includes('__') || name.startsWith('GL_') || reserved.has(name) || seen.has(name) || value !== undefined && !Number.isFinite(Number(value)))
++            return text;
++        seen.add(name);
++        records.push({ name, line });
++    }
++    records.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
++    return records.map(record => record.line).join('\n') + '\n';
++}
++//# sourceMappingURL=materialDefines.js.map
++defineSchemaReady = true;
+diff --git a/Materials/materialHelper.functions.js b/Materials/materialHelper.functions.js
+index cf75f5c..d1d3325 100644
+--- a/Materials/materialHelper.functions.js
++++ b/Materials/materialHelper.functions.js
+@@ -698,6 +698,9 @@ export function PrepareDefinesForLights(scene, mesh, defines, specularSupported,
+     for (let index = lightIndex; index < maxLightCount; index++) {
+         if (defines["LIGHT" + index] !== undefined) {
+             defines["LIGHT" + index] = false;
++            defines["LIGHT_FALLOFF_PHYSICAL" + index] = false;
++            defines["LIGHT_FALLOFF_GLTF" + index] = false;
++            defines["LIGHT_FALLOFF_STANDARD" + index] = false;
+             defines["HEMILIGHT" + index] = false;
+             defines["POINTLIGHT" + index] = false;
+             defines["DIRLIGHT" + index] = false;
+diff --git a/Materials/shadowDepthWrapper.js b/Materials/shadowDepthWrapper.js
+index 4af5f7e..eaff884 100644
+--- a/Materials/shadowDepthWrapper.js
++++ b/Materials/shadowDepthWrapper.js
+@@ -65,11 +65,13 @@ export class ShadowDepthWrapper {
+         this._materialUniformBuffer = null;
+         // the token of the code of the depth effects built from an effect of the base material, in the effect cache of the engine
+         this._sourceEffectTokens = new WeakMap();
++        this._depthDisposed = false;
+         // releases the depth effects of a render pass released by the engine (see _releaseRenderPass)
+         this._releaseRenderPassObserver = null;
+         this._baseMaterial = baseMaterial;
+         this._scene = scene ?? EngineStore.LastCreatedScene;
+         this._options = options;
++        this._depthTokens = this._scene.getEngine().isWebGPU ? new WeakMap() : null;
+         this._subMeshToEffect = new Map();
+         this._subMeshToDepthWrapper = new MapMap();
+         this._meshes = new Map();
+@@ -174,6 +176,7 @@ export class ShadowDepthWrapper {
+             for (const [shadowGenerator, passes] of entries) {
+                 const pass = passes[renderPassId];
+                 if (pass) {
++                    if (pass.drawWrapper.effect?.isDisposed) pass.drawWrapper.effect = null;
+                     pass.drawWrapper.dispose();
+                     passes[renderPassId] = undefined;
+                     if (!passes.some((other) => other)) {
+@@ -221,6 +224,46 @@ export class ShadowDepthWrapper {
+         }
+         return token;
+     }
++    _getDepthProgramToken(original, vertexCode, fragmentCode, options, fallback) {
++        let signature;
++        try {
++            const lists = [options.attributes, options.uniformsNames, options.uniformBuffersNames, options.samplers];
++            const copied = [];
++            for (const list of lists) {
++                if (!Array.isArray(list)) return fallback;
++                const names = [];
++                for (let index = 0; index < list.length; index++) {
++                    const descriptor = Object.getOwnPropertyDescriptor(list, String(index));
++                    if (!descriptor || !("value" in descriptor) || typeof descriptor.value !== "string") return fallback;
++                    names.push(descriptor.value);
++                }
++                copied.push(names);
++            }
++            const parameters = options.indexParameters;
++            let indexes;
++            if (parameters === undefined) indexes = ["undefined"];
++            else if (parameters === null) indexes = ["null"];
++            else {
++                if (Object.getPrototypeOf(parameters) !== Object.prototype && Object.getPrototypeOf(parameters) !== null) return fallback;
++                indexes = ["object"];
++                for (const key of Reflect.ownKeys(parameters)) {
++                    if (typeof key !== "string") return fallback;
++                    const descriptor = Object.getOwnPropertyDescriptor(parameters, key);
++                    if (!descriptor || !("value" in descriptor)) return fallback;
++                    const value = descriptor.value, type = typeof value;
++                    if (value !== null && type !== "string" && type !== "boolean" && type !== "undefined" && (type !== "number" || !Number.isFinite(value))) return fallback;
++                    indexes.push([key, type, type === "number" && Object.is(value, -0) ? "-0" : value]);
++                }
++            }
++            if (typeof vertexCode !== "string" || typeof fragmentCode !== "string" || !Number.isSafeInteger(options.shaderLanguage)) return fallback;
++            signature = JSON.stringify([vertexCode, fragmentCode, options.shaderLanguage, copied, indexes]);
++        } catch { return fallback; }
++        const previous = this._depthTokens.get(original);
++        if (previous?.signature === signature) return previous.token;
++        const token = RandomGUID();
++        this._depthTokens.set(original, { signature, token });
++        return token;
++    }
+     _deleteDepthWrapperEffect(subMesh) {
+         const depthWrapperEntries = this._subMeshToDepthWrapper.mm.get(subMesh);
+         if (depthWrapperEntries) {
+@@ -228,6 +271,7 @@ export class ShadowDepthWrapper {
+             // with the depth entries of other casters stays alive, while the draw context of this entry is not used any more
+             depthWrapperEntries.forEach((passes) => {
+                 for (const pass of passes) {
++                    if (pass?.drawWrapper.effect?.isDisposed) pass.drawWrapper.effect = null;
+                     pass?.drawWrapper.dispose(true);
+                 }
+             });
+@@ -292,6 +336,7 @@ export class ShadowDepthWrapper {
+      * @returns a boolean indicating that the submesh is ready or not
+      */
+     isReadyForSubMesh(subMesh, defines, shadowGenerator, useInstances, passIdForDrawWrapper) {
++        if (this._depthDisposed) return false;
+         if (this.standalone) {
+             // the base material creates its effect in the draw slot of the shadow map pass, for a mesh drawn with another material: adding
+             // a plugin to the base material does not reset that slot, which keeps the effect of the previous layout (see _isBaseEffectUpToDate).
+@@ -492,6 +537,8 @@ export class ShadowDepthWrapper {
+      * Disposes the resources
+      */
+     dispose() {
++        if (this._depthDisposed) return;
++        this._depthDisposed = true;
+         this._baseMaterial.onEffectCreatedObservable.remove(this._onEffectCreatedObserver);
+         this._onEffectCreatedObserver = null;
+         const iterator = this._meshes.entries();
+@@ -525,10 +572,11 @@ export class ShadowDepthWrapper {
+         pass.drawWrapper.setEffect(effect, materialDefines);
+         pass.sourceEffect = sourceEffect;
+         pass.depthDefines = depthDefines;
+-        previousEffect?.dispose();
++        if (!previousEffect?.isDisposed) previousEffect?.dispose();
+         return effect;
+     }
+     _makeEffect(subMesh, defines, shadowGenerator, passIdForDrawWrapper) {
++        if (this._depthDisposed) return null;
+         const engine = this._scene.getEngine();
+         let origEffectAndRenderPassId = this._getBaseEffect(subMesh);
+         if (this.standalone && this._baseMaterial._storeEffectOnSubMeshes) {
+@@ -546,7 +594,7 @@ export class ShadowDepthWrapper {
+         if (origUniformBuffer !== this._baseMaterial._uniformBuffer) {
+             return null;
+         }
+-        if (!origEffect.isReady()) {
++        if (!origEffect.isReady() || origEffect.isDisposed) {
+             return null;
+         }
+         let passes = this._subMeshToDepthWrapper.get(subMesh, shadowGenerator);
+@@ -561,7 +609,7 @@ export class ShadowDepthWrapper {
+         // each pass has its own depth effect, built from the effect of the base material for that pass (standalone: the variant made
+         // ready in the pass, which can differ from one pass to another, a face of a cube map to another)
+         const pass = passes[passIdForDrawWrapper];
+-        if (pass?.drawWrapper.effect && join === pass.depthDefines && pass.sourceEffect === origEffect) {
++        if (pass?.drawWrapper.effect && !pass.drawWrapper.effect.isDisposed && join === pass.depthDefines && pass.sourceEffect === origEffect) {
+             // we already created the depth effect and it is still up to date for this submesh + shadow generator + pass
+             return pass.drawWrapper.effect;
+         }
+@@ -613,7 +661,12 @@ export class ShadowDepthWrapper {
+             else {
+                 fragmentCode = fragmentCode.replace(/#define SHADOWDEPTH_SOFTTRANSPARENTSHADOW|#define CUSTOM_FRAGMENT_BEFORE_FOG/g, fragmentSoftTransparentShadow);
+             }
+-            fragmentCode = fragmentCode.replace(/void\s+?main/g, Effect.IncludesShadersStore["shadowMapFragmentExtraDeclaration"] + "\nvoid main");
++            if (origEffect.shaderLanguage === 1 /* ShaderLanguage.WGSL */) {
++                fragmentCode = fragmentCode.replace(/@fragment/g, "#include<shadowMapFragmentExtraDeclaration>\n@fragment");
++            }
++            else {
++                fragmentCode = fragmentCode.replace(/void\s+?main/g, Effect.IncludesShadersStore["shadowMapFragmentExtraDeclaration"] + "\nvoid main");
++            }
+             if (hasLocationForFragment) {
+                 fragmentCode = fragmentCode.replace(/#define SHADOWDEPTH_FRAGMENT/g, fragmentBlockCode);
+             }
+@@ -626,13 +679,7 @@ export class ShadowDepthWrapper {
+             uniforms.push("biasAndScaleSM", "depthValuesSM", "lightDataSM", "softTransparentShadowSM");
+         }
+         // the engine caches the depth effects by token and defines (see _getSourceEffectToken)
+-        const token = this._getSourceEffectToken(origEffect);
+-        const effect = engine.createEffect({
+-            vertexSource: vertexCode,
+-            fragmentSource: fragmentCode,
+-            vertexToken: token,
+-            fragmentToken: token,
+-        }, {
++        const options = {
+             attributes: origEffect.getAttributesNames(),
+             uniformsNames: uniforms,
+             uniformBuffersNames: origEffect.getUniformBuffersNames(),
+@@ -640,7 +687,25 @@ export class ShadowDepthWrapper {
+             defines: join + "\n" + origEffect.defines.replace("#define SHADOWS", "").replace(/#define SHADOW\d/g, ""),
+             indexParameters: origEffect.getIndexParameters(),
+             shaderLanguage: origEffect.shaderLanguage,
+-        }, engine);
++        };
++        const token = this._depthTokens
++            ? this._getDepthProgramToken(origEffect, vertexCode, fragmentCode, options, undefined) ?? RandomGUID()
++            : this._getSourceEffectToken(origEffect);
++        const effect = engine.createEffect({
++            vertexSource: vertexCode,
++            fragmentSource: fragmentCode,
++            vertexToken: token,
++            fragmentToken: token,
++        }, options, engine);
++        // A synchronous callback may have retired the wrapper, generator or source while creating the effect.
++        const currentSource = this.standalone && this._baseMaterial._storeEffectOnSubMeshes
++            ? this._standaloneEffects.get(subMesh)?.get(origRenderPassId)?.[0]
++            : this._getBaseEffect(subMesh)?.[0];
++        if (this._depthDisposed || this._subMeshToDepthWrapper.get(subMesh, shadowGenerator) !== passes ||
++            currentSource !== origEffect || origUniformBuffer !== this._baseMaterial._uniformBuffer) {
++            if (!effect.isDisposed) effect.dispose();
++            return null;
++        }
+         // the defines of the base material, read when it is bound with the depth effect (kept by the material or by the sub mesh)
+         const originalDefines = (this._baseMaterial._storeEffectOnSubMeshes ? subMesh._getDrawWrapper(origRenderPassId) : this._baseMaterial._getDrawWrapper())?.defines;
+         return this._setDepthEffect(passes, passIdForDrawWrapper, effect, typeof originalDefines === "string" ? null : (originalDefines ?? null), origEffect, join);
+diff --git a/Materials/standardMaterial.pure.d.ts b/Materials/standardMaterial.pure.d.ts
+index caad331..989ca07 100644
+--- a/Materials/standardMaterial.pure.d.ts
++++ b/Materials/standardMaterial.pure.d.ts
+@@ -107,6 +107,8 @@ export declare class StandardMaterialDefines extends StandardMaterialDefines_bas
+     OPACITYDIRECTUV: number;
+     OPACITYRGB: boolean;
+     REFLECTION: boolean;
++    USESPHERICALFROMREFLECTIONMAP: boolean;
++    LODBASEDMICROSFURACE: boolean;
+     EMISSIVE: boolean;
+     EMISSIVEDIRECTUV: number;
+     SPECULAR: boolean;
+diff --git a/Materials/standardMaterial.pure.js b/Materials/standardMaterial.pure.js
+index 150c929..60ef1ff 100644
+--- a/Materials/standardMaterial.pure.js
++++ b/Materials/standardMaterial.pure.js
+@@ -45,6 +45,8 @@ export class StandardMaterialDefines extends ImageProcessingDefinesMixin(Standar
+         this.OPACITYDIRECTUV = 0;
+         this.OPACITYRGB = false;
+         this.REFLECTION = false;
++        this.USESPHERICALFROMREFLECTIONMAP = false;
++        this.LODBASEDMICROSFURACE = false;
+         this.EMISSIVE = false;
+         this.EMISSIVEDIRECTUV = 0;
+         this.SPECULAR = false;
+diff --git a/Meshes/mesh.pure.d.ts b/Meshes/mesh.pure.d.ts
+index 6947a2c..709ed79 100644
+--- a/Meshes/mesh.pure.d.ts
++++ b/Meshes/mesh.pure.d.ts
+@@ -901,7 +901,7 @@ export declare class Mesh extends AbstractMesh implements IGetSetVerticesData {
+     /**
+      * @internal
+      */
+-    _draw(subMesh: SubMesh, fillMode: number, instancesCount?: number): Mesh;
++    _draw(subMesh: SubMesh, fillMode: number, instancesCount?: number, indexedRangeCount?: number): Mesh;
+     /**
+      * Registers for this mesh a javascript function called just before the rendering process
+      * @param func defines the function to call before rendering this mesh
+@@ -950,7 +950,7 @@ export declare class Mesh extends AbstractMesh implements IGetSetVerticesData {
+     /**
+      * @internal
+      */
+-    _processRendering(renderingMesh: AbstractMesh, subMesh: SubMesh, effect: Effect, fillMode: number, batch: _InstancesBatch, hardwareInstancedRendering: boolean, onBeforeDraw: (isInstance: boolean, world: Matrix, effectiveMaterial?: Material) => void, effectiveMaterial?: Material): Mesh;
++    _processRendering(renderingMesh: AbstractMesh, subMesh: SubMesh, effect: Effect, fillMode: number, batch: _InstancesBatch, hardwareInstancedRendering: boolean, onBeforeDraw: (isInstance: boolean, world: Matrix, effectiveMaterial?: Material) => void, effectiveMaterial?: Material, indexedRangeCount?: number): Mesh;
+     private _disposeInstanceDataStorageRenderPass;
+     /**
+      * @internal
+@@ -1081,7 +1081,7 @@ export declare class Mesh extends AbstractMesh implements IGetSetVerticesData {
+      * @param effectiveMeshReplacement defines an optional mesh used to provide info for the rendering
+      * @returns the current mesh
+      */
+-    render(subMesh: SubMesh, enableAlphaMode: boolean, effectiveMeshReplacement?: AbstractMesh): Mesh;
++    render(subMesh: SubMesh, enableAlphaMode: boolean, effectiveMeshReplacement?: AbstractMesh, indexedRangeCount?: number): Mesh;
+     private _onBeforeDraw;
+     /**
+      *   Renormalize the mesh and patch it up if there are no weights
+diff --git a/Meshes/mesh.pure.js b/Meshes/mesh.pure.js
+index 661793b..8dc5e2c 100644
+--- a/Meshes/mesh.pure.js
++++ b/Meshes/mesh.pure.js
+@@ -1670,7 +1670,7 @@ export class Mesh extends AbstractMesh {
+     /**
+      * @internal
+      */
+-    _draw(subMesh, fillMode, instancesCount) {
++    _draw(subMesh, fillMode, instancesCount, indexedRangeCount) {
+         if (!this._geometry || !this._geometry.getVertexBuffers() || (!this._unIndexed && !this._geometry.getIndexBuffer())) {
+             return this;
+         }
+@@ -1702,7 +1702,10 @@ export class Mesh extends AbstractMesh {
+             engine.drawArraysType(fillMode, subMesh.indexStart, subMesh.indexCount, this.forcedInstanceCount || instancesCount);
+         }
+         else {
+-            engine.drawElementsType(fillMode, subMesh.indexStart, subMesh.indexCount, this.forcedInstanceCount || instancesCount);
++            engine.drawElementsType(fillMode, subMesh.indexStart, indexedRangeCount ?? subMesh.indexCount, this.forcedInstanceCount || instancesCount);
++            if (indexedRangeCount !== undefined) {
++                subMesh._submittedIndexedRangeCount = indexedRangeCount;
++            }
+         }
+         return this;
+     }
+@@ -1999,7 +2002,7 @@ export class Mesh extends AbstractMesh {
+     /**
+      * @internal
+      */
+-    _processRendering(renderingMesh, subMesh, effect, fillMode, batch, hardwareInstancedRendering, onBeforeDraw, effectiveMaterial) {
++    _processRendering(renderingMesh, subMesh, effect, fillMode, batch, hardwareInstancedRendering, onBeforeDraw, effectiveMaterial, indexedRangeCount) {
+         const scene = this.getScene();
+         const engine = scene.getEngine();
+         fillMode = this._getRenderingFillMode(fillMode);
+@@ -2031,7 +2034,7 @@ export class Mesh extends AbstractMesh {
+                         onBeforeDraw(false, renderingMesh.getWorldMatrix(), effectiveMaterial);
+                     }
+                     instanceCount++;
+-                    this._draw(subMesh, fillMode, this._instanceDataStorage.overridenInstanceCount);
++                    this._draw(subMesh, fillMode, this._instanceDataStorage.overridenInstanceCount, indexedRangeCount);
+                 }
+                 const visibleInstancesForSubMesh = batch.visibleInstances[subMesh._id];
+                 if (visibleInstancesForSubMesh) {
+@@ -2050,7 +2053,8 @@ export class Mesh extends AbstractMesh {
+                     }
+                 }
+                 // Stats
+-                scene._activeIndices.addCount(subMesh.indexCount * instanceCount, false);
++                const count = indexedRangeCount !== undefined && subMesh._submittedIndexedRangeCount === indexedRangeCount ? indexedRangeCount : subMesh.indexCount;
++                scene._activeIndices.addCount(count * instanceCount, false);
+             }
+         }
+         finally {
+@@ -2492,7 +2496,7 @@ export class Mesh extends AbstractMesh {
+      * @param effectiveMeshReplacement defines an optional mesh used to provide info for the rendering
+      * @returns the current mesh
+      */
+-    render(subMesh, enableAlphaMode, effectiveMeshReplacement) {
++    render(subMesh, enableAlphaMode, effectiveMeshReplacement, indexedRangeCount) {
+         const scene = this.getScene();
+         const engine = scene.getEngine();
+         if (this._internalAbstractMeshDataInfo._isActiveIntermediate) {
+@@ -2665,14 +2669,14 @@ export class Mesh extends AbstractMesh {
+             if (MaterialHelperGeometryRendering._BindAttachmentsForEffect(engine, effect)) {
+                 if (!effectiveMaterial.backFaceCulling && effectiveMaterial.separateCullingPass) {
+                     engine.setState(true, effectiveMaterial.zOffset, false, !reverse, effectiveMaterial.cullBackFaces, effectiveMaterial.stencil, effectiveMaterial.zOffsetUnits);
+-                    this._processRendering(this, subMesh, effect, fillMode, batch, hardwareInstancedRendering, this._onBeforeDraw, this._internalMeshDataInfo._effectiveMaterial);
++                    this._processRendering(this, subMesh, effect, fillMode, batch, hardwareInstancedRendering, this._onBeforeDraw, this._internalMeshDataInfo._effectiveMaterial, indexedRangeCount);
+                     engine.setState(true, effectiveMaterial.zOffset, false, reverse, effectiveMaterial.cullBackFaces, effectiveMaterial.stencil, effectiveMaterial.zOffsetUnits);
+                     if (this._internalMeshDataInfo._onBetweenPassObservable) {
+                         this._internalMeshDataInfo._onBetweenPassObservable.notifyObservers(subMesh);
+                     }
+                 }
+                 // Draw
+-                this._processRendering(this, subMesh, effect, fillMode, batch, hardwareInstancedRendering, this._onBeforeDraw, this._internalMeshDataInfo._effectiveMaterial);
++                this._processRendering(this, subMesh, effect, fillMode, batch, hardwareInstancedRendering, this._onBeforeDraw, this._internalMeshDataInfo._effectiveMaterial, indexedRangeCount);
+             }
+         }
+         finally {
+diff --git a/Meshes/subMesh.pure.d.ts b/Meshes/subMesh.pure.d.ts
+index ff12b1d..dae6254 100644
+--- a/Meshes/subMesh.pure.d.ts
++++ b/Meshes/subMesh.pure.d.ts
+@@ -261,9 +261,10 @@ export declare class SubMesh implements ICullable {
+     /**
+      * Renders the submesh
+      * @param enableAlphaMode defines if alpha needs to be used
++     * @param indexedRangeCount optional contiguous indexed count approved by the sorted opaque pass
+      * @returns the submesh
+      */
+-    render(enableAlphaMode: boolean): SubMesh;
++    render(enableAlphaMode: boolean, indexedRangeCount?: number): SubMesh;
+     /**
+      * @internal
+      */
+diff --git a/Meshes/subMesh.pure.js b/Meshes/subMesh.pure.js
+index bde32e1..4914821 100644
+--- a/Meshes/subMesh.pure.js
++++ b/Meshes/subMesh.pure.js
+@@ -434,8 +434,8 @@ export class SubMesh {
+      * @param enableAlphaMode defines if alpha needs to be used
+      * @returns the submesh
+      */
+-    render(enableAlphaMode) {
+-        this._renderingMesh.render(this, enableAlphaMode, this._mesh._internalAbstractMeshDataInfo._actAsRegularMesh ? this._mesh : undefined);
++    render(enableAlphaMode, indexedRangeCount) {
++        this._renderingMesh.render(this, enableAlphaMode, this._mesh._internalAbstractMeshDataInfo._actAsRegularMesh ? this._mesh : undefined, indexedRangeCount);
+         return this;
+     }
+     /**
+diff --git a/PostProcesses/imageProcessingPostProcess.js b/PostProcesses/imageProcessingPostProcess.js
+index c514ea1..8dd7159 100644
+--- a/PostProcesses/imageProcessingPostProcess.js
++++ b/PostProcesses/imageProcessingPostProcess.js
+@@ -338,11 +338,15 @@ let ImageProcessingPostProcess = (() => {
+                     ...options,
+                     blockCompilation: true,
+                 };
++                const suppliedEffectWrapper = localOptions.effectWrapper;
++                const ownedEffectWrapper = suppliedEffectWrapper == null ? new ThinImageProcessingPostProcess(name, engine, localOptions) : null;
+                 super(name, ThinImageProcessingPostProcess.FragmentUrl, {
+-                    effectWrapper: typeof options === "number" || !options.effectWrapper ? new ThinImageProcessingPostProcess(name, engine, localOptions) : undefined,
+                     ...localOptions,
++                    // Keep the resolved wrapper after the spread, including explicit undefined options.
++                    effectWrapper: suppliedEffectWrapper ?? ownedEffectWrapper,
+                 });
+                 __runInitializers(this, _instanceExtraInitializers);
++                this._ownedImageProcessingWrapper = ownedEffectWrapper;
+                 // Applied here (not just inside ThinImageProcessingPostProcess's own constructor) so that `temperature`/
+                 // `tint` are honored even when a caller supplies their own pre-built `effectWrapper`, in which case the
+                 // thin wrapper above is never constructed and its own application of these options never runs.
+@@ -365,9 +369,15 @@ let ImageProcessingPostProcess = (() => {
+                 this._effectWrapper._updateParameters();
+             }
+             dispose(camera) {
+-                super.dispose(camera);
+-                if (this._imageProcessingConfiguration) {
+-                    this.imageProcessingConfiguration.applyByPostProcess = false;
++                const ownedEffectWrapper = this._ownedImageProcessingWrapper;
++                this._ownedImageProcessingWrapper = null;
++                try {
++                    // Only this constructor's wrapper owns its configuration cleanup.
++                    ownedEffectWrapper?.dispose();
++                }
++                finally {
++                    // Every camera still needs base teardown, also on repeated/reentrant calls.
++                    super.dispose(camera);
+                 }
+             }
+         },
+diff --git a/PostProcesses/postProcess.pure.js b/PostProcesses/postProcess.pure.js
+index a69d2cf..d553665 100644
+--- a/PostProcesses/postProcess.pure.js
++++ b/PostProcesses/postProcess.pure.js
+@@ -827,7 +827,11 @@ let PostProcess = (() => {
+                 this.onApplyObservable.clear();
+                 this.onBeforeRenderObservable.clear();
+                 this.onSizeChangedObservable.clear();
+-                this.onEffectCreatedObservable.clear();
++                // This observable aliases the wrapper's event source. A supplied wrapper
++                // and its subscribers belong to the caller, possibly shared by other passes.
++                if (!this._useExistingThinPostProcess) {
++                    this.onEffectCreatedObservable.clear();
++                }
+             }
+             /**
+              * Serializes the post process to a JSON object
+diff --git a/Rendering/renderingGroup.js b/Rendering/renderingGroup.js
+index 5bbd4c4..4b64708 100644
+--- a/Rendering/renderingGroup.js
++++ b/Rendering/renderingGroup.js
+@@ -179,7 +179,11 @@ export class RenderingGroup {
+      * @param subMeshes The submeshes to render
+      */
+     _renderOpaqueSorted(subMeshes) {
+-        RenderingGroup._RenderSorted(subMeshes, this._opaqueSortCompareFn, this._scene.activeCamera, false, this.disableDepthPrePass, this);
++        RenderingGroup._RenderSorted(subMeshes, this._opaqueSortCompareFn, this._scene.activeCamera, false, this.disableDepthPrePass, this,
++            this._opaqueSortCompareFn?.chooseVisibleCadRange
++                ? this._opaqueSortCompareFn.chooseVisibleCadRange(this, subMeshes, this._opaqueSortCompareFn.getIndexedRangeEnd)
++                : this._opaqueSortCompareFn?.getIndexedRangeEnd,
++            this._opaqueSortCompareFn?.prepareDrapedTerrainOrder);
+     }
+     /**
+      * Renders the opaque submeshes in the order from the alphatestSortCompareFn.
+@@ -204,7 +208,7 @@ export class RenderingGroup {
+      * @param disableDepthPrePass Specifies to disable depth pre-pass if true (default: false)
+      * @param group The rendering group of the queue
+      */
+-    static _RenderSorted(subMeshes, sortCompareFn, camera, transparent, disableDepthPrePass, group) {
++    static _RenderSorted(subMeshes, sortCompareFn, camera, transparent, disableDepthPrePass, group, getIndexedRangeEnd, prepareDrapedTerrainOrder) {
+         let subIndex = 0;
+         let subMesh;
+         const useAlphaIndex = transparent || sortCompareFn === RenderingGroup.defaultTransparentSortCompare;
+@@ -258,6 +262,9 @@ export class RenderingGroup {
+         }
+         const scene = sortedArray[0].getMesh().getScene();
+         let hasRetired = false;
++        if (prepareDrapedTerrainOrder && !scene._activeMeshesFrozenButKeepClipping) {
++            prepareDrapedTerrainOrder.call(sortCompareFn, sortedArray, camera);
++        }
+         for (subIndex = 0; subIndex < sortedArray.length; subIndex++) {
+             subMesh = sortedArray[subIndex];
+             // An entry is checked where it is drawn, whatever retired it and whenever (an observer of a sort key or of an earlier draw,
+@@ -280,6 +287,45 @@ export class RenderingGroup {
+                     engine.setColorWrite(true);
+                 }
+             }
++            if (getIndexedRangeEnd && !scene._activeMeshesFrozenButKeepClipping) {
++                const last = getIndexedRangeEnd(sortedArray, subIndex);
++                if (Number.isInteger(last) && last > subIndex && last < sortedArray.length) {
++                    let end = subMesh.indexStart + subMesh.indexCount;
++                    let next = subIndex + 1;
++                    for (; next <= last; next++) {
++                        const adjacent = sortedArray[next];
++                        if (adjacent._isDisposed && adjacent._isRetired()) break;
++                        const foreign = adjacent.getMesh() !== subMesh.getMesh() || adjacent.getRenderingMesh() !== subMesh.getRenderingMesh();
++                        const mark = getIndexedRangeEnd.sharedCadMark;
++                        if ((foreign && (!mark || !subMesh[mark] || subMesh[mark] !== adjacent[mark] ||
++                            subMesh.getRenderingMesh().geometry !== subMesh[mark] || adjacent.getRenderingMesh().geometry !== subMesh[mark])) ||
++                            adjacent.materialIndex !== subMesh.materialIndex || adjacent.indexCount <= 0 || adjacent.indexStart !== end) {
++                            break;
++                        }
++                        end += adjacent.indexCount;
++                    }
++                    if (next > last) {
++                        // A render can return without submitting. Older wrappers may also forward only the
++                        // original arguments. Submit the remaining cells individually in either case.
++                        const count = end - subMesh.indexStart;
++                        const previous = subMesh._submittedIndexedRangeCount;
++                        subMesh._submittedIndexedRangeCount = 0;
++                        try {
++                            subMesh.render(false, count);
++                            if (subMesh._submittedIndexedRangeCount !== count) {
++                                for (let tail = subIndex + 1; tail <= last; tail++) {
++                                    sortedArray[tail].render(false);
++                                }
++                            }
++                        }
++                        finally {
++                            subMesh._submittedIndexedRangeCount = previous;
++                        }
++                        subIndex = last;
++                        continue;
++                    }
++                }
++            }
+             subMesh.render(transparent);
+         }
+         if (hasRetired) {
+diff --git a/scene.pure.js b/scene.pure.js
+index 777c892..36350ad 100644
+--- a/scene.pure.js
++++ b/scene.pure.js
+@@ -4108,7 +4108,7 @@ export class Scene {
+             if (mesh.isBlocked) {
+                 continue;
+             }
+-            this._totalVertices.addCount(mesh.getTotalVertices(), false);
++            this._totalVertices.addCount(mesh.metadata?.staticPackedRange?.vertexCount ?? mesh.metadata?.cadPackedRange?.vertexCount ?? mesh.getTotalVertices(), false);
+             if (!mesh.isReady() || !mesh.isEnabled() || mesh.scaling.hasAZeroComponent) {
+                 continue;
+             }
+@@ -4930,7 +4930,7 @@ export class Scene {
+                     if (mesh.isBlocked) {
+                         continue;
+                     }
+-                    this._totalVertices.addCount(mesh.getTotalVertices(), false);
++                    this._totalVertices.addCount(mesh.metadata?.staticPackedRange?.vertexCount ?? mesh.metadata?.cadPackedRange?.vertexCount ?? mesh.getTotalVertices(), false);
+                     if (!mesh.isReady() || !mesh.isEnabled() || mesh.scaling.hasAZeroComponent) {
+                         continue;
+                     }

@@ -23,8 +23,11 @@ import { Quaternion, Vector3 } from "@babylonjs/core/Maths/math.vector";
 import { groundRotation } from "../shared/terrain-entities";
 import { groundHeight } from "../shared/terrain";
 import { b6EntranceHeight } from "../shared/b6-interior";
-import { commonEntranceHeight } from "../shared/landmark-reality";
+import { COMMON_DORM_ENTRANCES, commonEntranceHeight } from "../shared/landmark-reality";
+import { CAD_B6_ENTRY, DORM_COPIES, cadDoorPosition } from "../shared/cad-buildings";
 import {
+  TRANSIT_NAVIGATION,
+  sampleWalkingPath,
   transitStatus,
   passengerSupportHeight,
   type TransitFrame,
@@ -555,6 +558,32 @@ test("actual NPC renderer stands on native B6 landing instead of legacy entrance
   f.frame.passengers = [p];
   f.update({player: p.position});
   assert.ok(Math.abs(f.npc(p.id).rig.root.position.y - 2.1962777093118495) < 1e-5);
+});
+
+test("passenger rigs stand on the selected world’s landings and bridge the final CAD riser", async t => {
+  const f = fixture(t), p = passenger("north-entrances");
+  await f.renderer.ready;
+  f.frame.passengers = [p];
+  const seen = new Set<string>();
+  for (const journey of TRANSIT_NAVIGATION.journeys) {
+    const copy = DORM_COPIES.find(c => c.osmId === journey.buildingId);
+    const original = journey.buildingId === CAD_B6_ENTRY.building.osmId;
+    const common = COMMON_DORM_ENTRANCES.find(e => e.buildingId === journey.buildingId);
+    const y = original ? CAD_B6_ENTRY.y : copy
+      ? cadDoorPosition(copy.id,CAD_B6_ENTRY.doorId)!.y
+      : common!.baseY + common!.rise;
+    const route = journey.points as [number,number][];
+    const probes = [sampleWalkingPath(route,journey.length+1)];
+    if (original || copy) probes.push(sampleWalkingPath(route.slice(-3),0.00029));
+    for (const {position} of probes) {
+      p.position = {...position, y:0}; // Force the renderer to obtain the real support.
+      f.update({player:position});
+      const actual = f.npc(p.id).rig.root.position;
+      assert(Math.abs(actual.y-y)<1e-5,`${journey.buildingId}: ${actual.y} vs ${y}`);
+      seen.add(journey.buildingId);
+    }
+  }
+  assert.equal(seen.size,9);
 });
 
 class FleetEngine extends NullEngine {

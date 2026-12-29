@@ -16,7 +16,11 @@ import {
   SessionDiagnostics,
   type DiagnosticsEnvironment,
 } from "../client/session-diagnostics";
-import { NetworkTimeline } from "../client/network-timeline";
+import { MAX_AUTHORITY_AGE_MS, NetworkTimeline } from "../client/network-timeline";
+import { driverIndicators } from "../client/game-signals";
+import { VEHICLES } from "../shared/vehicle-models";
+import { vehicleExitAllowed } from "../shared/vehicle";
+import type { AudioFrame } from "../client/audio/frame";
 import { readWebGpuMainPassTiming } from "../client/gpu-diagnostics";
 import { createEnvironmentProfile, type EnvironmentProfileSnapshot } from "../client/environment-profile";
 import { getTreeSeasonState } from "../shared/tree-season";
@@ -55,6 +59,8 @@ const members = declaration.members.filter(
       ...graphicsFixtureMembers,
       "renderingSnapshot",
       "updateFramePresentation",
+      "setDriveSuspended",
+      "suspendDrivePresentation",
       "finishDiagnosticCallback",
       "canServiceNetworkGap",
       "frame",
@@ -95,12 +101,13 @@ const compiled = ts.transpileModule(
 // Same-realm object literals exercise the real sanitizer's plain-object policy.
 const script = new Script(`(function(environment) {
   const { createRenderPreferences, resolveVisualSettings, renderBudget, exports, Vector3, Quaternion, writeQuaternion, writeVector3, performance, document, window,
+    fixedLightTrial, lightLayoutSnapshot, driverIndicators, vehicleExitAllowed, CAD_DOOR_DEFINITIONS, MAX_AUTHORITY_AGE_MS,
     testImportMeta, sessionDiagnostics, vehicleCameraCanFollow, zoneAt, applyArtLighting, getTreeSeasonState, snapshotTransportDiagnostics, snapshotTimelineDiagnostics, readWebGpuMainPassTiming, HUNT_POINTS, localizeText } = environment;
   ${compiled}
   return FrameGame;
 })`);
 
-function fixture(hostname = "localhost") {
+function fixture(hostname = "localhost", fixedLightTrial = false, zoneAt = (_p: { x: number }) => "outside") {
   let clock = 100,
     renders = 0,
     contexts = 0;
@@ -140,6 +147,12 @@ function fixture(hostname = "localhost") {
   const recorder = new SessionDiagnostics(environment);
   const FrameGame = script.runInThisContext()({
     ...graphicsFixtureEnvironment,
+    driverIndicators,
+    vehicleExitAllowed,
+    MAX_AUTHORITY_AGE_MS,
+    CAD_DOOR_DEFINITIONS: [],
+    fixedLightTrial,
+    lightLayoutSnapshot: () => fixedLightTrial ? { active: true, reason: "fixed", keyIntensity: 0 } : undefined,
     exports: {},
     Vector3,
     Quaternion,
@@ -155,7 +168,7 @@ function fixture(hostname = "localhost") {
     testImportMeta: { env: { DEV: false } },
     sessionDiagnostics: recorder,
     vehicleCameraCanFollow: () => false,
-    zoneAt: () => "outside",
+    zoneAt,
     HUNT_POINTS: [],
     localizeText: (text: string) => text,
     applyArtLighting: () => ({ night: 0, keySource: "sun" }),
@@ -173,6 +186,7 @@ function fixture(hostname = "localhost") {
     ...graphicsLifecycleFixture(),
     ready: true,
     disposed: false,
+    driveSuspended: false,
     startupAbort: new AbortController(),
     startupAssets: new Set(),
     renderHealth: { dispose() {} },
@@ -357,6 +371,49 @@ test("actual Game shares one UTC instant across sky and vegetation for real, dem
   assert.equal(skySamples.length,5);assert.equal(vegetationInputs.length,5);
 });
 
+test("one live zone sample drives the avatar, precipitation and HUD without persisting across frames", t => {
+  const sampled: number[] = [];
+  const f = fixture("localhost",false, p => {
+    sampled.push(p.x);
+    return p.x > 0 ? "b05:n02" : "outside";
+  });
+  t.after(() => f.recorder.dispose());
+  const outside: boolean[] = [], hud: string[] = [];
+  const {game} = f;
+  game.precipitation = { update: (input: {outside: boolean}) => outside.push(input.outside) };
+  game.engine.getFps = () => 60;
+  game.scene.getActiveIndices = () => 3;
+  game.instrumentation.drawCallsCounter = {current: 1};
+  game.nearbyDoor = () => null;
+  game.onStats = (s: {zone: string}) => hud.push(s.zone);
+  game.lastStats = 0;
+  for (const [i,x] of [-1,2,-1].entries()) {
+    game.actor.position.x = x;
+    f.time(1000+i*300);
+    game.frame();
+    assert.equal(game.localPlayer.zone,hud[i]);
+  }
+  assert.deepEqual(outside,[true,false,true]);
+  assert.deepEqual(hud,["outside","b05:n02","outside"]);
+  assert.deepEqual(sampled,[-1,2,-1]);
+  // A standalone environment pass must not reuse the previous live frame.
+  game.updateRenderEnvironment({x:3,y:1,z:0},undefined,false,.016,7);
+  assert.deepEqual(outside,[true,false,true,false]);
+  assert.deepEqual(sampled,[-1,2,-1,3]);
+  // WebGL's drive light and precipitation use the same standalone pose.
+  game.actor.vehicle = true;
+  game.driveStreetSlot = true;
+  game.engine.isWebGPU = false;
+  game.updateRenderEnvironment({x:-2,y:1,z:0},undefined,false,.016,8);
+  assert.equal(outside.at(-1),true);
+  assert.deepEqual(sampled,[-1,2,-1,3,-2]);
+  game.actor.vehicle = false;
+  game.precipitation = undefined;
+  game.lastStats = Infinity;
+  game.frame();
+  assert.deepEqual(sampled,[-1,2,-1,3,-2,-1]);
+});
+
 test("actual production Game.frame automatically records intervals, six phases and only fresh GPU samples", async (t) => {
   const f = fixture();
   t.after(() => f.recorder.dispose());
@@ -445,6 +502,99 @@ test("actual Game pairs completed recorder and HUD work with the next frame with
   f.recorder.resetFrameContext(); await f.recorder.flush();
   const lastHitch = f.records().filter(r => r.kind === "frame-hitch").at(-1)!;
   assert.equal(lastHitch.data.previousFrame, null);
+});
+
+test("the presented driver, HUD, audio and sampled diagnostics agree through thrust, coast and exit", (t) => {
+  const f = fixture();
+  const {game} = f;
+  t.after(() => f.recorder.dispose());
+  const hud: Array<ReturnType<typeof driverIndicators>> = [];
+  const sounds: { seat: boolean; vehicle: boolean; thrust: number | undefined; cameraX: number }[] = [];
+  let releases = 0;
+  game.engine.getFps = () => 60;
+  game.scene.getActiveIndices = () => 3;
+  game.instrumentation.drawCallsCounter = {current: 1};
+  game.nearbyDoor = () => null;
+  game.onStats = (s: ReturnType<typeof driverIndicators>) => hud.push(s);
+  game.lastStats = 0;
+  game.driverView = true;
+  game.actor.vehicle = true;
+  game.actor.car = {
+    model: VEHICLES.roadster, flying: true, jetCharge: 0.6, jetThrust: 1, exitSpeed: 10,
+  };
+  game.sim.trafficCache = [];
+  game.sim.trafficVelocities = new Map();
+  game.updateCameraFollow = () => { game.camera.position.x += 1; };
+  game.audio = {
+    update: (dt: number, frame: AudioFrame) => {
+      assert(dt > 0);
+      assert.equal(frame.traffic, game.sim.trafficCache);
+      assert.equal(frame.velocities, game.sim.trafficVelocities);
+      sounds.push({ seat: frame.cockpit, vehicle: !!frame.car, thrust: frame.car?.jetThrust, cameraX: frame.camera.position.x });
+    },
+    dispose: () => { releases++; },
+  };
+  f.time(1000);
+  game.frame();
+  const first = game.diagnosticContext();
+  assert.equal(first.drive.driverView, true);
+  assert.equal(first.drive.jetThrust, 1);
+  assert.equal(first.drive.model, VEHICLES.roadster.name);
+  assert(!JSON.stringify(first.drive).includes("private-local-id"));
+  game.actor.car.jetThrust = 0;
+  game.actor.car.jetCharge = 0;
+  f.time(1300);
+  game.frame();
+  game.actor.vehicle = false;
+  f.time(1600);
+  game.frame();
+  assert.equal(game.diagnosticContext().drive, undefined);
+  assert.deepEqual(hud.map(s => [s.driverView, s.flightAvailable, s.flying, s.jetCharge, s.jetThrust]), [
+    [true, true, true, 0.6, 1], [true, true, true, 0, 0], [false, false, false, 0, 0],
+  ]);
+  assert.deepEqual(sounds, [
+    { seat: true, vehicle: true, thrust: 1, cameraX: 1 },
+    { seat: true, vehicle: true, thrust: 0, cameraX: 2 },
+    { seat: false, vehicle: false, thrust: undefined, cameraX: 3 },
+  ]);
+  game.dispose();
+  game.dispose();
+  assert.equal(releases, 1);
+});
+
+test("expired authority silences engine and jets, input on its own cannot resume them", (t) => {
+  const f = fixture();
+  t.after(() => f.recorder.dispose());
+  const {game} = f;
+  const audio: boolean[] = [], effects: boolean[] = [];
+  let releases = 0, resets = 0;
+  Object.assign(game, {
+    network: true, driverView: true, lastAuthorityAtMs: 100,
+    blur: () => { releases++; },
+    carFleet: { render() {}, rootFor: () => game.car, setSuspended: (v:boolean) => effects.push(v) },
+    audio: { update() {}, setSuspended: (v:boolean) => audio.push(v) },
+  });
+  game.sim.roadTraffic = { setRemote: (v:boolean) => { assert(v); resets++; } };
+  game.actor.vehicle = true;
+  game.actor.car = { model: VEHICLES.roadster, jetThrust: 1, jetCharge: 0.3, flying: true };
+  game.frame();
+  assert.deepEqual(effects, []);
+  f.time(1000);
+  game.frame();
+  assert.deepEqual(effects, [true]);
+  game.suspendDrivePresentation();
+  assert.equal(releases, 1);
+  assert.equal(resets, 1);
+  game.keys = new Set(["ShiftLeft"]);
+  f.time(1100);
+  game.frame();
+  assert.deepEqual(audio, [true]);
+  assert.equal(game.actor.car.jetThrust, 1, "presentation must not rewrite authoritative physics");
+  game.lastAuthorityAtMs = 1101;
+  f.time(1110);
+  game.frame();
+  assert.deepEqual(audio, [true,false]);
+  assert.deepEqual(effects, audio);
 });
 
 test("actual frame context isolates guest and dispose invalidates once without further rendering", async (t) => {
@@ -591,7 +741,11 @@ test("real Game frames survive recorder, validator, local collector and report w
     );
     await rm(directory, { recursive: true, force: true });
   });
-  const f = fixture();
+  const f = fixture("localhost", true);
+  f.game.hitchTiming = {
+    gameStart() {}, gameEnd() {},
+    pipelineLag: () => ({ frameId: 101, withSync: 2, withoutSync: 96, unknown: 2 }),
+  };
   t.after(() => f.recorder.dispose());
   const handler = createSessionDiagnosticsHandler({
     directory,
@@ -694,6 +848,8 @@ test("real Game frames survive recorder, validator, local collector and report w
   const records = batches.flatMap((batch) => batch.records);
   const windows = records.filter((record) => record.kind === "frame-window");
   assert.equal(windows.length, 3);
+  assert.deepEqual((windows[0].data.context as any).lightLayout, { active: true, reason: "fixed", keyIntensity: 0 });
+  assert.deepEqual((windows[0].data.context as any).pipelineLag, { frameId: 101, withSync: 2, withoutSync: 96, unknown: 2 });
   assert.equal(
     (windows[0].data.context as any).network.server.queue.rejected.late,
     1,

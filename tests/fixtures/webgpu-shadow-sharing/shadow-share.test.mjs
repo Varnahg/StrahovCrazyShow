@@ -4,7 +4,7 @@ test('same actual base/source/ABI shares real engine Effect while draw/material 
  const f=await fixture();t.after(f.dispose);const w=f.wrapper(),a=f.mesh(),b=f.mesh();
  const one=await ready(w._makeEffect(a.sub,f.depth,f.generator,0)),two=await ready(w._makeEffect(b.sub,f.depth,f.generator,0));
  assert.equal(one,two);assert.equal(one._refCount,2);const left=w.getEffect(a.sub,f.generator,0),right=w.getEffect(b.sub,f.generator,0);assert.notEqual(left,right);assert.notEqual(left.drawContext,right.drawContext);assert.notEqual(left.materialContext,right.materialContext);
- const alias=w.getEffect(a.sub,f.generator,7);assert.notEqual(alias,left);assert.equal(alias.effect,one);assert.equal(one._refCount,2);assert.notEqual(alias.drawContext,left.drawContext);
+ const alias=w.getEffect(a.sub,f.generator,7);assert.notEqual(alias,left);assert.equal(alias.effect,one);assert.equal(one._refCount,3,"9.40 retains a reference per pass");assert.notEqual(alias.drawContext,left.drawContext);
  a.mesh.dispose();assert.equal(one.isDisposed,false);assert.equal(one._refCount,1);assert.equal(w.getEffect(a.sub,f.generator,0),null);assert.equal(alias.effect,null);
  b.mesh.dispose();assert.equal(one.isDisposed,true);assert.equal(one._refCount,0);assert.equal(f.engine._compiledEffects[one._key],undefined);
  for(const context of [left.drawContext,right.drawContext,alias.drawContext])assert.equal(f.contexts.find(x=>x.context===context).releases(),1);
@@ -74,7 +74,10 @@ test('forced engine release does not double-decrement revoked leases; a disposed
  const next=f.wrapper(),b=f.mesh();f.original.dispose(true);assert.equal(next._makeEffect(b.sub,f.depth,f.generator,0),null);
 });
 
-test('WebGL keeps historical unique tokens and replacement/wrapper-disposal behavior',async t=>{
- const f=await fixture({gpu:false});t.after(f.dispose);const w=f.wrapper(),a=f.mesh(),b=f.mesh();const first=await ready(w._makeEffect(a.sub,f.depth,f.generator,0)),second=await ready(w._makeEffect(b.sub,f.depth,f.generator,0));assert.notEqual(first,second);
- await ready(w._makeEffect(a.sub,[...f.depth,'#define DEPTHPREPASS'],f.generator,0));assert.equal(first.isDisposed,false,'Historical WebGL replacement retains its previous Effect');w.dispose();assert.equal(second.isDisposed,false,'Historical WebGL wrapper disposal only detaches observers');
+test('WebGL 9.40 shares one depth program per source and releases the references of all passes',async t=>{
+ const f=await fixture({gpu:false});t.after(f.dispose);const w=f.wrapper(),a=f.mesh(),b=f.mesh();const first=await ready(w._makeEffect(a.sub,f.depth,f.generator,0)),second=await ready(w._makeEffect(b.sub,f.depth,f.generator,0));assert.equal(first,second);assert.equal(first._refCount,2);
+ const replacement=await ready(w._makeEffect(a.sub,[...f.depth,'#define DEPTHPREPASS'],f.generator,0));
+ assert.notEqual(replacement,first);assert.equal(first._refCount,1);assert.equal(first.isDisposed,false);
+ w.dispose();assert.equal(second.isDisposed,true);assert.equal(replacement.isDisposed,true);
+ assert.equal(first._refCount,0);assert.equal(replacement._refCount,0);
 });

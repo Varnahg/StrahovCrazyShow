@@ -14,7 +14,7 @@ function identical(a: PredictedTimelineStep[], b: PredictedTimelineStep[]) {
     const x=s.input,y=b[i].input;
     return s.source===b[i].source && s.time===b[i].time && x.inputEpoch===y.inputEpoch &&
       x.seq===y.seq && x.x===y.x && x.z===y.z && x.yaw===y.yaw &&
-      x.vehicle===y.vehicle && x.run===y.run && x.jump===y.jump;
+      x.vehicle===y.vehicle && x.run===y.run && x.jump===y.jump && x.roll===y.roll;
   });
 }
 
@@ -57,7 +57,8 @@ export class WorkerInputPlanner {
         const b=event.result;
         if(!identical(steps,event.steps) || (a.status==="waiting" ?
           b.status!=="waiting" || a.reason!==b.reason :
-          b.status!=="advanced" || a.targetSeq!==b.targetSeq || a.remaining!==b.remaining ||
+          b.status!=="advanced" || a.steps!==b.steps || a.targetSeq!==b.targetSeq || a.remaining!==b.remaining ||
+          a.presentation.alpha!==b.presentation.alpha ||
           a.presentation.currentSeq!==b.presentation.currentSeq || a.presentation.inputEpoch!==b.presentation.inputEpoch))
           this.failed=true;
         else this.matches+=steps.filter(s=>s.source==="input").length;

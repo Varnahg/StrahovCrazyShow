@@ -10,7 +10,6 @@ import {
   movementFromKeys,
   vehicleChaseYaw,
   vehicleCameraCanFollow,
-  nextVehicleCameraDistance,
 } from "../shared/controls";
 import { VehicleEntity } from "../shared/vehicle";
 import { initPhysics } from "../shared/simulation";
@@ -117,14 +116,6 @@ test("vehicle camera respects manual look, held drag, standstill and open UI bef
     vehicleCameraCanFollow({ ...ready, speed: -3 }),
     true,
     "reversing can follow after the hold",
-  );
-  assert.deepEqual(
-    [
-      nextVehicleCameraDistance(5.5),
-      nextVehicleCameraDistance(8),
-      nextVehicleCameraDistance(11),
-    ],
-    [8, 11, 5.5],
   );
 });
 test("A and D steer the actual forward and reversing chassis to the requested screen side at cardinal headings", async () => {

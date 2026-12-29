@@ -93,6 +93,22 @@ export class CadDoorTimeline {
     return { status: "resync", reason };
   }
 
+  private matchesPublishedStates(states: readonly CadDoorState[]) {
+    // statesAt() publishes immutable values belonging to this timeline only.
+    // A cold cache or different wire order takes the full ID-based path.
+    const known = this.stateCache.get(this.latestRevision);
+    if (!known || known.length !== states.length) return false;
+    for (let i = 0; i < known.length; i++)
+      if (!stateEqual(known[i], states[i])) return false;
+    return true;
+  }
+  private confirmSnapshot(tick: number): CadDoorTimelineResult {
+    const duplicate = tick === this.latestTick;
+    this.latestTick = tick;
+    this.prune();
+    return { status: duplicate ? "duplicate" : "accepted" };
+  }
+
   acceptSnapshot(snapshot: CadDoorSnapshot): CadDoorTimelineResult {
     if (this.disposed) return { status: "rejected", reason: "disposed" };
     if (!this.compatible(snapshot))
@@ -108,6 +124,11 @@ export class CadDoorTimeline {
         snapshot.tick < this.latestTick)
     )
       return { status: "stale" };
+    // Input recovery still delivers and validates the complete snapshot.
+    // Only skip rebuilding a map that would immediately be discarded.
+    const repeat = this.base && !this.gap && snapshot.revision === this.latestRevision;
+    if (repeat && this.matchesPublishedStates(snapshot.states))
+      return this.confirmSnapshot(snapshot.tick);
     const next = new Map(snapshot.states.map((s) => [s.id, copyState(s)]));
     if (
       this.base &&
@@ -121,13 +142,10 @@ export class CadDoorTimeline {
       })
     )
       return this.resync("regressive-snapshot");
-    if (this.base && !this.gap && snapshot.revision === this.latestRevision) {
+    if (repeat) {
       if ([...next].some(([id, s]) => !stateEqual(s, this.current.get(id)!)))
         return this.resync("conflicting-snapshot");
-      const duplicate = snapshot.tick === this.latestTick;
-      this.latestTick = snapshot.tick;
-      this.prune();
-      return { status: duplicate ? "duplicate" : "accepted" };
+      return this.confirmSnapshot(snapshot.tick);
     }
     // A complete newer snapshot proves its own tick only. It cannot invent the
     // order/ticks of intervening transitions, so discard the old replay range.
@@ -191,6 +209,10 @@ export class CadDoorTimeline {
       tick: delta.tick,
       door: copyState(state),
     });
+    // Only the final revision of a tick is addressable. A snapshot can move
+    // latestTick forward without a transition, so check the event itself.
+    if (this.events.at(-1)?.tick === event.tick)
+      this.stateCache.delete(this.latestRevision);
     this.events.push(event);
     this.current.set(state.id, event.door);
     this.latestRevision = event.revision;
@@ -199,16 +221,25 @@ export class CadDoorTimeline {
     return { status: "accepted" };
   }
 
-  private materialize(tick: number): Baseline {
-    const base = this.base!,
-      states = new Map(base.states);
-    let revision = base.revision;
-    for (const e of this.events) {
-      if (e.tick > tick) break;
-      states.set(e.door.id, e.door);
-      revision = e.revision;
+  private statesAt(revision: number): readonly CadDoorState[] {
+    const cached = this.stateCache.get(revision);
+    if (cached) return cached;
+    const base = this.base!;
+    let states = this.current;
+    if (revision !== this.latestRevision) {
+      states = base.states;
+      if (revision !== base.revision) {
+        states = new Map(base.states);
+        // Revisions are contiguous. The base already includes retired events.
+        for (let i = 0; i < revision - base.revision; i++) {
+          const door = this.events[i].door;
+          states.set(door.id, door);
+        }
+      }
     }
-    return { tick, revision, states };
+    const result = Object.freeze([...states.values()]);
+    this.stateCache.set(revision, result);
+    return result;
   }
   private prune() {
     if (!this.base) return;
@@ -221,12 +252,19 @@ export class CadDoorTimeline {
         this.events[this.events.length - this.maxEvents - 1].tick,
       );
     }
-    if (cutoff > this.base.tick || this.events.some((e) => e.tick <= cutoff)) {
-      this.base = this.materialize(cutoff);
-      this.events = this.events.filter((e) => e.tick > cutoff);
-      for (const revision of this.stateCache.keys())
-        if (revision < this.base.revision) this.stateCache.delete(revision);
+    // Neither map escapes the timeline. Published arrays point to frozen
+    // state values, so advancing the base cannot mutate an older snapshot.
+    this.base.tick = cutoff;
+    let retired = 0;
+    while (retired < this.events.length && this.events[retired].tick <= cutoff) {
+      const event = this.events[retired++];
+      this.base.states.set(event.door.id, event.door);
+      this.base.revision = event.revision;
     }
+    if (!retired) return;
+    this.events.splice(0, retired);
+    for (const revision of this.stateCache.keys())
+      if (revision < this.base.revision) this.stateCache.delete(revision);
   }
   /** Post-tick state. A required revision is mandatory for authoritative replay;
    * future local prediction can retain the last known state, never a guessed E. */
@@ -240,10 +278,16 @@ export class CadDoorTimeline {
       (requiredRevision !== undefined && !cadDoorTick(requiredRevision))
     )
       return null;
-    let revision = this.base.revision;
-    for (const event of this.events) {
-      if (event.tick > tick) break;
-      revision = event.revision;
+    let revision = this.latestRevision;
+    if (tick < this.latestTick) {
+      // Upper bound includes all transitions with the same tick.
+      let lo = 0, hi = this.events.length;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (this.events[mid].tick <= tick) lo = mid + 1;
+        else hi = mid;
+      }
+      revision = lo ? this.events[lo - 1].revision : this.base.revision;
     }
     if (requiredRevision !== undefined && revision !== requiredRevision)
       return null;
@@ -252,16 +296,11 @@ export class CadDoorTimeline {
   snapshotAt(tick: number, requiredRevision?: number): CadDoorSnapshot | null {
     const revision = this.revisionAt(tick, requiredRevision);
     if (revision === null) return null;
-    let states = this.stateCache.get(revision);
-    if (!states) {
-      states = Object.freeze([...this.materialize(tick).states.values()]);
-      this.stateCache.set(revision, states);
-    }
     return {
       ...this.identity,
       tick,
       revision,
-      states,
+      states: this.statesAt(revision),
     };
   }
   currentSnapshot(): CadDoorSnapshot | null {

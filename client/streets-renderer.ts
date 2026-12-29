@@ -18,26 +18,35 @@ import {
   STREET_SURFACE_Y,
   LAMP_PLACEMENTS,
   CROSSING_MARKINGS,
+  compileStreetFootprintMask,
   streetPolygonContains,
   type StreetPolygon,
   type StreetMaterial,
 } from "../shared/streets";
 import rawMap from "../shared/data/map.json";
 import { surfaceTexturePlan } from "./surface-pack";
+import { localAsphaltArt } from "./strahov-surface";
+import { streetInserts } from "./strahov-surface-street";
 import { chunkStaticMesh } from "./static-submesh-chunks";
 import { enableStaticOpaqueRanges } from "./static-opaque-ranges";
 import { registerDrapedGround } from "./draped-ground-order";
 import { compactDrapedFaces, compactGroundIndices } from "./ground-budget-geometry";
 import { compactStreetQuad, partitionStreetDetails, trimLampFaces } from "./compact-street-details";
-const buildingMasks = rawMap.buildings.map((building) => ({
-  outer: building.points as GroundPoint[],
-  holes: [],
-  area: 0,
-  minX: Math.min(...building.points.map((p) => p[0])),
-  maxX: Math.max(...building.points.map((p) => p[0])),
-  minZ: Math.min(...building.points.map((p) => p[1])),
-  maxZ: Math.max(...building.points.map((p) => p[1])),
-}));
+
+let footprintMask: ReturnType<typeof compileStreetFootprintMask> | undefined;
+
+// Map footprints are rounded to centimetres, street GIS to millimetres.
+// Apply the same centroid test to pavement and flush joints, without making
+// a temporary triangle or re-scanning the entire map for every face.
+function keepStreetTriangle(
+  positions: number[], a: number, b: number, c: number, fallback?: StreetPolygon,
+) {
+  const x = (positions[3*a] + positions[3*b] + positions[3*c]) / 3;
+  const z = (positions[3*a+2] + positions[3*b+2] + positions[3*c+2]) / 3;
+  if (fallback && !streetPolygonContains(fallback, x, z)) return false;
+  footprintMask ??= compileStreetFootprintMask(rawMap.buildings.map(b => b.points as GroundPoint[]));
+  return !footprintMask(x, z);
+}
 
 export type StreetBuildContext = {
   scene: Scene;
@@ -328,23 +337,8 @@ export function streetTransitionVertexData(
     uvs.push(...data.uvs);
     const retained: number[] = [];
     for (let i = 0; i < data.indices.length; i += 3) {
-      const tri = data.indices.slice(i, i + 3),
-        x = tri.reduce((sum, index) => sum + data.positions[index * 3], 0) / 3,
-        z =
-          tri.reduce((sum, index) => sum + data.positions[index * 3 + 2], 0) /
-          3;
-      if (
-        buildingMasks.some(
-          (mask) =>
-            x >= mask.minX &&
-            x <= mask.maxX &&
-            z >= mask.minZ &&
-            z <= mask.maxZ &&
-            streetPolygonContains(mask, x, z),
-        )
-      )
-        continue;
-      retained.push(...tri);
+      const a = data.indices[i], b = data.indices[i + 1], c = data.indices[i + 2];
+      if (keepStreetTriangle(data.positions, a, b, c)) retained.push(a, b, c);
     }
     const triangles = compactGround ? compactStreetQuad({ ...data, indices: retained }) : retained;
     for (const index of triangles) indices.push(index + offset);
@@ -356,7 +350,18 @@ export function streetTransitionVertexData(
   data.indices = indices;
   return data;
 }
-let cachedMaterialTransitions: StreetTransitionSegment[] | undefined;
+const cachedMaterialTransitions = new WeakMap<typeof STREET_SURFACES, StreetTransitionSegment[]>();
+let joinedStreets: typeof STREET_SURFACES | undefined;
+
+/** Render-only differences, already trimmed against all original families.
+ * Physics, footway routing and the original source index remain unchanged. */
+export function renderedStreets(url: Pick<Location, "hostname" | "search"> | undefined) {
+  if (localAsphaltArt(url)?.reference !== "ulice") return STREET_SURFACES;
+  return (joinedStreets ??= STREET_SURFACES.map((surface) => {
+    const extra = streetInserts[surface.material];
+    return extra ? { ...surface, polygons: surface.polygons.concat(extra) } : surface;
+  }));
+}
 
 /** Upward normals and holes survive triangulation. Babylon's native ground
  * uses clockwise indices with +Y normals; match it on the RH game scene.
@@ -393,29 +398,10 @@ export function streetVertexData(
     for (const value of data.uvs) uvs.push(value);
     const retained: number[] | undefined = (compactAsphalt || compactGround) && !containmentFallback ? [] : undefined;
     for (let i = 0; i < data.indices.length; i += 3) {
-      const [a, b, c] = data.indices.slice(i, i + 3).map((index) => index * 3);
-      const x = (data.positions[a] + data.positions[b] + data.positions[c]) / 3,
-        z =
-          (data.positions[a + 2] +
-            data.positions[b + 2] +
-            data.positions[c + 2]) /
-          3;
-      // Downloaded map footprints are rounded to centimetres, street GIS to
-      // millimetres. Trim the resulting tiny boundary slivers consistently.
-      if (
-        (containmentFallback && !streetPolygonContains(polygon, x, z)) ||
-        buildingMasks.some(
-          (mask) =>
-            x >= mask.minX &&
-            x <= mask.maxX &&
-            z >= mask.minZ &&
-            z <= mask.maxZ &&
-            streetPolygonContains(mask, x, z),
-        )
-      )
-        continue;
-      if (retained) retained.push(data.indices[i], data.indices[i + 1], data.indices[i + 2]);
-      else indices.push(offset + data.indices[i], offset + data.indices[i + 1], offset + data.indices[i + 2]);
+      const a = data.indices[i], b = data.indices[i + 1], c = data.indices[i + 2];
+      if (!keepStreetTriangle(data.positions, a, b, c, containmentFallback ? polygon : undefined)) continue;
+      if (retained) retained.push(a, b, c);
+      else indices.push(offset + a, offset + b, offset + c);
     }
     if (retained?.length) {
       const source = compactAsphalt ? compactDrapedFaces(data.positions, data.normals, retained) : retained;
@@ -537,8 +523,8 @@ export function isSourceDirtPolygon(polygon: StreetPolygon) {
 }
 
 /** Material grouping only: retain every original polygon object/coordinate. */
-export function sourceStreetSurfaceGroups() {
-  return STREET_SURFACES.flatMap<MappedStreetSurface>((surface) => {
+export function sourceStreetSurfaceGroups(surfaces = STREET_SURFACES) {
+  return surfaces.flatMap<MappedStreetSurface>((surface) => {
     if (surface.material !== "gravel") return [surface];
     const dirt: StreetPolygon[] = [],
       ordinary: StreetPolygon[] = [];
@@ -578,12 +564,16 @@ export function buildMappedStreetSurface(context: StreetBuildContext, surface: M
  */
 export function buildStreets(context: StreetBuildContext) {
   const meshes: Mesh[] = [];
-  for (const surface of sourceStreetSurfaceGroups()) {
+  const surfaces = renderedStreets(globalThis.location);
+  for (const surface of sourceStreetSurfaceGroups(surfaces)) {
     if (!surface.polygons.length) continue;
     meshes.push(buildMappedStreetSurface(context, surface));
   }
-  const transitions = (cachedMaterialTransitions ??=
-    streetTransitionSegments());
+  let transitions = cachedMaterialTransitions.get(surfaces);
+  if (!transitions) {
+    transitions = streetTransitionSegments(surfaces);
+    cachedMaterialTransitions.set(surfaces, transitions);
+  }
   if (transitions.length) {
     const data = streetTransitionVertexData(transitions, 0.035, context.compactGround);
     if (data.indices?.length) {

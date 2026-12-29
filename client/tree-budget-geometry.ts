@@ -85,6 +85,105 @@ function connectRings(part: Part, tube: Tube, rings: number[], output: number[])
   }
 }
 
+function collarRadius(part: Part, tube: Tube) {
+  const offset = part.indices[tube.start] * 3, [x, y, z] = tube.centers[0];
+  return Math.hypot(part.positions[offset] - x, part.positions[offset + 1] - y, part.positions[offset + 2] - z);
+}
+
+type Fork = { tube: Tube; parent: NonNullable<Tube["parent"]>; cost: number; weight: number };
+
+// An extra attachment may require a new ring on the supporting limb. Match the
+// old index count exactly so even a nearly full scene selects the same LODs.
+function fitForks(forks: Fork[], budget: number): Fork[] {
+  const best = new Float64Array(budget + 1).fill(-Infinity);
+  best[0] = 0;
+  const take = new Uint8Array(forks.length * best.length);
+  for (let i = 0; i < forks.length; i++) {
+    const { cost, weight } = forks[i];
+    for (let j = budget; j >= cost; j--) {
+      const value = best[j - cost] + weight;
+      if (value > best[j]) {
+        best[j] = value;
+        take[i * best.length + j] = 1;
+      }
+    }
+  }
+  if (!Number.isFinite(best[budget])) return [];
+  const selected: Fork[] = [];
+  for (let i = forks.length - 1; i >= 0; i--) {
+    if (!take[i * best.length + budget]) continue;
+    selected.push(forks[i]);
+    budget -= forks[i].cost;
+  }
+  return selected;
+}
+
+// The exporter reaches each measured extreme through several millimetre
+// shoots. Only collapse unbranched tips, never a fork, the trunk or its limbs.
+// All vertices, including the terminal extreme, remain original bark samples.
+function restoreForks(part: Part, tubes: Tube[], retained: Set<Tube>, extremes: Uint32Array) {
+  const tips = new Map<Tube, number>();
+  if (tubes.some(tube => tube.openBase) || retained.size === tubes.length) return tips;
+  const children = new Map<Tube, number>();
+  for (const { parent } of retained) if (parent) {
+    children.set(parent.tube, (children.get(parent.tube) ?? 0) + 1);
+  }
+  const ends = new Map<Tube, number>();
+  for (const offset of extremes) {
+    const tube = tubes.find(t => offset < t.end)!;
+    ends.set(tube, ends.has(tube) ? -1 : part.indices[offset]);
+  }
+
+  const removed = new Set<Tube>();
+  let credit = 0;
+  for (const [end, vertex] of ends) {
+    if (vertex < 0 || children.has(end)) continue;
+    let base = end;
+    const narrow = (t: Tube) => t.sides === 3 && t.parent && t.parent.tube !== tubes[0] && collarRadius(part, t) <= .003;
+    if (!narrow(base)) continue;
+    let triangles = 0;
+    for (;;) {
+      triangles += (base.keep.size - 1) * 6 + 2;
+      const support = base.parent!.tube;
+      if (ends.has(support) || children.get(support) !== 1 || !narrow(support)) break;
+      removed.add(base);
+      base = support;
+    }
+    if (base === end) continue;
+    tips.set(base, vertex);
+    credit += triangles - 4; // triangular collar and three taper faces
+  }
+  if (!credit) return tips;
+
+  const forks: Fork[] = [];
+  const sockets = new Set<number>();
+  for (const tube of tubes) {
+    const parent = tube.parent;
+    if (!parent || retained.has(tube) || !retained.has(parent.tube) ||
+        removed.has(parent.tube) || tips.has(parent.tube)) continue;
+    const support = parent.tube;
+    const socket = support.start + parent.ring * 6 * support.sides;
+    // At most one upgrade per socket, so two choices never pay for the same ring.
+    if (sockets.has(socket)) continue;
+    sockets.add(socket);
+    const [x, y, z] = tube.centers[0], [a, b, c] = tube.centers[tube.centers.length - 1];
+    const weight = collarRadius(part, tube) * Math.hypot(a - x, b - y, c - z);
+    const cost = tube.sides * 4 - 4 + (support.keep.has(parent.ring) ? 0 : support.sides * 2);
+    forks.push({ tube, parent, cost, weight });
+  }
+  const chosen = fitForks(forks, credit);
+  if (!chosen.length) {
+    tips.clear();
+    return tips;
+  }
+  for (const tube of removed) retained.delete(tube);
+  for (const { tube, parent } of chosen) {
+    parent.tube.keep.add(parent.ring);
+    retained.add(tube);
+  }
+  return tips;
+}
+
 function distantWood(part: Part, tubes: Tube[], extremes: Uint32Array): Part {
   const trunk = tubes[0];
   const retained = new Set([trunk]);
@@ -115,8 +214,18 @@ function distantWood(part: Part, tubes: Tube[], extremes: Uint32Array): Part {
     retained.add(tube.parent.tube);
     tube.parent.tube.keep.add(tube.parent.ring);
   }
+  const tips = restoreForks(part, tubes, retained, extremes);
   const input = part.indices, output = Array.from(input.subarray(0, trunk.end));
   for (const tube of tubes) if (tube !== trunk && retained.has(tube)) {
+    const tip = tips.get(tube);
+    if (tip !== undefined) {
+      for (let side = 0; side < 3; side++) {
+        const i = tube.start + side * 6;
+        output.push(input[i], input[i + 1], tip);
+      }
+      output.push(input[tube.capStart], input[tube.capStart + 1], input[tube.capStart + 2]);
+      continue;
+    }
     const rings = [...tube.keep].sort((a, b) => a - b);
     connectRings(part, tube, rings, output);
     output.push(...input.subarray(tube.capStart, tube.end));

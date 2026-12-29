@@ -83,17 +83,12 @@ function sceneFixture(t: import("node:test").TestContext) {
   return { scene, camera };
 }
 
-test("real KCC parked-car obstruction preserves the collision-safe camera and restores the avatar after retreat", async (t) => {
+test("real KCC parked-car contact and retreat never displace the eye or reveal the local head", async (t) => {
   await initPhysics();
   const sim = new Simulation();
   t.after(() => sim.dispose());
   const actor = sim.add("camera-proof");
-  const { camera, scene } = sceneFixture(t);
-  const baseline = new UniversalCamera(
-    "pre-fix camera",
-    camera.position.clone(),
-    scene,
-  );
+  const { camera } = sceneFixture(t);
   const game = Object.assign(Object.create(Game.prototype), {
     sim,
     actor,
@@ -106,9 +101,7 @@ test("real KCC parked-car obstruction preserves the collision-safe camera and re
     vehicleCameraSnap: false,
   });
   const presentation = new LocalAvatarPresentation();
-  let baselineArm = 8,
-    transitions = 0,
-    wasVisible = true;
+
   for (let tick = 0; tick < 555; tick++) {
     // Match Game's alpha=0 rendered position: previous physics position, then
     // current physics flags. No teleport or direct manipulation of the car.
@@ -125,44 +118,15 @@ test("real KCC parked-car obstruction preserves the collision-safe camera and re
     const carBefore = sim.car.capture();
     const actorBefore = { ...actor.position };
     game.updateCameraFollow(position, 1.63, 1 / 60);
-    // Independent frozen pre-fix follow equations, including Babylon setTarget.
-    const target = position.add(new Vector3(0, 0.6, 0));
-    let desired = target.add(
-      new Vector3(-Math.sin(Math.PI) * 8, 3.12, -Math.cos(Math.PI) * 8),
-    );
-    const direction = desired.subtract(target).normalize();
-    const length = sim.cameraDistance(target, desired, actor);
-    baselineArm =
-      length < baselineArm
-        ? length
-        : baselineArm + (length - baselineArm) * (1 - Math.exp(-5 / 60));
-    desired = target.add(direction.scale(baselineArm));
-    baseline.position = Vector3.Lerp(
-      baseline.position,
-      desired,
-      1 - Math.exp(-12 / 60),
-    );
-    const safe = sim.cameraDistance(target, baseline.position, actor);
-    const delta = baseline.position.subtract(target);
-    if (safe < delta.length() - 0.005)
-      baseline.position = target.add(delta.normalize().scale(safe));
-    baseline.setTarget(target);
-    assert.ok(Vector3.Distance(camera.position, baseline.position) < 1e-10);
+    assert.ok(Vector3.Distance(camera.position,position.add(new Vector3(0,0.83,0)))<1e-7);
     assert.deepEqual(sim.car.capture(), carBefore);
     assert.deepEqual({ ...actor.position }, actorBefore);
-    assert.equal(game.firstPerson, false);
-    assert.equal(game.footFirstPerson, false);
-    assert.ok(
-      sim.cameraDistance(target, camera.position, actor) >=
-        Vector3.Distance(target, camera.position) - 0.0051,
-    );
+    assert.equal(game.footFirstPerson, true);
     const state = presentation.update({
-      ...view(0),
-      camera: camera.position,
-      feet: position.add(new Vector3(0, -0.8, 0)),
+      ...view(0), firstPerson:game.footFirstPerson,
+      camera: camera.position, feet: position.add(new Vector3(0,-0.8,0)),
     });
-    if (state.visible !== wasVisible) transitions++;
-    wasVisible = state.visible;
+    assert.equal(state.visible,false);
     if (tick === 314) {
       // A narrower capsule stops closer to the chassis. Prove contact with
       // the actual parked car instead of a coordinate frozen for radius .42.
@@ -170,7 +134,6 @@ test("real KCC parked-car obstruction preserves the collision-safe camera and re
       assert.ok(contact, "the walking capsule must actually reach the parked car");
       assert.ok(contact.distance >= -.003 && contact.distance <= .03,
         `parked-car penetration/hover: ${contact.distance}`);
-      assert.ok(Vector3.Distance(camera.position, target) < 0.22);
       assert.equal(
         state.visible,
         false,
@@ -179,12 +142,7 @@ test("real KCC parked-car obstruction preserves the collision-safe camera and re
       assert.equal(state.cameraLight, true);
     }
   }
-  assert.equal(wasVisible, true);
-  assert.equal(
-    transitions,
-    2,
-    "one hide entering obstruction, one reveal after retreat",
-  );
+
 });
 
 test("native local LOD removes and restores every preset once, with no hidden-frame candidate churn", (t) => {

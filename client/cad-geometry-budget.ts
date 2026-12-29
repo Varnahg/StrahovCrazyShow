@@ -101,6 +101,16 @@ export function createCadGeometryBudget(
       /:(?:fixed-door-leaf|window-sill):/.test(name);
     ranges.push({ mesh, floor: floorId, exterior, landing: corridor ? source.length : core, full: source.length });
   }
+  return selectRanges(ranges, floors);
+}
+
+/** Repliky sdílejí seřazené indexy, každá však mění délku jen svého submeshe. */
+export function copyCadGeometryBudget(source: CadGeometryBudget, floors: readonly Floor[],
+  replica: (mesh: Mesh) => Mesh) {
+  return selectRanges(source.ranges.map(range => ({ ...range, mesh: replica(range.mesh) })), floors);
+}
+
+function selectRanges(ranges: SurfaceRange[], floors: readonly Floor[]) {
   const levels = [...floors].sort((a,b) => a.elevation - b.elevation);
   const landings = new Set<string>();
   const includeStairwell = (floor: string) => {

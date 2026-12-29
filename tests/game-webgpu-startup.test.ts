@@ -15,6 +15,7 @@ import { PostProcessManager } from "@babylonjs/core/PostProcesses/postProcessMan
 import { StartupMaterialReadiness as ActualMaterialReadiness } from "../client/startup-material-readiness";
 import { WebGpuStartupCpuProfile as ActualCpuProfile } from "../client/webgpu-startup-cpu-profile";
 import { sanitizeDiagnosticsData, validateDiagnosticsBatch } from "../shared/session-diagnostics";
+import { limitGameplay } from "../client/frame-rate-limit";
 import { RenderHealth } from "../client/render-health";
 import { arePreparationEffectsReady } from "../client/strict-material-preparation";
 import { resolveTerrainReview, resolveTreePilot, terrainReviewPose, terrainReviewIdentity } from "../client/terrain-review";
@@ -79,7 +80,7 @@ const compiled = compileForVm(
   class StartupGame { ${methods.map((node) => node.getText(source)).join("\n")} };`,
 );
 const make = new Script(`(function(env) {
-  const { createRenderPreferences, resolveVisualSettings, renderBudget, measurePresentationRate, initPhysics, Simulation, loadModule, B6_LAYOUT, CAD_BUILDINGS, hasCadBuilding, SurfacePack, CinematicAtmosphere, VehicleLighting, WebGpuPipelinePreparation, WebGpuShaderPreparation, StartupMaterialReadiness, sessionDiagnostics, waitForRenderStartup, arePreparationEffectsReady, resolveTerrainReview, resolveTreePilot, terrainReviewPose, terrainReviewIdentity, geometryRelease, quarterTreeCatalog, testImportMeta, CHARACTER_RADIUS, CHARACTER_HALF_HEIGHT, Vector3, window } = env;
+  const { limitGameplay, createRenderPreferences, resolveVisualSettings, renderBudget, measurePresentationRate, initPhysics, Simulation, loadModule, B6_LAYOUT, ALL_CAD_BUILDINGS, hasCadBuilding, SurfacePack, CinematicAtmosphere, VehicleLighting, WebGpuPipelinePreparation, WebGpuShaderPreparation, StartupMaterialReadiness, sessionDiagnostics, waitForRenderStartup, arePreparationEffectsReady, resolveTerrainReview, resolveTreePilot, terrainReviewPose, terrainReviewIdentity, geometryRelease, quarterTreeCatalog, testImportMeta, CHARACTER_RADIUS, CHARACTER_HALF_HEIGHT, Vector3, window } = env;
   ${compiled}
   return StartupGame;
 })`).runInThisContext();
@@ -173,6 +174,7 @@ function fixture(
   const pipelineScopes: { disposed: number; renders: number }[] = [];
   let shaderReady = true, shaderError: ((error: unknown) => void) | undefined;
   let preparationReadiness: (() => boolean) | undefined;
+  let canWait: (() => boolean) | undefined;
   const shaderScopes: { disposed: number; enabled: boolean }[] = [];
   const materialScopes: { disposed: number; prepared: number }[] = [];
   let shaderCompleted = 0, pipelineDiagnostics = false;
@@ -208,6 +210,7 @@ function fixture(
   if (!options.holdCad) cad.resolve(cadAsset);
   let game: any, health: RenderHealth;
   const StartupGame = make({
+    limitGameplay,
     ...graphicsFixtureEnvironment,
     arePreparationEffectsReady,
     measurePresentationRate: async () => ({
@@ -220,6 +223,13 @@ function fixture(
     CHARACTER_RADIUS: .25, CHARACTER_HALF_HEIGHT: .55, Vector3,
     window: { location: options.location ?? { hostname: "localhost", search: "" } },
     Simulation: class {
+      roadTraffic = {
+        remote: undefined as boolean | undefined,
+        setRemote(remote: boolean) {
+          assert.equal(remote, options.network ?? false);
+          this.remote = remote;
+        },
+      };
       doorPhysics = { applyStates(states: unknown) {
         assert.deepEqual(states, game.guestDoors.snapshot().states);
       } };
@@ -241,7 +251,13 @@ function fixture(
         "./vegetation": { loadVegetation: (scene: unknown, options: unknown) => {
           assert.equal(scene, game.scene); vegetationOptions.push(options); return vegetation.promise;
         } },
-        "./transit-renderer": { TransitRenderer: class {} },
+        "./transit-renderer": { TransitRenderer: class {
+          constructor(scene: unknown, _height: unknown, _enabled: boolean, roads: unknown) {
+            assert.equal(scene, game.scene);
+            assert.equal(roads, game.sim.roadTraffic);
+            assert.equal(game.sim.roadTraffic.remote, options.network ?? false);
+          }
+        } },
         "./b6-reality": { loadB6Reality: () => { interiorLoads++; return interior.promise; } },
         "./cad-buildings": {
           defaultCadExteriorLods: ["b01", "b06"],
@@ -263,7 +279,7 @@ function fixture(
       return modules[name];
     },
     B6_LAYOUT: { foundationOffset: 0 },
-    CAD_BUILDINGS: cadBuildings,
+    ALL_CAD_BUILDINGS: cadBuildings,
     hasCadBuilding: (osmId: string) => cadBuildings.some(building => building.osmId === osmId),
     SurfacePack: class {
       update() {}
@@ -290,6 +306,7 @@ function fixture(
         return pipelineFrameComplete;
       }
       isReady() { return pipelineReady && pipelineFrameComplete; }
+      canWaitForPipeline() { return !pipelineReady && !pipelineFrameComplete; }
       snapshot() { return this.options.diagnostics ? { ...this.state } : null; }
       dispose() { this.state.disposed++; }
     },
@@ -399,9 +416,10 @@ function fixture(
       snapshot: () => ({}),
       setStage: (stage: string) => shaderStages.push(stage),
     },
-    prepareLighting: async (render: () => void, pipelines: { isReady(): boolean }) => {
+    prepareLighting: async (render: () => void, pipelines: { isReady(): boolean; canWaitForPipeline(): boolean }) => {
       assert.equal(pipelineScopes.length, 1);
       preparationReadiness = pipelines.isReady;
+      canWait = pipelines.canWaitForPipeline;
       assert.equal(pipelines.isReady(), shaderReady && pipelineReady && pipelineFrameComplete);
       render();
       return { status: options.preparation ?? "complete", elapsedMs: 1, stages: [] };
@@ -435,6 +453,7 @@ function fixture(
     shaderState(ready: boolean) { shaderReady = ready; },
     shaderFailure(error: unknown) { shaderError!(error); },
     preparationReadiness: () => preparationReadiness!(),
+    canWait: () => canWait!(),
     pipelineState(ready: boolean, complete = true) {
       pipelineReady = ready; pipelineFrameComplete = complete;
     },
@@ -460,7 +479,7 @@ test("actual Game creates a fixed guest Actor before asset preparation and prese
   assert.deepEqual(f.actorStarts, [{ id: "local", position: { x: 36, y: 5, z: -64 } }]);
   assert.deepEqual(f.game.previousPosition.asArray(), [36, 5, -64]);
   assert.deepEqual(f.game.localPlayer, { x: 36, y: 5, z: -64, yaw: -Math.PI / 2, speed: 0, vehicle: false });
-  assert.equal(f.game.firstPerson, true); assert.equal(f.game.camera.fov, .85);
+  assert.equal(f.game.actor.vehicle ?? false, false); assert.equal(f.game.camera.fov, .85);
   assert.ok(Math.abs(f.game.pitch - 1.77 / 6.76) < 1e-10, "selected avatar eye height drives the actual first-person slope");
   assert.equal(f.game.canvas.dataset.terrainReview, "b6-rear-path");
   assert.equal(f.game.ready, false); assert.equal(f.loops.size, 0);
@@ -532,7 +551,7 @@ test("ordinary guest, multiplayer and catalogue-only QA start with the same comp
     const start = f.game.start(); await settle(); f.gate.resolve(); await start;
     assert.deepEqual(f.vegetationOptions, [{ treeCatalog: quarterTreeCatalog, treeTriangleLimit: 95_000, treePrototypeLimit: 30,
       groundVegetationTriangleLimit: 12_000, visualFeatures: f.game.getEffectiveVisualSettings().features }]);
-    assert.deepEqual(f.parkingOptions, [{ parkingLod: "budget", playerLod: "far" }]);
+    assert.deepEqual(f.parkingOptions, [{ fleet: true, sourceParking: true }]);
     assert.equal(f.game.ready, true);
   }
 });
@@ -553,7 +572,7 @@ test("ordinary startup selects budgeted CAD geometry before lighting preparation
   await settle();
   assert.equal(f.game.ready, false);
   assert.equal(f.preparedCadPositions.length, 1);
-  assert.deepEqual(f.parkingOptions, [{ parkingLod: "budget", playerLod: "far" }]);
+  assert.deepEqual(f.parkingOptions, [{ fleet: true, sourceParking: true }]);
   assert.deepEqual(f.vegetationOptions, [{
     treeCatalog: quarterTreeCatalog, treeTriangleLimit: 95_000, treePrototypeLimit: 30, groundVegetationTriangleLimit: 12_000,
     visualFeatures: f.game.getEffectiveVisualSettings().features,
@@ -565,6 +584,22 @@ test("ordinary startup selects budgeted CAD geometry before lighting preparation
   f.gate.resolve();
   await start;
   assert.equal(f.game.ready, true);
+});
+
+test("a new shader completion cancels the startup pipeline wait until its retry", async t => {
+  const f=fixture(t), start=f.game.start();
+  await settle();
+  f.pipelineState(false,false);
+  assert.equal(f.canWait(),true);
+  f.completeShaderWork();
+  assert.equal(f.canWait(),false);
+  f.renderGate();
+  assert.equal(f.canWait(),true);
+  f.pipelineState(true,true);
+  assert.equal(f.canWait(),false);
+  f.gate.resolve();
+  await start;
+  assert.equal(f.game.ready,true);
 });
 
 test("actual Game start cannot become playable until the submitted-frame gate succeeds", async (t) => {
@@ -579,9 +614,11 @@ test("actual Game start cannot become playable until the submitted-frame gate su
   assert.equal(f.game.canvas.dataset.bootStage, "submitted-frame");
   assert.equal(f.shaderStages.at(-1), "submitted-frame");
   assert.equal(f.loops.size, 0, "preload loop is stopped before the gate");
+  assert.equal(f.engine.maxFPS, undefined);
   f.gate.resolve();
   await start;
   assert.equal(f.game.ready, true);
+  assert.equal(f.engine.maxFPS, 100);
   assert.deepEqual(f.game.doorSnapshot, f.game.guestDoors.snapshot());
   assert.equal(f.game.doorStates.size, f.game.doorSnapshot.states.length);
   assert.equal(f.health.snapshot().valid, true);

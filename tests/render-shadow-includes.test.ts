@@ -9,7 +9,7 @@ import {
 import type { _IProcessingOptions } from "@babylonjs/core/Engines/Processors/shaderProcessingOptions";
 import { Scene } from "@babylonjs/core/scene";
 import { MeshBuilder } from "@babylonjs/core/Meshes/meshBuilder";
-import { Material } from "@babylonjs/core/Materials/material";
+import { ShaderMaterial } from "@babylonjs/core/Materials/shaderMaterial";
 import { ShadowDepthWrapper } from "@babylonjs/core/Materials/shadowDepthWrapper";
 import type {
   Effect,
@@ -34,7 +34,9 @@ type Sources = { vertexSource: string; fragmentSource: string };
 function wrapperSources(language: ShaderLanguage): Sources {
   const engine = new NullEngine();
   const scene = new Scene(engine);
-  const material = new Material("shadow source", scene);
+  const material = new ShaderMaterial("shadow source", scene, {}, {
+    shaderLanguage: language,
+  });
   const mesh = MeshBuilder.CreateBox("shadow caster", {}, scene);
   mesh.material = material;
   const subMesh = mesh.subMeshes[0];
@@ -43,6 +45,7 @@ function wrapperSources(language: ShaderLanguage): Sources {
   const original = {
     shaderLanguage: language,
     isReady: () => true,
+    dispose() {},
     vertexSourceCodeBeforeMigration: glsl
       ? "void main() {\n#define CUSTOM_VERTEX_UPDATE_WORLDPOS\n}"
       : "@vertex\nfn main() {\n#define CUSTOM_VERTEX_UPDATE_WORLDPOS\n}",
@@ -69,6 +72,9 @@ function wrapperSources(language: ShaderLanguage): Sources {
     return { isReady: () => true, dispose() {} } as unknown as Effect;
   }) as typeof engine.createEffect;
   try {
+    // Mirror ShaderMaterial's per-submesh assignment before it notifies the
+    // wrapper. A plain Material instead needs its own current draw effect.
+    subMesh.setEffect(original, original.defines);
     material.onEffectCreatedObservable.notifyObservers({
       effect: original,
       subMesh,
@@ -160,8 +166,12 @@ for (const [label, language] of [
       assert.doesNotMatch(code, /<!doctype|<html|\bundefined\b|#include\s*</i);
       assert.match(code, /depthValuesSM|biasAndScaleSM/);
     }
-    // Check the sixth declaration independently too. Babylon 9.30's native WGSL
-    // wrapper does not inject it via its GLSL-only /void main/ replacement.
+    // Babylon 9.40 inlines the GLSL declaration and injects a WGSL include.
+    // Require the real fragment and the isolated sixth source to declare it.
+    const depthVarying = language === ShaderLanguage.GLSL
+      ? /varying\s+float\s+vDepthMetricSM\s*;/
+      : /varying\s+vDepthMetricSM\s*:\s*f32\s*;/;
+    assert.match(output.fragment, depthVarying);
     const declaration = await expand(
       {
         vertexSource: store.shadowMapFragmentExtraDeclaration,
@@ -170,7 +180,7 @@ for (const [label, language] of [
       language,
     );
     assert.deepEqual(declaration.requests, []);
-    assert.match(declaration.vertex, /vDepthMetricSM/);
+    assert.match(declaration.vertex, depthVarying);
     assert.doesNotMatch(
       declaration.vertex,
       /<!doctype|<html|\bundefined\b|#include\s*</i,

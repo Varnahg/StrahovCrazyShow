@@ -1,4 +1,5 @@
 import { Camera } from "@babylonjs/core/Cameras/camera";
+import { BoundingInfo } from "@babylonjs/core/Culling/boundingInfo";
 import { Material } from "@babylonjs/core/Materials/material";
 import { MultiMaterial } from "@babylonjs/core/Materials/multiMaterial";
 import { Vector3 } from "@babylonjs/core/Maths/math.vector";
@@ -87,8 +88,14 @@ function movable(mesh: Mesh) {
 
 const filters = new WeakMap<Scene, ReturnType<typeof candidateFilter>>();
 
+function localRangeTrial(location?: Pick<Location, "hostname" | "search">) {
+  if (!location || !["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)) return false;
+  const flag = new URLSearchParams(location.search).getAll("portals62");
+  return flag.length === 1 && flag[0] === "1";
+}
+
 /** Multiple independently loaded buildings may finish evaluation in any order.
- * The scene keeps one filter, installed only while an empty range exists. */
+ * The scene keeps one filter for empty ranges and distant indoor levels. */
 export function createCadCandidateFilter(scene: Scene) {
   let filter = filters.get(scene);
   if (!filter) {
@@ -100,9 +107,12 @@ export function createCadCandidateFilter(scene: Scene) {
 
 function candidateFilter(scene: Scene) {
   const empty = new Set<SubMesh>();
+  const none: ReturnType<Scene["getActiveSubMeshCandidates"]> = { data: [], length: 0 };
+  let exclude: ((mesh: AbstractMesh) => boolean) | undefined;
   const filtered: ReturnType<Scene["getActiveSubMeshCandidates"]> = { data: [], length: 0 };
   const original = scene.getActiveSubMeshCandidates;
   const provide: Scene["getActiveSubMeshCandidates"] = mesh => {
+    if (exclude?.(mesh)) return none;
     const source = original.call(scene, mesh);
     if (!empty.size || !mesh.metadata?.cadBuilding) return source;
     let length = 0;
@@ -119,14 +129,31 @@ function candidateFilter(scene: Scene) {
     filtered.length = length;
     return filtered;
   };
+  const attach = () => {
+    if (scene.getActiveSubMeshCandidates === original) scene.getActiveSubMeshCandidates = provide;
+  };
+  const detachIfIdle = () => {
+    if (!exclude && !empty.size && scene.getActiveSubMeshCandidates === provide)
+      scene.getActiveSubMeshCandidates = original;
+  };
   return {
+    excludeLevels(test: (mesh: AbstractMesh) => boolean) {
+      if (exclude) return;
+      attach();
+      if (scene.getActiveSubMeshCandidates === provide) exclude = test;
+    },
+    restoreLevels(test: (mesh: AbstractMesh) => boolean) {
+      if (exclude !== test) return;
+      exclude = undefined;
+      detachIfIdle();
+    },
     omit(sub: SubMesh) {
-      if (!empty.size && scene.getActiveSubMeshCandidates === original) scene.getActiveSubMeshCandidates = provide;
+      if (!empty.size) attach();
       empty.add(sub);
     },
     restore(sub: SubMesh) {
       if (!empty.delete(sub) || empty.size) return;
-      if (scene.getActiveSubMeshCandidates === provide) scene.getActiveSubMeshCandidates = original;
+      detachIfIdle();
       filtered.data.length = filtered.length = 0;
     },
   };
@@ -171,6 +198,10 @@ export function installCadFacingRanges(
     }
   }
   if (!owners.length) return;
+  // Only the two native, single-submesh exterior proxies. Portal slices and
+  // floor prefixes belong to the full model and must keep their original path.
+  const checkView = !budget && localRangeTrial(globalThis.location) &&
+    owners.every(({ mesh }) => mesh.metadata?.cadRenderLod === "budget-exterior");
   const candidates = createCadCandidateFilter(scene);
   const active: Interval[] = [];
   let selectedFrame = -1;
@@ -208,10 +239,24 @@ export function installCadFacingRanges(
         !pivot.isEnabled() || !pivot.computeWorldMatrix().equals(world) ||
         engine.snapshotRendering || (engine.isWebGPU && !engine.compatibilityMode)) return;
     Vector3.TransformCoordinatesToRef(camera.globalPosition, inverse, eye);
+    const planes = checkView && !scene.skipFrustumClipping && !scene.dispatchAllSubMeshesOfActiveMeshes &&
+      !(scene.customLODSelector as Scene["customLODSelector"] | undefined) && !camera.parent && !camera.isRigCamera
+      ? scene.frustumPlanes : undefined;
     for (const { mesh, choose, intervals, positions, indices } of owners) {
       if (mesh.isDisposed() || !mesh.isEnabled() || mesh.isUnIndexed ||
           mesh.getIndices() !== indices || mesh.getVertexBuffer("position") !== positions ||
           !mesh.computeWorldMatrix().equals(world)) continue;
+      // Same live sphere as Babylon's STANDARD / BOUNDINGSPHERE_ONLY test.
+      // Do not call Mesh.isInFrustum here: it can initiate delayed loading.
+      // This skips range publication only, never scene or shadow selection.
+      if (planes?.length === 6 && !mesh.alwaysSelectAsActiveMesh && !mesh.hasLODLevels &&
+          mesh.isInFrustum === Mesh.prototype.isInFrustum &&
+          (mesh.cullingStrategy === Mesh.CULLINGSTRATEGY_STANDARD ||
+           mesh.cullingStrategy === Mesh.CULLINGSTRATEGY_BOUNDINGSPHERE_ONLY)) {
+        const info = mesh.getBoundingInfo();
+        if (info.isInFrustum === BoundingInfo.prototype.isInFrustum &&
+            !info.boundingSphere.isInFrustum(planes)) continue;
+      }
       const material = mesh.getMaterialForRenderPass(camera.renderPassId) ?? mesh.material;
       if (!material?.backFaceCulling || !material.cullBackFaces || material instanceof MultiMaterial ||
           (material.sideOrientation ?? mesh.sideOrientation) !== Material.CounterClockWiseSideOrientation ||

@@ -4,7 +4,7 @@ import RAPIER from "@dimforge/rapier3d-compat";
 import earcut from "earcut";
 import { GROUND_RECTS } from "../shared/world";
 import { B6_LAYOUT } from "../shared/b6-interior";
-import { CAD_BUILDINGS, hasCadBuilding } from "../shared/cad-buildings";
+import { ALL_CAD_BUILDINGS, hasCadBuilding } from "../shared/cad-buildings";
 import { cadWorldToLocal, cadPolygonContainsXZ } from "../shared/cad-building-geometry";
 import { STREET_SURFACES, streetSurfaceAt } from "../shared/streets";
 import {
@@ -87,7 +87,7 @@ test("real Rapier collision mesh agrees with rendering and interpolation without
       const insideWest = inBounds(B6_LAYOUT.lobby);
       const ray = new RAPIER.Ray({ x, y: 80, z }, { x: 0, y: -1, z: 0 });
       const hit = world.castRay(ray, 160, true);
-      const insideCad = CAD_BUILDINGS.some(building => {
+      const insideCad = ALL_CAD_BUILDINGS.some(building => {
         const local = cadWorldToLocal({ x, y: 0, z }, building.placement);
         return building.site.terrainCutouts.some(polygon => cadPolygonContainsXZ(polygon, local.x, local.z));
       });

@@ -42,7 +42,3 @@ export function vehicleCameraCanFollow(state: {
     state.nowMs - state.lastLookMs >= VEHICLE_CAMERA_LOOK_HOLD_MS
   );
 }
-/** V changes the exterior car view without modifying the walking FP preference. */
-export function nextVehicleCameraDistance(current: number) {
-  return [5.5, 8, 11].find((distance) => distance > current + 0.3) ?? 5.5;
-}

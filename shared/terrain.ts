@@ -117,8 +117,10 @@ export function groundNormal(x: number, z: number) {
  */
 export function buildingBaseHeight(points: GroundPoint[]) {
   if (!points.length) return 0;
+  // The paths join already placed buildings. Do not lift the foundation of
+  // an adjacent structure (or its roof) in response to a new access grade.
   const values = points
-    .map(([x, z]) => groundHeight(x, z))
+    .map(([x, z]) => terrainPatchHeight(x, z, true) ?? legacyGroundHeight(x, z))
     .sort((a, b) => a - b);
   const i = Math.floor(values.length / 2);
   return values.length % 2 ? values[i] : (values[i - 1] + values[i]) / 2;

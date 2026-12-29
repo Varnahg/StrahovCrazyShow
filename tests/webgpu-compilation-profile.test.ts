@@ -1093,6 +1093,39 @@ test("pre-init attachment observes init resources and lazy Tint's very first con
   }
 });
 
+test("frame counters require all three live hooks and do not count retained methods from old devices", t => {
+  const f = fixture();
+  const profile = new WebGpuCompilationProfile(f.engine, {now:f.now});
+  t.after(() => profile.dispose());
+  const values = {generation:0, sync:0, async:0, modules:0};
+  const read = () => profile.readPipelineCalls(values);
+  assert(read());
+  assert.deepEqual(values, {generation:1, sync:0, async:0, modules:0});
+  const retained = f.device.createRenderPipeline;
+  f.device.createShaderModule({});
+  f.device.createRenderPipeline({});
+  f.device.createRenderPipelineAsync({});
+  assert(read());
+  assert.deepEqual(values, {generation:1, sync:1, async:1, modules:1});
+  const original = f.device.createRenderPipelineAsync;
+  f.device.createRenderPipelineAsync = () => Promise.resolve({});
+  assert.equal(read(),false);
+  f.device.createRenderPipelineAsync = original;
+  const next = new f.Device();
+  f.engine._device = next;
+  assert.equal(read(),false);
+  f.engine.onContextRestoredObservable.notifyObservers();
+  assert.equal(retained.call(f.device,{}),f.device.pipeline);
+  assert(read());
+  assert.deepEqual(values,{generation:2, sync:0, async:0, modules:0});
+  next.failSync = new Error("failed");
+  assert.throws(() => next.createRenderPipeline({}),/failed/);
+  assert(read());
+  assert.equal(values.sync,1);
+  profile.dispose();
+  assert.equal(read(),false);
+});
+
 test("cleanup restores inherited/own methods, preserves a later owner and disables retained wrappers", () => {
   const f = fixture();
   const original = f.device.createRenderPipeline;

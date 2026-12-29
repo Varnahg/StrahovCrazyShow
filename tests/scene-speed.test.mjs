@@ -1,6 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {fpsLimits,parkingClose,speedReport,speedClocks,submissionReport} from "./fixtures/scene-fast/speed.mjs";
+import {fpsLimits,parkingClose,speedReport,speedClocks,submissionReport,fogViews,fogReference} from "./fixtures/scene-fast/speed.mjs";
+
+test("fog comparisons use the proof of the same view and range in both orders",()=>{
+  const views=[{id:"near"},{id:"winter"}];
+  const proof=fogViews(views,false,false).map(({id,range})=>({frame:id,range,far:range[2]}));
+  const reversed=fogViews(views,true,false);
+  assert.deepEqual(fogReference(proof,reversed),[proof[1],proof[0],proof[3],proof[2]]);
+  assert.deepEqual(fogReference(proof,fogViews(views,false,true)),[proof[1],proof[3]]);
+  assert.throws(()=>fogReference(proof.slice(1),reversed));
+  assert.throws(()=>fogReference([...proof,proof[0]],reversed));
+  assert.throws(()=>fogReference(proof,[{id:"near",range:[20,38,42]}]));
+});
 
 test("60 fps acceptance rejects isolated stalls, missing activation and incomplete cameras",()=>{
   const rows=Array.from({length:512},(_,i)=>({frameId:i,start:i*16,total:11,interval:16,draws:50,triangles:99,

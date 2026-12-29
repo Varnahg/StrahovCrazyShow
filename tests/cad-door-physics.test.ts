@@ -17,6 +17,7 @@ import { CadDoorTimeline } from "../shared/cad-door-timeline";
 import { CAD_DOOR_DEFINITIONS } from "../shared/cad-buildings";
 import { groundHeight } from "../shared/terrain";
 import { VehicleEntity } from "../shared/vehicle";
+import { FLEET_MODELS, VEHICLES } from "../shared/vehicle-models";
 import {
   CadDoorPhysics,
   CAD_DOOR_QUERY_GROUPS,
@@ -150,8 +151,22 @@ test("both fixed poses switch and rewind in immediate Rapier rays, without advan
 });
 
 test("actual B6 P01 exterior leaf cannot rotate through the real car chassis, including parked Fixed bodies", () => {
+  // Keep the side facing the door at the original 17 - 1.02 m. A fixed
+  // centre would let the narrowest models miss the swept leaf altogether.
+  for (const model of Object.values(VEHICLES)) {
+    const bay = [...FLEET_MODELS].find(([, candidate]) => candidate === model);
+    assert.ok(bay, model.name);
+    verifyChassisAtLeaf(bay[0], 15.98 + model.width / 2, 0.18);
+  }
+});
+
+test("the leaf also rejects the shallower contact at the original primary car centre", () => {
+  verifyChassisAtLeaf("campus-car", 17, 0.08);
+});
+
+function verifyChassisAtLeaf(id: string, x: number, penetration: number) {
   const native = CAD_DOOR_DEFINITIONS.find(
-    (d) => d.definition.sourceDoorId === "p01-door-2552",
+    (d) => d.definition.buildingId === "b06" && d.definition.sourceDoorId === "p01-door-2552",
   );
   assert.ok(native, "Published native B6 exterior annotation is required");
   assert.ok(Math.abs(native.closedPosition.x - 15.377326617) < 0.001);
@@ -161,14 +176,15 @@ test("actual B6 P01 exterior leaf cannot rotate through the real car chassis, in
     });
   const car = new VehicleEntity(
     world,
-    { x: 17, y: groundHeight(17, -40.5), z: -40.5 },
-    { parked: true },
+    { x, y: groundHeight(x, -40.5), z: -40.5 },
+    { parked: true, id },
   );
   try {
     world.step();
     const [closed, opened] = physics.collidersFor(native.id);
     assert.equal(closed.contactCollider(car.collider, 0), null);
-    assert.ok(opened.contactCollider(car.collider, 0)!.distance < -0.18);
+    const contact = opened.contactCollider(car.collider, 0);
+    assert.ok(contact && contact.distance < -penetration, car.model.name);
     const person: CadDoorCapsuleProbe = {
       id: "inside-user",
       current: { x: 14.5, y: 0.02, z: -39.4 },
@@ -220,7 +236,7 @@ test("actual B6 P01 exterior leaf cannot rotate through the real car chassis, in
     physics.dispose();
     world.free();
   }
-});
+}
 
 function obstacleFixture(
   f: ReturnType<typeof fixture>,

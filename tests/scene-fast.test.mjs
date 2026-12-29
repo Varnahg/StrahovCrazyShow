@@ -18,6 +18,10 @@ test("the scene adapter checks the installed engine and fails closed on drift",a
   assert.equal(output.includes("globalThis.selectionTrial"),false);
   assert.match(output,/budget.stageVisible/);
   assert.match(output,/this._scsRecover/);
+  assert.match(output,/const recordsEvaluation = this\._renderingManager\._recordsEvaluation;/);
+  assert.match(output,/!this\._renderingManager\._recordsEvaluation && this\.getActiveMeshCandidates\.scsBudget/);
+  assert.match(output,/_scsActivate\(mesh, meshToRender\) \{\s+const internalAbstractMeshDataInfo = mesh\._internalAbstractMeshDataInfo;/);
+  assert.throws(()=>selectionSource(source+" ",true,true),/Unexpected/);
   plugin.buildEnd();
   assert.equal(plugin.transform("unused","other"),undefined);
   const entry=prepareEntry(await readFile(new URL("./fixtures/instances/entry.mjs",import.meta.url),"utf8"));

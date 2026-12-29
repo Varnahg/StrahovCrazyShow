@@ -65,6 +65,8 @@ export type LightPreparationOptions = {
   /** Uses the actual camera pass and restores the previous pass in finally. */
   check(mesh: ReadyMesh): boolean;
   effectsReady(): boolean;
+  /** An incomplete startup frame is still waiting for the same GPU work. */
+  canWaitForPipeline?(): boolean;
   render(): void;
   run(callback: () => void): void;
   stop(callback: () => void): void;
@@ -392,9 +394,11 @@ export function prepareLightVariants(
         }
       });
     }
+    let lastDraw = -Infinity;
     const draw = () => {
       if (!canWork()) return false;
       operation = "render";
+      if (options.canWaitForPipeline) lastDraw = options.now();
       measure(cpu.render, () => options.render());
       renders++;
       return canWork();
@@ -459,6 +463,9 @@ export function prepareLightVariants(
         operation = "effects";
         if (!options.effectsReady()) {
           readyRenders = 0;
+          // Keep the normal deadline, revision and readiness checks every tick.
+          // Periodically redraw even on a long wait so lazy work can progress.
+          if (options.canWaitForPipeline && options.now() - lastDraw < 100 && options.canWaitForPipeline()) return;
           draw();
           return;
         }

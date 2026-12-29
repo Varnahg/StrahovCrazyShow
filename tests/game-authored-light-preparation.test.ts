@@ -25,6 +25,8 @@ import {buildArchitectureReality} from "../client/architecture-reality";
 import {createOutdoorArtifacts} from "../client/outdoor-artifacts";
 import {buildOutdoorArtifactPlan} from "../shared/outdoor-artifacts";
 import {BUILDINGS} from "../shared/world";
+import {hasCadBuilding} from "../shared/cad-buildings";
+import {DORM_COPIES_ENABLED} from "../shared/dorm-mode";
 import {CinematicAtmosphere} from "../client/cinematic";
 import {GltfLightBudget} from "../client/gltf-light-budget";
 import {StableLightState} from "../client/stable-light-state";
@@ -63,17 +65,35 @@ class IOEngine extends NullEngine {
   override updateRawCubeTexture(..._args:any[]) {}
 }
 
+const blockFour = "53929057";
+function buildBlockFour(scene: Scene, authoredDetail?: "near") {
+  const buildings = BUILDINGS.filter(b => b.id === blockFour);
+  assert.equal(buildings.length, 1);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
+  try {
+    Object.defineProperty(globalThis, "document", { value: {}, configurable: true });
+    return buildArchitectureReality({ scene, buildings, authoredDetail });
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "document", previous);
+    else Reflect.deleteProperty(globalThis, "document");
+  }
+}
+
+function createEngine(override?: IOEngine) {
+  const engine = override ?? new IOEngine({renderWidth:256,renderHeight:256,textureSize:1,deterministicLockstep:false,lockstepMaxSteps:4});
+  engine.getCaps().textureLOD = textureLOD;
+  return engine;
+}
+
 function factories(t:import("node:test").TestContext, override?:IOEngine) {
-  const engine=override??new IOEngine({renderWidth:256,renderHeight:256,textureSize:1,deterministicLockstep:false,lockstepMaxSteps:4});engine.getCaps().textureLOD=textureLOD;
+  const engine = createEngine(override);
   const scene=new Scene(engine);scene.useRightHandedSystem=true;
   // Exact frozen Game constructor fog state, before factories/Cinematic/preparation.
   scene.fogMode=Scene.FOGMODE_EXP;scene.fogDensity=0.0018;
   const budget=new GltfLightBudget(scene);
   const cleanups:(()=>void)[]=[];
-  const previous=Object.getOwnPropertyDescriptor(globalThis,"document");
-  let architecture:ReturnType<typeof buildArchitectureReality>;
-  try { Object.defineProperty(globalThis,"document",{value:{},configurable:true});architecture=buildArchitectureReality({scene,buildings:BUILDINGS.filter(b=>b.id==="53929057")}); }
-  finally {if(previous)Object.defineProperty(globalThis,"document",previous);else Reflect.deleteProperty(globalThis,"document");}
+  // Author the original B4 glass even when the live map replaces B4 with CAD.
+  const architecture = buildBlockFour(scene, "near");
   assert.equal(architecture.metrics.buildings,1);
   const plan=buildOutdoorArtifactPlan(),id="node/4002100657";
   const outdoor=createOutdoorArtifacts(scene,{...plan,artifacts:plan.artifacts.filter(x=>x.id===id),parts:plan.parts.filter(x=>x.artifactId===id&&x.material==="outdoor-dark-metal"),colliders:plan.colliders.filter(x=>x.artifactId===id)});
@@ -91,6 +111,20 @@ function factories(t:import("node:test").TestContext, override?:IOEngine) {
 }
 
 test("actual authored factories retain browser texture metadata in bounded IO adapter",t=>{
+  // Exercise the normal selector separately, without contaminating the
+  // material cache or counts of the original authored lighting fixture.
+  const engine = createEngine(), scene = new Scene(engine);
+  scene.useRightHandedSystem = true;
+  try {
+    const live = buildBlockFour(scene);
+    try {
+      assert.equal(hasCadBuilding(blockFour), DORM_COPIES_ENABLED);
+      assert.equal(live.metrics.buildings, DORM_COPIES_ENABLED ? 0 : 1);
+      assert.equal(live.assetRoots.length, live.metrics.buildings);
+      if (DORM_COPIES_ENABLED) assert.equal(scene.meshes.length, 0);
+      else assert.ok(scene.meshes.some(m => m.material?.name === "reality glass 0 1"));
+    } finally { live.dispose(); }
+  } finally { scene.dispose(); engine.dispose(); }
   const f=factories(t);
   report.cases.push({kind:"factory",bounds:[f.low.asArray(),f.high.asArray()],targets:f.target.map(m=>({name:m.name,material:m.material?.name,enabled:m.isEnabled(),vertices:m.getTotalVertices(),indices:m.getTotalIndices(),bounds:m.getBoundingInfo().boundingBox.centerWorld.asArray()})),materials:f.names.map(n=>{const m:any=f.scene.materials.find(x=>x.name===n)!;return{name:n,max:m.maxSimultaneousLights,diffuse:m.diffuseTexture?.getClassName(),diffuseReady:m.diffuseTexture?.isReady(),emissive:m.emissiveTexture?.getClassName(),emissiveReady:m.emissiveTexture?.isReady(),emissiveIllumination:m.useEmissiveAsIllumination};})});
   const lit:any=f.scene.materials.find(x=>x.name==="reality glass 0 1");assert.ok(lit.diffuseTexture?.isReady());assert.ok(lit.emissiveTexture?.isReady());assert.equal(lit.useEmissiveAsIllumination,true);

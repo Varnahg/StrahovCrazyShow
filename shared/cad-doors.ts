@@ -1,11 +1,13 @@
-/** Shared B6 door geometry and authoritative discrete state. No renderer,
+/** Shared dorm door geometry and authoritative discrete state. No renderer,
  * global world, wall clock or physics controller is owned by this module. */
 import { cadLocalToWorld, type CadPlacement } from "./cad-building-geometry";
 import type { Vec3 } from "./types";
 
+export type CadDoorBuildingId = `b0${2 | 3 | 4 | 5 | 6 | 7 | 8 | 9}` | "b10";
+
 export type CadDoorDefinition = Readonly<{
   id: string;
-  buildingId: "b06";
+  buildingId: CadDoorBuildingId;
   floor: string;
   sourceDoorId: string;
   renderPartIds: readonly string[];
@@ -139,8 +141,12 @@ export function placeCadDoorDefinition(
 ): CadDoorWorldDefinition {
   if (
     !raw ||
-    raw.buildingId !== "b06" ||
+    typeof raw.buildingId !== "string" ||
+    !/^b(?:0[2-9]|10)$/.test(raw.buildingId) ||
     !idString(raw.id) ||
+    // Historical standalone B6 fixtures also have unqualified names.
+    ((raw.buildingId !== "b06" || /^b\d+:/i.test(raw.id)) &&
+      (!raw.id.startsWith(raw.buildingId + ":") || !raw.id.slice(4).trim())) ||
     !idString(raw.floor) ||
     !idString(raw.sourceDoorId) ||
     raw.defaultOpen !== false ||
@@ -162,7 +168,7 @@ export function placeCadDoorDefinition(
     Math.abs(raw.openAngle) > Math.PI ||
     !Object.values(raw.collider.halfExtents).every((n) => n > 0 && n <= 10)
   )
-    throw new Error("Invalid native B6 door definition");
+    throw new Error("Invalid CAD dorm door definition");
   const definition: CadDoorDefinition = Object.freeze({
     ...raw,
     renderPartIds: Object.freeze([...raw.renderPartIds]),
@@ -197,12 +203,23 @@ export function placeCadDoorDefinition(
 export function cadDoorDefinitionsById(
   definitions: readonly CadDoorWorldDefinition[],
 ) {
-  const result = new Map<string, CadDoorWorldDefinition>(),
-    renderIds = new Set<string>(),
-    collisionIds = new Set<string>();
+  const result = new Map<string, CadDoorWorldDefinition>();
+  // Part IDs address the original GLB. The same part in another building
+  // belongs to a different instance, whereas a network door ID is global.
+  const parts = new Map<CadDoorBuildingId, {
+    renderIds: Set<string>;
+    collisionIds: Set<string>;
+  }>();
   for (const door of definitions) {
     if (result.has(door.id)) throw new Error("Duplicate door ID " + door.id);
     result.set(door.id, door);
+    const { buildingId } = door.definition;
+    let local = parts.get(buildingId);
+    if (!local) {
+      local = { renderIds: new Set(), collisionIds: new Set() };
+      parts.set(buildingId, local);
+    }
+    const { renderIds, collisionIds } = local;
     for (const id of door.definition.renderPartIds) {
       if (renderIds.has(id))
         throw new Error("Shared movable door render part " + id);
@@ -338,6 +355,7 @@ export class CadDoorStateStore {
   readonly definitions: ReadonlyMap<string, CadDoorWorldDefinition>;
   readonly identity: CadDoorIdentity;
   private states = new Map<string, CadDoorState>();
+  private snapshotStates?: readonly CadDoorState[];
   private revisionValue = 0;
   private lastTick = 0;
   private disposed = false;
@@ -368,13 +386,20 @@ export class CadDoorStateStore {
     return this.states.get(id);
   }
   snapshot(tick: number = this.lastTick): CadDoorSnapshot {
+    const snapshot = this.snapshotForTransport(tick);
+    // A caller can edit its own copy without changing the authoritative store.
+    return { ...snapshot, states: snapshot.states.map(s => ({ ...s })) };
+  }
+  snapshotForTransport(tick: number): CadDoorSnapshot {
     if (this.disposed || !cadDoorTick(tick) || tick < this.lastTick)
       throw new Error("Invalid door snapshot tick/lifecycle");
     return {
       ...this.identity,
       revision: this.revisionValue,
       tick,
-      states: [...this.states.values()].map((s) => ({ ...s })),
+      // Items are frozen when created and replaced atomically on a change.
+      // Reusing just the array keeps the tick and world of each reply fresh.
+      states: (this.snapshotStates ??= Object.freeze([...this.states.values()])),
     };
   }
   forgetActor(id: string) {
@@ -468,6 +493,7 @@ export class CadDoorStateStore {
       return reject("invalid", r, state);
     context.apply(next.id, next.open);
     this.states.set(next.id, next);
+    this.snapshotStates = undefined;
     this.revisionValue++;
     this.lastTick = tick;
     const delta: CadDoorDelta = {
@@ -482,5 +508,6 @@ export class CadDoorStateStore {
     this.disposed = true;
     this.requests.clear();
     this.states.clear();
+    this.snapshotStates = undefined;
   }
 }

@@ -51,13 +51,13 @@ function foreignDraws(scene: Scene) {
   return { material, meshes, reads: () => reads, reset: () => { reads = 0; } };
 }
 
-test("new character materials traverse foreign draw wrappers at most once before sharing", async (t) => {
+test("new character materials skip foreign draw wrappers before sharing", async (t) => {
   for (const surface of surfaces) await t.test(surface, (t) => {
     const { scene, materials } = fixture(t), foreign = foreignDraws(scene);
     foreign.reset();
     const material = materials.get(color, surface), reads = foreign.reads();
     t.diagnostic(`${surface}: ${reads} foreign material reads for 32 draw wrappers`);
-    assert.ok(reads <= 32, `${surface}: ${reads} reads exceed one traversal of 32 foreign wrappers`);
+    assert.equal(reads, 0, "new materials have no bindings to invalidate");
     assert.equal(material.blockDirtyMechanism, false);
     assert.equal(scene.blockMaterialDirtyMechanism, false);
     assert.ok(foreign.meshes.every((mesh) => mesh.material === foreign.material && !mesh.isDisposed()));
@@ -65,6 +65,22 @@ test("new character materials traverse foreign draw wrappers at most once before
     assert.equal(materials.get(color.toUpperCase(), surface), material);
     assert.equal(foreign.reads(), 0, "cache hits must neither reconfigure nor traverse");
   });
+});
+
+test("a later atomic edit and forced invalidation still reach existing avatar draws", (t) => {
+  const { scene, materials } = fixture(t);
+  const material = materials.get(color, "cloth");
+  const mesh = MeshBuilder.CreateBox("wearer", {}, scene);
+  mesh.material = material;
+  const draw = mesh.subMeshes[0]._getDrawWrapper(0, true)!;
+  draw.materialContext = material._materialContext;
+  draw._wasPreviouslyReady = true;
+  material.atomicMaterialsUpdate(() => { material.roughness = 0.6; });
+  assert.equal(draw._wasPreviouslyReady, false);
+  draw._wasPreviouslyReady = true;
+  material.markDirty(true);
+  assert.equal(draw._wasPreviouslyReady, false);
+  assert.equal(draw._forceRebindOnNextCall, true);
 });
 
 test("all character surfaces retain values, textures, plugins and first-ready defines", async (t) => {

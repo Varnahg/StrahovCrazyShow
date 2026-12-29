@@ -14,7 +14,10 @@ export type { Input } from "./types";
 // Older clients predict against different collision meshes and must reconnect.
 // V15 recovery requests identify the accepted input epoch they intend to reset.
 // V16 permits several simultaneous drivers and identifies each physical car.
-export const PROTOCOL_VERSION = 16;
+// V17 predicts model-specific chassis and axle forces from the stable vehicle ID.
+// V18 adds flight input and Roadster flight state to owner prediction.
+// V19 transmits the limited Roadster charge and actual jet output.
+export const PROTOCOL_VERSION = 19;
 export type ResyncRequest = { inputEpoch: number };
 
 export function resyncRequestMatchesEpoch(
@@ -101,6 +104,7 @@ export function canonicalInput(raw: any): Input | null {
     seq: raw.seq,
     jump: raw.jump === true,
     run: raw.run === true,
+    ...(raw.vehicle === true && (raw.roll === -1 || raw.roll === 1) ? { roll: raw.roll } : {}),
     vehicle: typeof raw.vehicle === "boolean" ? raw.vehicle : undefined,
   };
 }

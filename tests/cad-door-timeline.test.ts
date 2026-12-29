@@ -209,3 +209,82 @@ test("unchanged ticks reuse immutable state arrays and rewind uses its own revis
   assert.notEqual(t.snapshotAt(5)!.states, closed.states);
   assert.equal(t.snapshotAt(5)!.states, t.snapshotAt(6)!.states);
 });
+
+test("rewind includes whole ticks, even when pruning through a group of transitions", () => {
+  const t = new CadDoorTimeline(doors, identity, { historyTicks: 7, maxEvents: 4 });
+  t.acceptSnapshot(initial(10));
+  const base = t["base"]!.states;
+  const original = t.currentSnapshot()!;
+  const changes = [
+    delta(1, 11), delta(2, 11, "b", 1), delta(3, 12, "b", 2),
+    delta(4, 14, "a", 2), delta(5, 15, "a", 3), delta(6, 21, "b", 3),
+    delta(7, 21, "a", 4), delta(8, 29, "a", 5),
+  ];
+  const accepted: CadDoorDelta[] = [];
+  for (const change of changes) {
+    assert.equal(t.acceptDelta(change).status, "accepted");
+    accepted.push(change);
+    assert.equal(t["base"]!.states, base, "advancing the base must not copy all doors");
+    assert.equal(t.revisionAt(t.oldestTick! - 1), null);
+    for (let tick = t.oldestTick!; tick <= change.tick + 1; ++tick) {
+      const expected = new Map(initial().states.map(s => [s.id, s]));
+      let revision = 0;
+      for (const event of accepted) {
+        if (event.tick > tick) break;
+        expected.set(event.door.id, event.door);
+        revision = event.revision;
+      }
+      assert.equal(t.revisionAt(tick), revision);
+      assert.equal(t.snapshotAt(tick, revision + 1), null);
+      assert.deepEqual(t.snapshotAt(tick, revision)?.states, [...expected.values()]);
+    }
+  }
+  assert.deepEqual(original, initial(10));
+  assert.equal(t.oldestTick, 22);
+});
+
+test("only reachable revisions are cached, including a later snapshot without a transition", () => {
+  const t = new CadDoorTimeline(doors, identity);
+  t.acceptSnapshot(initial());
+  t.acceptDelta(delta(1, 2));
+  const before = t.currentSnapshot()!;
+  assert.equal(t.acceptSnapshot({ ...before, tick: 6 }).status, "accepted");
+  for (let n = 2; n <= 80; ++n) {
+    assert.equal(t.acceptDelta(delta(n, 6)).status, "accepted");
+    assert.equal(t.currentSnapshot()!.revision, n);
+    assert.equal(t.revisionAt(6, n - 1), null);
+    assert.equal(t.snapshotAt(5)!.states, before.states);
+    assert.equal(t["stateCache"].size, 2);
+  }
+  assert.equal(t.acceptDelta(delta(82, 7)).reason, "revision-gap");
+  assert.equal(t.revisionAt(6), null);
+  assert.equal(t.revisionAt(500), null);
+  const recovered = { ...initial(10), revision: 82,
+    states: [delta(82, 9).door, initial().states[1]] };
+  assert.equal(t.acceptSnapshot(recovered).status, "accepted");
+  assert.equal(t.snapshotAt(9), null);
+  assert.deepEqual(t.currentSnapshot(), recovered);
+  assert.equal(t["stateCache"].size, 1);
+  assert.equal(before.states[0].revision, 1);
+});
+
+test("current and predicted ticks read no events, older queries examine only a bounded prefix search", () => {
+  const t = new CadDoorTimeline(doors, identity);
+  t.acceptSnapshot(initial());
+  for (let n = 1; n <= 64; ++n) t.acceptDelta(delta(n, n));
+  let reads = 0;
+  t["events"] = new Proxy(t["events"], {
+    get(target, key, receiver) {
+      if (typeof key === "string" && /^\d+$/.test(key)) ++reads;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  assert.equal(t.currentSnapshot()?.revision, 64);
+  assert.equal(t.revisionAt(65), 64);
+  assert.equal(t.revisionAt(65, 63), null);
+  assert.equal(t.revisionAt(NaN), null);
+  assert.equal(t.revisionAt(64, -1), null);
+  assert.equal(reads, 0);
+  assert.equal(t.revisionAt(62), 62);
+  assert(reads > 0 && reads <= 8);
+});

@@ -280,13 +280,57 @@ export function placementClassifier(
         z <= Math.max(p.a[1], p.b[1]) + p.width / 2 + pathMargin &&
         segmentDistance(x, z, p.a, p.b) < p.width / 2 + pathMargin,
     );
+  const buildingGap = 0.6, pathGap = 0.35;
+  const grassAt = (
+    x: number, z: number,
+    allowed?: boolean, forbidden?: boolean, nearObstacle = true,
+  ) =>
+    (allowed ?? covers(x, z, grassSurface)) &&
+    !isStreetSurface(x, z, pathGap) &&
+    !isRealityGroundSurface(x, z) &&
+    !(forbidden ?? covers(x, z, grassForbiddenSurface)) &&
+    !(nearObstacle && obstructed(x, z, buildingGap, pathGap));
+
+  /** One metre of ground plus the four 8 cm tuft corners. Only skip a
+   * point test when the entire enclosing disc has the same answer. */
+  const grassForTile = (tileX: number, tileZ: number) => {
+    const cx = tileX + 0.5, cz = tileZ + 0.5;
+    const radius = 0.83; // sqrt(2) * (0.5 + 0.08) < 0.83
+    const touches = (points: [number, number][], margin = 0) =>
+      points.some((p, i) =>
+        segmentDistance(cx, cz, p, points[(i + 1) % points.length]) <= radius + margin,
+      );
+    const coverage = (predicate: (area: LandcoverArea) => boolean) => {
+      let boundary = false;
+      // The unpadded area index for the centre may miss the neighbouring cell.
+      for (const {area, bounds} of mappedAreas) {
+        if (!inBounds(cx, cz, bounds, radius) || !predicate(area)) continue;
+        if (touches(area.points)) boundary = true;
+        else if (pointInPolygon(cx, cz, area.points)) return true;
+      }
+      return boundary ? undefined : false;
+    };
+    const allowed = coverage(grassSurface);
+    if (allowed === false) return () => false;
+    const forbidden = coverage(grassForbiddenSurface);
+    if (forbidden) return () => false;
+    // Both obstacle grids are padded beyond radius + the grass margin.
+    // Distance to a segment changes by at most the offset from the centre.
+    let nearObstacle = false;
+    for (const b of structuresAt(cx, cz)) {
+      if (!inBounds(cx, cz, b.bounds, radius + buildingGap)) continue;
+      if (touches(b.points, buildingGap)) nearObstacle = true;
+      else if (pointInPolygon(cx, cz, b.points)) return () => false;
+    }
+    nearObstacle ||= segmentsAt(cx, cz).some(p =>
+      segmentDistance(cx, cz, p.a, p.b) <= p.width / 2 + pathGap + radius,
+    );
+    return (x: number, z: number) =>
+      grassAt(x, z, allowed, forbidden, nearObstacle);
+  };
   return {
-    grass: (x: number, z: number) =>
-      covers(x, z, grassSurface) &&
-      !isStreetSurface(x, z, 0.35) &&
-      !isRealityGroundSurface(x, z) &&
-      !covers(x, z, grassForbiddenSurface) &&
-      !obstructed(x, z, 0.6, 0.35),
+    grass: (x: number, z: number) => grassAt(x, z),
+    grassForTile,
     forest: (x: number, z: number) => covers(x, z, (a) => WOODS.has(a.kind)),
     tree: (x: number, z: number, inferred = false) =>
       !covers(x, z, grassForbiddenSurface) &&

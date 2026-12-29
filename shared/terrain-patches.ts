@@ -1,7 +1,8 @@
 import raw from "./data/north-court-terrain-patch.json";
 import entryGrade from "./data/cad-buildings/b06-entry-grade.json";
 import b01EntryGrade from "./data/cad-buildings/b01-entry-grade.json";
-import { hasCadBuilding } from "./cad-buildings";
+import { DORM_COPIES, hasCadBuilding } from "./cad-buildings";
+import { dormAccessGrades } from "./dorm-access";
 
 /** Preserve the existing court dataset and its public identity. */
 export const TERRAIN_PATCH = raw;
@@ -71,17 +72,36 @@ function compilePatch(data: TerrainPatchDataset) {
 
 /** Index immutable TINs once. Conditional activation changes only which
  * already-indexed cells participate, never the original court semantics. */
-export function createTerrainPatchLookup(entries: readonly { data: TerrainPatchDataset; enabled?: () => boolean }[]) {
-  const patches = entries.map(entry => ({ ...compilePatch(entry.data), enabled: entry.enabled ?? (() => true) }));
-  const owners = new Set<string>();
-  for (const patch of patches) for (const key of patch.cells.keys()) {
-    if (owners.has(key)) throw new Error("Overlapping canonical terrain patch cells"); owners.add(key);
+export function createTerrainPatchLookup(entries: readonly {
+  data: TerrainPatchDataset; enabled?: () => boolean; accessOnly?: boolean;
+}[]) {
+  const patches = entries.map(entry => ({
+    ...compilePatch(entry.data), enabled: entry.enabled ?? (() => true), accessOnly: entry.accessOnly,
+  }));
+  const bandSize = raw.sourceGrid.step;
+  const owners = new Map<string, typeof patches[number]>();
+  // Keep the original small lookup for the native scene. Index additional
+  // islands once by world Z, preserving the original order at shared edges.
+  const bands = patches.some(p => p.accessOnly) ? new Map<number, typeof patches>() : undefined;
+  for (const patch of patches) {
+    for (const key of patch.cells.keys()) {
+      if (owners.has(key)) throw new Error("Overlapping canonical terrain patch cells");
+      owners.set(key, patch);
+    }
+    if (bands) {
+      const {minZ,maxZ}=patch.data.bounds;
+      for (let k=Math.floor((minZ-1e-8)/bandSize); k<=Math.floor((maxZ+1e-8)/bandSize); k++) {
+        const band = bands.get(k);
+        if (band) band.push(patch);
+        else bands.set(k,[patch]);
+      }
+    }
   }
   return {
     cellTriangles(column: number, row: number): Point[][] | undefined {
       const key = column + ":" + row;
-      for (const patch of patches) if (patch.enabled() && patch.pointsByCell.has(key)) return patch.pointsByCell.get(key);
-      return undefined;
+      const patch = owners.get(key);
+      return patch?.enabled() ? patch.pointsByCell.get(key) : undefined;
     },
     intersects(minX: number, maxX: number, minZ: number, maxZ: number) {
       return patches.some(patch => {
@@ -89,8 +109,13 @@ export function createTerrainPatchLookup(entries: readonly { data: TerrainPatchD
         return patch.enabled() && minX < b.maxX && maxX > b.minX && minZ < b.maxZ && maxZ > b.minZ;
       });
     },
-    height(x: number, z: number) {
-      for (const patch of patches) if (patch.enabled()) { const y = patch.height(x, z); if (y !== undefined) return y; }
+    height(x: number, z: number, foundation = false) {
+      const nearby = bands ? bands.get(Math.floor(z/bandSize)) : patches;
+      if (nearby) for (const patch of nearby) {
+        if ((foundation && patch.accessOnly) || !patch.enabled()) continue;
+        const y = patch.height(x, z);
+        if (y !== undefined) return y;
+      }
       return undefined;
     },
   };
@@ -100,8 +125,9 @@ const lookup = createTerrainPatchLookup([
   { data: raw },
   { data: b01EntryGrade, enabled: () => hasCadBuilding("53929063") },
   { data: entryGrade, enabled: () => hasCadBuilding("53929071") },
+  ...DORM_COPIES.flatMap(dormAccessGrades).map(data => ({ data, accessOnly: true })),
 ]);
 /** Canonical local triangles replace their original source-grid cells. */
 export function terrainPatchCellTriangles(column: number, row: number) { return lookup.cellTriangles(column, row); }
 export function terrainPatchIntersects(minX: number, maxX: number, minZ: number, maxZ: number) { return lookup.intersects(minX, maxX, minZ, maxZ); }
-export function terrainPatchHeight(x: number, z: number) { return lookup.height(x, z); }
+export function terrainPatchHeight(x: number, z: number, foundation = false) { return lookup.height(x, z, foundation); }

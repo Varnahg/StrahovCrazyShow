@@ -1,5 +1,6 @@
 import type { Scene } from "@babylonjs/core/scene";
 import { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial";
+import { AvatarMaterial } from "./initial-avatar-material";
 import { RawTexture } from "@babylonjs/core/Materials/Textures/rawTexture";
 import { Texture } from "@babylonjs/core/Materials/Textures/texture";
 import { Color3 } from "@babylonjs/core/Maths/math.color";
@@ -91,9 +92,7 @@ export class CharacterMaterials {
     const key = `${surface}:${color.toLowerCase()}`;
     const cached = this.materials.get(key);
     if (cached) return cached;
-    const material = new PBRMaterial(`character ${key}`, this.scene);
-    // Configure this new material before sharing it with the cache or meshes.
-    material.atomicMaterialsUpdate(() => {
+    const material = new AvatarMaterial(`character ${key}`, this.scene, (material) => {
       material.albedoColor = Color3.FromHexString(color).toLinearSpace();
       material.metallic = surface === "metal" ? 0.65 : 0;
       material.roughness = {

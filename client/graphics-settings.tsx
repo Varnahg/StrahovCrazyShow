@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { t } from "./i18n";
+import { GAMEPLAY_MAX_FPS } from "./frame-rate-limit";
 import { useDialogFocus } from "./use-dialog-focus";
 import {
   createRenderPreferences, isRenderQuality, isRenderQualityMode, isRenderTargetFps, parseRenderPreferences,
@@ -86,6 +87,8 @@ export function GraphicsSettingsPanel({ preferences, effective, state, onApply, 
           const targetFps = Number(event.target.value);
           if (isRenderTargetFps(targetFps) && draft.mode === "auto") setDraft(createRenderPreferences("auto", targetFps));
         }}><option value="60">60 FPS</option><option value="120">120 FPS</option><option value="144">144 FPS</option></select>
+        {draft.targetFps > GAMEPLAY_MAX_FPS &&
+          <span className="small muted">{t("Vykreslování hry je omezené na {fps} FPS.", { fps: GAMEPLAY_MAX_FPS })}</span>}
       </label>
       <p className="small muted">{t("Ruční úprava přepne režim na Vlastní. Volba přednastavení obnoví jeho doporučené hodnoty.")}</p>
     </fieldset>

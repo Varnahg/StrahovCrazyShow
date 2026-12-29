@@ -95,3 +95,82 @@
     max-height: calc(100dvh - 24px);
   }
 }
+
+/* Live preferences, separate from the pending quality draft. */
+.hud-settings {
+  display: grid;
+  gap: 16px;
+  margin: 18px 0;
+}
+.hud-preferences {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  border: 0;
+}
+.hud-preferences legend {
+  margin-bottom: 8px;
+  padding: 0;
+  font-size: var(--ui-text);
+  font-weight: 700;
+}
+.hud-preferences [hidden] { display: none; }
+.hud-preferences .hud-level {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  align-items: center;
+  font-size: var(--ui-control);
+  color: var(--jantar-ink);
+}
+.hud-level span + span {
+  font-variant-numeric: tabular-nums;
+  color: var(--jantar-accent);
+}
+.hud-preferences .hud-level input {
+  grid-column: 1 / -1;
+  width: 100%;
+  height: 32px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  cursor: pointer;
+  accent-color: var(--jantar-accent);
+}
+.hud-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+.hud-presets button {
+  flex: 1 1 auto;
+  padding: 8px 7px;
+  background: var(--jantar-recess);
+  border: 1px solid var(--ui-border);
+  color: var(--jantar-ink);
+  font-size: var(--ui-meta);
+}
+.hud-presets button[aria-pressed="true"] {
+  border-color: var(--jantar-accent);
+  color: var(--jantar-accent);
+  background: var(--ui-selected);
+}
+.hud-preferences .hud-switch {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  font-size: var(--ui-control);
+  color: var(--jantar-ink);
+  cursor: pointer;
+}
+.hud-preferences .hud-switch input {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  padding: 0;
+  margin: 0;
+  accent-color: var(--jantar-accent);
+}

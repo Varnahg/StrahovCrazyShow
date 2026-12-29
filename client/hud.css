@@ -1,17 +1,50 @@
-/* Opaque foreground surfaces keep contrast independent of the 3D scene. */
+/* Tint the backing only. Text, controls, previews and focus rings stay opaque. */
 .game-shell {
+  --hud-opacity: .7;
+  --hud-glass: rgba(26, 20, 20, var(--hud-opacity));
+  --hud-line: rgba(var(--jantar-tint), calc(.34 * var(--hud-opacity)));
+  --hud-shadow: 0 3px 12px rgba(0, 0, 0, calc(.24 * var(--hud-opacity)));
+  --hud-edge: clamp(12px, 1.4vw, 22px);
+  --hud-bottom: max(var(--hud-edge), env(safe-area-inset-bottom));
+  --hud-above: calc(var(--hud-bottom) + 64px);
   font-family: var(--jantar-font);
 }
 .game-shell :is(h1, h2, h3) { font-family: inherit; }
+.game-shell :is(.world-status, .game-top .weather, .game-top .clock, .profile-button,
+    .dock.world-dock, .controls.world-keybar, .hud-flashlight, .location-pill,
+    .drive-hud, .player-chat-idle),
+.game-shell[data-driving] :is(.interaction, .toast) {
+  background: var(--hud-glass);
+  color: var(--jantar-ink);
+  border: 1px solid var(--hud-line);
+  border-radius: 12px;
+  box-shadow: var(--hud-shadow);
+  text-shadow: 0 1px 3px #100b0b;
+}
+.game-shell[data-hud-background="light"] {
+  --hud-outline: -1px -1px 2px #100b0b, 1px -1px 2px #100b0b,
+    -1px 1px 2px #100b0b, 1px 1px 2px #100b0b, 0 1px 4px #100b0b;
+}
+.game-shell[data-hud-background="light"] :is(.game-brand, .world-status, .game-top .weather,
+    .game-top .clock, .profile-button, .controls.world-keybar button, .fps,
+    .hud-flashlight, .location-pill, .drive-hud, .interaction, .toast, .player-chat-idle) {
+  text-shadow: var(--hud-outline);
+}
+.game-shell[data-hud-background="light"] :is(.world-dock, .hud-flashlight) .hud-icon {
+  filter: drop-shadow(0 1px 1px black) drop-shadow(0 0 2px black);
+}
+.game-shell .game-top {
+  inset: var(--hud-edge) var(--hud-edge) auto;
+  gap: 12px;
+}
+.game-shell .game-top .brand { flex: none; }
 .game-shell .world-status {
   min-width: 0;
+  gap: 8px;
   flex-wrap: wrap;
+  padding: 6px 10px;
   font-size: var(--ui-meta);
   line-height: 1.4;
-  background: var(--ui-surface);
-  color: var(--jantar-ink);
-  border-color: rgba(var(--jantar-tint), .4);
-  border-radius: var(--ui-radius);
 }
 .game-shell .world-status > i {
   flex: none;
@@ -23,164 +56,185 @@
   font-size: var(--ui-meta);
   line-height: 1.3;
   color: var(--jantar-accent);
-  background: var(--jantar-recess);
+  background: transparent;
 }
-.game-shell .top-right {
-  gap: 12px;
-  min-width: 0;
-}
+.game-shell .top-right { gap: 8px; min-width: 0; }
 .game-shell .top-right .profile-button {
   flex: none;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  font-size: var(--ui-control);
 }
 .game-shell .top-right :is(.weather, .clock) {
-  background: var(--ui-surface);
-  border: 1px solid rgba(var(--jantar-tint), .4);
-  border-radius: var(--ui-radius);
-  padding: 6px 8px;
-  color: var(--jantar-ink);
+  padding: 5px 10px;
   font-size: var(--ui-control);
-  line-height: 1.4;
+  font-weight: 650;
+  line-height: 1.3;
   white-space: nowrap;
-  text-shadow: none;
 }
 .game-shell .top-right :is(.weather, .clock) small {
   display: block;
   font-size: var(--ui-meta);
-  color: var(--jantar-muted);
+  color: inherit;
+  font-weight: 450;
 }
+.game-shell .location-pill {
+  display: flex;
+  align-items: center;
+  position: absolute;
+  top: calc(var(--hud-edge) + 56px);
+  left: var(--hud-edge);
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: var(--ui-meta);
+  pointer-events: none;
+}
+.game-shell .location-pill > span { color: var(--jantar-accent); }
 .game-shell .dock.world-dock {
-  gap: 4px;
-  padding: 6px;
-  background: var(--ui-surface);
-  border-color: rgba(var(--jantar-tint), .4);
-  border-radius: var(--ui-radius);
+  bottom: var(--hud-bottom);
+  width: max-content;
+  gap: 3px;
+  padding: 4px;
 }
 .game-shell .world-dock button {
-  width: 74px;
-  min-width: 74px;
-  height: 68px;
-  padding: 3px;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 4px;
-  color: var(--jantar-muted);
-  border-radius: var(--ui-radius);
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  padding: 0;
+  color: inherit;
 }
-.game-shell .world-dock button .dock-label {
-  font-size: var(--ui-control);
-  line-height: 1.2;
-  white-space: normal;
-  text-align: center;
-  overflow-wrap: anywhere;
-}
-.game-shell .world-dock button .dock-label kbd {
-  display: none;
+.game-shell .world-dock button:is(:hover, .active),
+.game-shell .hud-flashlight[aria-pressed="true"] {
+  color: var(--jantar-accent);
+  border-color: var(--jantar-accent);
 }
 .game-shell .world-dock button.active,
-.game-shell .world-dock button:hover {
-  color: var(--jantar-accent);
-}
-.game-shell .world-dock button.active {
-  border-color: var(--jantar-accent);
-  background: var(--ui-selected) !important;
+.game-shell .hud-flashlight[aria-pressed="true"] {
+  background: var(--jantar-recess) !important;
 }
 .game-shell .world-dock button.active::after { background: var(--jantar-accent); }
 .game-shell .world-dock button:focus-visible { outline-color: var(--jantar-accent); }
-.game-shell :is(.side-panel, .map-panel, .target-card) {
-  --ink: var(--jantar-ink);
-  --muted: var(--jantar-muted);
-  --paper: rgb(var(--jantar-panel));
-  --line: rgba(var(--jantar-tint), .36);
-  background: var(--paper);
-  color: var(--ink);
-  border-color: var(--line);
-  border-radius: var(--ui-panel-radius);
-}
-.game-shell :is(.side-panel, .map-panel, .target-card) .eyebrow {
-  color: var(--jantar-accent);
-}
-.game-shell .world-dock b {
-  font-size: var(--ui-meta);
-  background: var(--ui-surface);
-}
-.game-shell .dock-keyboard-help {
+.game-shell .world-dock b { font-size: var(--ui-meta); }
+.game-shell :is(.world-control-label, .world-dock button .dock-label, .dock-keyboard-help) {
   position: absolute;
-  left: 50%;
-  bottom: calc(100% + 48px);
-  transform: translateX(-50%);
-  width: max-content;
-  max-width: min(480px, calc(100vw - 24px));
-  margin: 0;
-  padding: 9px 12px;
-  border: 1px solid var(--ui-border);
-  border-radius: var(--ui-radius);
-  background: var(--ui-surface);
-  color: var(--jantar-muted);
-  font-size: var(--ui-meta);
-  line-height: 1.5;
-  opacity: 0;
-  pointer-events: none;
-}
-.game-shell .world-dock:has(button:focus-visible) .dock-keyboard-help {
-  opacity: 1;
-}
-.game-shell .controls.world-keybar {
-  display: flex;
-  max-width: none;
-  gap: 5px;
-  padding: 5px;
-  border: 1px solid var(--ui-border);
-  border-radius: var(--ui-radius);
-  background: var(--ui-surface);
-  font-size: var(--ui-meta);
-}
-.game-shell .world-keybar button {
-  min-width: 40px;
-  height: 40px;
-  position: relative;
-  font-size: var(--ui-control);
-}
-.game-shell .world-keybar .fps {
-  min-width: 60px;
-  margin-left: 0;
-  color: var(--jantar-ink);
-  font-size: var(--ui-meta);
-  text-align: center;
-}
-.game-shell .hud-flashlight {
-  right: 210px;
-  bottom: 23px;
-  height: 52px;
-  min-width: 62px;
-}
-.game-shell .hud-flashlight kbd {
-  font-size: var(--ui-meta);
-}
-.game-shell .world-control-label {
-  position: absolute;
-  right: 0;
   bottom: calc(100% + 12px);
+  width: max-content;
+  max-width: min(460px, calc(100vw - 24px));
+  margin: 0;
   padding: 7px 10px;
   border: 1px solid var(--jantar-control-line);
   border-radius: var(--ui-radius);
   background: var(--ui-surface);
   color: var(--jantar-ink);
   font-size: var(--ui-control);
-  white-space: nowrap;
+  line-height: 1.5;
+  text-shadow: none;
   opacity: 0;
   pointer-events: none;
 }
-.game-shell
-  .world-keybar
-  button:is(:hover, :focus-visible)
-  .world-control-label {
-  opacity: 1;
-}
-.game-shell .interaction {
+.game-shell .world-control-label,
+.game-shell .world-dock button:last-of-type .dock-label { right: 0; }
+.game-shell .world-dock button:first-of-type .dock-label { left: 0; }
+.game-shell .dock-label kbd { margin-left: 6px; }
+.game-shell .dock.world-dock .dock-keyboard-help {
+  left: 50%;
+  bottom: calc(100% + 54px);
+  transform: translateX(-50%);
   font-size: var(--ui-meta);
-  background: var(--ui-surface);
 }
+.game-shell .world-dock:has(button:focus-visible) .dock-keyboard-help,
+.game-shell .world-dock button:is(:hover, :focus-visible) .dock-label,
+.game-shell .world-keybar button:is(:hover, :focus-visible) .world-control-label { opacity: 1; }
+.game-shell .controls.world-keybar {
+  right: var(--hud-edge);
+  bottom: var(--hud-bottom);
+  display: flex;
+  max-width: none;
+  gap: 3px;
+  padding: 4px;
+  font-size: var(--ui-meta);
+}
+.game-shell .world-keybar button {
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  position: relative;
+  padding: 0;
+  background: transparent;
+  border-color: transparent;
+  font-size: var(--ui-control);
+}
+.game-shell .world-keybar button:hover { border-color: var(--jantar-control-line); }
+.game-shell :is(.world-keybar, .hud-flashlight) kbd {
+  background: transparent;
+  border: 0;
+  font-weight: 750;
+}
+.game-shell .world-keybar .fps {
+  min-width: 62px;
+  margin-left: 0;
+  padding-inline: 5px;
+  text-align: center;
+}
+.game-shell .hud-flashlight {
+  right: calc(var(--hud-edge) + 174px);
+  bottom: var(--hud-bottom);
+  height: 54px;
+  gap: 2px;
+}
+.game-shell[data-hud-details="essential"] .hud-flashlight { right: calc(var(--hud-edge) + 110px); }
+.game-shell[data-hud-details="essential"] .top-right > :not(.profile-button),
+.game-shell:not([data-driving="foot"]) .hud-flashlight { display: none; }
+.game-shell[data-driving] .interaction {
+  left: 50%;
+  width: max-content;
+  max-width: max(180px, min(440px, calc(100vw - 490px)));
+  bottom: var(--hud-above);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 3px 12px;
+  padding: 7px 11px;
+  font-size: var(--ui-meta);
+  font-weight: 650;
+  text-align: center;
+}
+.game-shell .drive-help { color: var(--jantar-accent); }
+.game-shell .minimap {
+  left: var(--hud-edge);
+  bottom: var(--hud-bottom);
+  width: clamp(166px, 13vw, 200px);
+}
+.game-shell[data-hud-map="hide"] .minimap { bottom: var(--hud-above); }
+.game-shell .minimap-frame {
+  background: var(--hud-glass);
+  border-color: var(--hud-line);
+  box-shadow: var(--hud-shadow);
+}
+.game-shell .minimap-frame .map-widget-mini,
+.game-shell .minimap-frame .map-widget-heading { background: transparent; }
+.game-shell .minimap-frame .map-widget-mini svg.map { height: clamp(98px, 16dvh, 142px); }
+.game-shell .minimap-frame > .minimap-attribution {
+  padding: 2px 6px;
+  color: var(--jantar-ink);
+  text-shadow: var(--hud-outline, 0 1px 3px #100b0b);
+}
+.game-shell .minimap .player-chat-idle {
+  width: min(296px, calc(100vw - 2 * var(--hud-edge)));
+  bottom: calc(100% + 8px);
+}
+.game-shell .player-chat-idle .player-chat-empty { display: none; }
+.game-shell .player-chat-idle .player-chat-log { max-height: min(160px, 21dvh); }
+.game-shell .player-chat-idle .player-chat-recipient { color: inherit; }
+.game-shell .player-chat-idle .player-chat-header { padding: 4px 8px; }
+.game-shell .player-chat-idle .player-chat-destination { padding-block: 4px; }
+.game-shell .player-chat-idle .player-chat-composer { padding: 4px 8px 8px; }
+.game-shell .player-chat-idle .player-chat-send input { background: rgba(0, 0, 0, .28); }
+.game-shell .player-chat-idle .player-chat-send input::placeholder { color: var(--jantar-ink); }
+
+/* The side panels remain solid, independent of in-world glass. */
+
 .game-shell .stat-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
@@ -204,116 +258,202 @@
   font-size: var(--ui-meta);
   line-height: 1.4;
 }
-@media (max-width: 1100px) {
-  .game-shell .world-dock button {
-    width: 44px;
-    min-width: 44px;
-    height: 44px;
-    padding: 0;
-  }
-  .game-shell .world-dock button .dock-label {
-    position: absolute;
-    bottom: calc(100% + 14px);
-    padding: 7px 10px;
-    border: 1px solid var(--jantar-control-line);
-    border-radius: var(--ui-radius);
-    background: var(--ui-surface);
-    color: var(--jantar-ink);
-    opacity: 0;
-    pointer-events: none;
-    width: max-content;
-    max-width: min(180px, calc(100vw - 24px));
-  }
-  .game-shell .world-dock button:first-of-type .dock-label {
-    left: 0;
-  }
-  .game-shell .world-dock button:last-of-type .dock-label {
-    right: 0;
-  }
-  .game-shell .world-dock button .dock-label kbd {
-    display: inline;
-    margin-left: 7px;
-    font-size: var(--ui-control);
-  }
-  .game-shell .world-dock button:is(:hover, :focus-visible) .dock-label {
-    opacity: 1;
-  }
-  .game-shell :is(.controls.world-keybar, .hud-flashlight) {
-    bottom: 90px;
-  }
+
+/* Driving instruments are pinned to the corner, never to the horizon. */
+.drive-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  pointer-events: none;
+}
+.game-shell .drive-hud {
+  --motion-color: var(--jantar-accent);
+  position: absolute;
+  right: var(--hud-edge);
+  bottom: var(--hud-above);
+  width: 208px;
+  padding: 10px 14px 12px;
+  z-index: 2;
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+}
+.game-shell .drive-hud[data-direction="reverse"] { --motion-color: #ffaf9f; }
+.game-shell .drive-hud[data-direction="stopped"] { --motion-color: var(--jantar-ink); }
+.drive-model {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--ui-meta);
+  font-weight: 650;
+  letter-spacing: .03em;
+}
+.drive-readout, .drive-energy, .drive-scale {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.drive-speed { display: flex; align-items: baseline; gap: 5px; }
+.drive-speed strong {
+  font-size: 2.75rem;
+  font-weight: 750;
+  letter-spacing: -.055em;
+  line-height: 1.12;
+}
+.drive-speed span, .drive-direction {
+  font-size: var(--ui-meta);
+  font-weight: 650;
+}
+.drive-direction {
+  display: grid;
+  justify-items: center;
+  color: var(--motion-color);
+  gap: 3px;
+}
+.drive-direction b {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--motion-color);
+  color: #271914;
+  font-size: var(--ui-control);
+  text-shadow: none;
+}
+.drive-scale {
+  flex-wrap: wrap;
+  margin-top: 6px;
+  row-gap: 4px;
+  font-size: var(--ui-meta);
+  font-weight: 550;
+}
+.drive-scale > div, .drive-charge {
+  position: relative;
+  width: 100%;
+  height: 5px;
+  background: #fff3e43b;
+  border-radius: 1px;
+  overflow: hidden;
+}
+.drive-scale > div::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(to right, transparent 0 calc(5% - 1px), #211917 0 5%);
+}
+.drive-scale i, .drive-charge i {
+  display: block;
+  height: 100%;
+  background: var(--motion-color);
+}
+.drive-jets {
+  --jet-color: #8ee3cd;
+  margin-top: 8px;
+  color: var(--jet-color);
+}
+.drive-jets[data-jets="empty"] { --jet-color: #ffaf9f; }
+.drive-jets[data-jets="coast"] { --jet-color: #c1dfff; }
+.drive-energy { gap: 5px; font-size: var(--ui-meta); font-weight: 650; }
+.drive-energy strong { margin-left: auto; white-space: nowrap; }
+.drive-charge { height: 3px; margin-top: 5px; }
+.drive-charge i { background: var(--jet-color); }
+.game-shell[data-driving="cockpit"] .drive-hud { width: 184px; padding: 8px 12px; }
+.drive-hud[data-cockpit="true"] .drive-jets { margin-top: 0; }
+.game-shell:has(.map-overlay, .journal-backdrop) > :is(.drive-hud, .location-pill) { visibility: hidden; }
+.game-shell:has(.side-panel) > :is(.drive-hud, .interaction) { visibility: hidden; }
+
+@media (max-width: 930px) {
+  .game-shell .minimap { width: 148px; bottom: var(--hud-above); }
+  .game-shell .controls.world-keybar, .game-shell .hud-flashlight { bottom: var(--hud-above); }
+  .game-shell .drive-hud { bottom: calc(var(--hud-above) + 60px); }
+  .game-shell .world-keybar .fps { display: none; }
+  .game-shell .hud-flashlight { right: calc(var(--hud-edge) + 110px); }
+  .game-shell[data-driving] .interaction { max-width: calc(100vw - 400px); }
+  .game-shell .drive-help { display: none; }
 }
 @media (max-width: 620px) {
-  /* Let the panel start below the actual header, including wrapped previews. */
   .game-shell {
+    --hud-edge: 10px;
     display: grid;
     grid-template-rows: max-content minmax(0, 1fr);
     gap: 8px;
-    padding: 12px 12px 76px;
+    padding: var(--hud-edge) var(--hud-edge) calc(var(--hud-bottom) + 64px);
   }
   .game-shell .game-top {
     position: relative;
     inset: auto;
     grid-row: 1;
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 34px;
-    gap: 8px;
-    align-items: start;
+    grid-template-columns: auto minmax(0, 1fr) 40px;
+    gap: 6px;
   }
   .game-shell .world-status {
-    grid-column: 1;
-    grid-row: 1;
-    padding: 6px 8px;
-    gap: 5px;
+    padding: 5px 8px;
+    gap: 4px;
+    justify-self: start;
   }
-  .game-shell .top-right {
-    display: contents;
-  }
-  .game-shell .top-right .profile-button {
-    grid-column: 2;
-    grid-row: 1;
-  }
+  .game-shell .top-right { display: contents; }
+  .game-shell .top-right .profile-button { grid-column: 3; grid-row: 1; }
   .game-shell .top-right .clock {
     grid-column: 1 / -1;
     grid-row: 2;
-    justify-self: start;
-    display: flex;
+    display: inline-flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: 4px 8px;
-    min-width: 0;
+    justify-self: start;
+    gap: 4px;
+    padding: 3px 8px;
     max-width: 100%;
-    padding: 4px 6px;
     white-space: normal;
+    font-size: var(--ui-meta);
   }
+  .game-shell .top-right > .muted, .game-shell .location-pill { display: none; }
   .game-shell .panel-container {
     position: relative;
     grid-row: 2;
     min-height: 0;
+    z-index: 5;
+    pointer-events: none;
   }
-  .game-shell .panel-container > .side-panel {
-    inset: 0;
-    width: auto;
-  }
-  .game-shell .world-keybar .fps {
-    display: none;
-  }
-  .game-shell .hud-flashlight {
-    right: 126px;
-  }
-}
-@media (max-width: 380px) {
-  .game-shell .dock.world-dock {
-    gap: 2px;
-    padding-inline: 4px;
-    width: calc(100% - 16px);
-    justify-content: space-between;
-  }
-  .game-shell .world-dock button {
-    width: auto;
-    flex: 1;
-    min-width: 0;
-  }
+  .game-shell .panel-container > .side-panel { inset: 0; width: auto; pointer-events: auto; }
+  .game-shell .dock.world-dock { max-width: calc(100% - 2 * var(--hud-edge)); }
+  .game-shell .world-dock button { min-width: 0; flex: 1 1 44px; }
   .game-shell .minimap {
-    width: 110px;
+    width: clamp(114px, 36vw, 150px);
+    bottom: calc(var(--hud-above) + 60px);
   }
+  .game-shell .minimap-frame .map-widget-mini svg.map { height: 84px; }
+  .game-shell[data-hud-map="hide"] .minimap { bottom: calc(var(--hud-above) + 60px); }
+  .game-shell[data-driving] .drive-hud { width: clamp(156px, 44vw, 188px); padding: 8px 10px; }
+  .game-shell[data-driving] .drive-speed strong { font-size: 1.95rem; }
+  .game-shell[data-driving] .drive-speed { display: grid; gap: 0; }
+  .game-shell .drive-model, .game-shell .drive-scale { display: none; }
+  .game-shell .drive-direction { justify-items: end; }
+  .game-shell[data-driving] .interaction {
+    max-width: calc(100vw - 136px);
+    left: var(--hud-edge);
+    bottom: calc(var(--hud-above) + 4px);
+    transform: none;
+    padding: 5px 8px;
+    line-height: 1.3;
+  }
+  .game-shell[data-driving="foot"] .interaction { max-width: calc(100vw - 204px); }
+}
+@media (max-height: 540px) {
+  .game-shell .top-right .clock, .game-shell .location-pill { display: none; }
+  .game-shell .drive-model, .game-shell .drive-scale { display: none; }
+  .game-shell .drive-speed strong { font-size: 1.95rem; }
+  .game-shell .minimap-frame .map-widget-mini svg.map { height: 75px; }
+}
+@media (max-height: 410px) {
+  /* The editor restores the full recipient selector as soon as the field is focused. */
+  .game-shell .player-chat-idle:has(.player-chat-empty) .player-chat-header { display: none; }
+  .game-shell .player-chat-idle .player-chat-log { max-height: 48px; }
+}
+@media (forced-colors: active) {
+  .game-shell .drive-direction b, .game-shell .drive-charge { border: 1px solid CanvasText; }
 }

@@ -79,6 +79,7 @@ export class SceneFrameMetrics {
         position: { x: position.x, y: position.y, z: position.z },
         forward: { x: this.forward.x, y: this.forward.y, z: this.forward.z },
         fov: this.camera.fov, minZ: this.camera.minZ, maxZ: this.camera.maxZ,
+        fogStart: this.scene.fogStart, fogEnd: this.scene.fogEnd,
         viewMatrix: Array.from(this.camera.getViewMatrix().m),
         projectionMatrix: Array.from(this.camera.getProjectionMatrix().m),
       },

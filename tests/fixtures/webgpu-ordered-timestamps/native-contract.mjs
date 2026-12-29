@@ -20,7 +20,10 @@ function fixture(whole = false) {
     _textureHelper: { setCommandEncoder: noop, destroyDeferredTextures: noop }, _bufferManager: { destroyDeferredBuffers: noop },
     _debugPushAfterStartOfEncoder: noop, _debugPopBeforeEndOfEncoder: noop, _debugPendingPop: noop,
     _cacheRenderPipeline: { endFrame: noop }, _cacheBindGroups: { endFrame: noop }, countersLastFrame: {}, _counters: {},
-    onEndFrameObservable: { notifyObservers: noop },
+    onEndFrameObservable: { notifyObservers: noop }, onBeginFrameObservable: { notifyObservers: noop },
+    beginFrame: WebGPUEngine.prototype.beginFrame, _measureFps: noop,
+    _submissionCount: 0, _notifySubmitted: noop,
+    _flushRenderPassCommands: ThinWebGPUEngine.prototype._flushRenderPassCommands,
     _endCurrentRenderPass: ThinWebGPUEngine.prototype._endCurrentRenderPass,
     _currentPassIsMainPass: ThinWebGPUEngine.prototype._currentPassIsMainPass,
     flushFramebuffer: WebGPUEngine.prototype.flushFramebuffer, endFrame: WebGPUEngine.prototype.endFrame,
@@ -30,7 +33,7 @@ function fixture(whole = false) {
   const query = engine._timestampQuery = new WebGPUTimestampQuery(engine, gpu.device, gpu.manager);
   const enable = Object.getOwnPropertyDescriptor(ThinWebGPUEngine.prototype, "enableGPUTimingMeasurements").set.bind(engine);
   enable(true);
-  query.startFrame(engine._uploadEncoder, engine.frameId);
+  engine.beginFrame();
   function draw(ns, target = null) {
     const descriptor = {};
     query.startPass(descriptor, engine._timestampIndex);
@@ -41,7 +44,7 @@ function fixture(whole = false) {
   }
   function compute(counter) {
     WebGPUEngine.prototype._computeDispatch.call(engine, { _pipelineContext: { computePipeline: {} } },
-      { getBindGroups: () => [] }, {}, 1, 1, 1, undefined, undefined, undefined, counter);
+      { bindGroupsToPass: noop }, {}, 1, 1, 1, undefined, undefined, undefined, counter);
   }
   return { gpu, query, engine, draw, compute, enable, snapshot: () => query.orderedSnapshot() };
 }
@@ -73,7 +76,7 @@ test("a native mid-frame flush and multiple render/compute passes preserve owner
   assert.deepEqual(gpu.computeTimed, [true, false], "untimed dispatch cannot inherit the shared compute descriptor");
   assert.equal(rtt.counter.current, 50); assert.equal(kernel.counter.current, 7000);
   assert.equal(engine.gpuTimeInFrameForMainPass.counter.current, 120);
-  draw(110); engine.endFrame(); await gpu.settle();
+  engine.beginFrame(); draw(110); engine.endFrame(); await gpu.settle();
   assert.deepEqual(project(snapshot()).slice(-2), [["main",72,0,3,110],["frame",72,null,3,110]]);
 });
 

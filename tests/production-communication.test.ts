@@ -92,12 +92,14 @@ test("one anonymous id links transport, player, and accepted client windows", t 
   log.playback(ws, 1501, summary);
   log.playerJoin(ws);
   log.playback(ws, 1501, { ...summary, rawChat: "never-log-this" });
+  const maxFramePhases = { beforeRenderMs: 4, renderMs: 485, afterRenderMs: 8, pipelineCacheMisses: 2 };
+  log.playback(ws, 1501, { ...summary, maxFramePhases: { ...maxFramePhases, rawChat: "never-log-this" } });
   log.playback(ws, 1499, summary);
   log.playback(ws, 1501, summary);
   advance(14_499);
   log.playback(ws, 1501, summary);
   advance(1);
-  log.playback(ws, 1501, summary);
+  log.playback(ws, 1501, { ...summary, maxFramePhases });
   log.received("input");
   log.received("networkProbe");
   log.input("accepted");
@@ -122,6 +124,7 @@ test("one anonymous id links transport, player, and accepted client windows", t 
   ]);
   for (const entry of entries.slice(1, -1)) assert.equal(entry.connection, 1);
   assert.deepEqual(entries[3].playback, summary);
+  assert.deepEqual(entries[4].playback, { ...summary, maxFramePhases });
   assert.equal(entries[3].tick, 1501);
   assert.equal(entries[5].code, 1006);
   const window = entries.at(-1);
@@ -147,7 +150,7 @@ test("one anonymous id links transport, player, and accepted client windows", t 
     callbacks: 1, steps: 8, gapMaxMs: 400, gapMaxTick: 1501, workMaxMs: 15,
     droppedMs: 250, clockDrops: 1, lastClockDropTick: 1501,
   });
-  assert.equal(window.omitted.invalidPlayback, 2);
+  assert.equal(window.omitted.invalidPlayback, 3);
   assert.equal(window.omitted.playback, 1);
   assert.equal(window.service.accountStorageErrors, 1);
   assert.doesNotMatch(lines.join(""), /never-log-this/);

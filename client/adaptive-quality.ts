@@ -59,6 +59,7 @@ export type AdaptiveQualityOptions = {
   initialQuality?: RenderQuality;
   /** Optional independent refresh measurement. Do not infer it from slow gameplay. */
   presentationHz?: number | null;
+  maxRenderFps?: number;
   /** Maximum reduction: default 2 means at least 50% of CSS width and height. */
   maxHardwareScaling?: number;
 };
@@ -98,6 +99,7 @@ export class AdaptiveQualityController {
   private quality: RenderQuality;
   private scaling = 1;
   private presentationHz: number | null;
+  private readonly maxRenderFps: number;
   private readonly scales: readonly number[];
   private reason: AdaptiveQualityReason;
   private revision = 0;
@@ -123,6 +125,7 @@ export class AdaptiveQualityController {
   private upgradeProbe?: { at: number; quality: RenderQuality; scaling: number };
 
   constructor(options: AdaptiveQualityOptions = {}) {
+    this.maxRenderFps = finitePositive(options.maxRenderFps) ? options.maxRenderFps : Infinity;
     this.preferencesValue = options.preferences ? parseRenderPreferences(options.preferences) : createRenderPreferences(options.mode, options.targetFps);
     this.mode = this.preferencesValue.mode;
     this.targetFps = this.preferencesValue.targetFps;
@@ -150,7 +153,7 @@ export class AdaptiveQualityController {
       mode: this.mode,
       quality: this.quality,
       targetFps: this.targetFps,
-      effectiveTargetFps: Math.min(this.targetFps, this.presentationHz ?? Infinity),
+      effectiveTargetFps: Math.min(this.targetFps, this.presentationHz ?? Infinity, this.maxRenderFps),
       presentationHz: this.presentationHz,
       hardwareScaling: this.scaling,
       renderScale: 1 / this.scaling,
@@ -289,8 +292,14 @@ export class AdaptiveQualityController {
     const sorted = this.samples.slice(0, this.sampleCount).sort();
     const percentile = (p: number) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))];
     const frameBudget = 1000 / this.snapshot.effectiveTargetFps;
+    // At 144 Hz a 100 FPS ceiling intentionally alternates one and two
+    // refreshes. Judge the tail against that cadence but keep the average
+    // and the CPU/GPU work budget tied to the requested rate.
+    const cadenceBudget = this.presentationHz && this.presentationHz > this.maxRenderFps
+      ? Math.max(frameBudget, 1000 * Math.ceil(this.presentationHz / this.maxRenderFps) / this.presentationHz)
+      : frameBudget;
     let slowFrames = 0;
-    for (const value of sorted) if (value > frameBudget * 1.25) slowFrames++;
+    for (const value of sorted) if (value > cadenceBudget * 1.25) slowFrames++;
     this.statistics = Object.freeze({
       durationMs,
       samples: this.intervalCount,
@@ -307,10 +316,10 @@ export class AdaptiveQualityController {
 
     const stats = this.statistics;
     const slow = stats.averageFps < this.snapshot.effectiveTargetFps * 0.89 ||
-      (stats.p95FrameMs > frameBudget * 1.3 && stats.slowFrameFraction > 0.1);
+      (stats.p95FrameMs > cadenceBudget * 1.3 && stats.slowFrameFraction > 0.1);
     const severe = stats.averageFps < this.snapshot.effectiveTargetFps * 0.65;
     const healthy = stats.averageFps >= this.snapshot.effectiveTargetFps * 0.96 &&
-      stats.p95FrameMs < frameBudget * 1.12 && stats.slowFrameFraction < 0.03;
+      stats.p95FrameMs < cadenceBudget * 1.12 && stats.slowFrameFraction < 0.03;
     this.slowDuration = slow ? this.slowDuration + durationMs : 0;
     this.goodDuration = healthy ? this.goodDuration + durationMs : 0;
     const changeReady = nowMs - this.lastChange >= MINIMUM_CHANGE_INTERVAL_MS;

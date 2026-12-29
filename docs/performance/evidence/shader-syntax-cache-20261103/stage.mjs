@@ -7,9 +7,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 export const root = resolve(fileURLToPath(new URL('../../../..', import.meta.url)));
 export const cacheRoot = join(root, '.cache/shader-syntax-cache-20261103');
 export const hash = value => createHash('sha256').update(value).digest('hex');
-export const patchPath = join(root, 'patches/@babylonjs__core@9.30.0.patch');
-const prefixBytes = 30176, prefixHash = '965f9774f8fd436bcd699d6f54c0a1b64a318f554bb261a85aa9189828f55c49';
-const preimages = { js: '44287130f5bfd1b25918e7f1e747cd0094a3f9dd279167cd1761011d46f36bc7',
+export const patchPath = join(root, 'patches/@babylonjs__core@9.40.0.patch');
+// Pin both complete processor sections. Other 9.40 hunks are independent.
+const prefixHash = '3527be4555500828d939be6e48ce8a79c34eb9b7f88dae2c5acfe8c6447d57ad';
+const preimages = { js: '71b6283eec85707c5327363ae4454ae5c0875a9ef5dbda2402d59dd25512d184',
   'd.ts': 'a1f64b114622999838d1071f9d21b98e9167dbd0881ce1b66be542e57e6095cc' };
 export function ownedPath(path) {
   const full = resolve(path);
@@ -50,7 +51,9 @@ export function applySection(source, section, reverse = false) {
 }
 export async function sources() {
   const patch = await readFile(patchPath);
-  assert.equal(hash(patch.subarray(0, prefixBytes)), prefixHash, 'all existing patch bytes preserved');
+  const prefixBytes = patch.indexOf('diff --git a/Engines/WebGPU/');
+  assert.ok(prefixBytes > 0);
+  assert.equal(hash(patch.subarray(0, prefixBytes)), prefixHash, 'both 9.40 processor patch sections preserved');
   const sections = patch.toString('utf8').split(/(?=^diff --git )/m), files = {};
   for (const ext of ['js', 'd.ts']) {
     const name = 'Engines/Processors/shaderProcessor.' + ext;

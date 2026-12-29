@@ -1,11 +1,16 @@
+import { createCadPlacementCheck } from "./transform-updates";
 import { LoadAssetContainerAsync } from "@babylonjs/core/Loading/sceneLoader";
 import type { AssetContainer } from "@babylonjs/core/assetContainer";
 import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
+import type { AbstractMesh } from "@babylonjs/core/Meshes/abstractMesh";
 import type { Scene } from "@babylonjs/core/scene";
 import type { CadDoorDefinition, CadDoorState } from "../shared/cad-doors";
 import { createCadDoorRenderer } from "./cad-doors";
 import { createCadGeometryBudget } from "./cad-geometry-budget";
 import { installCadFacingRanges } from "./cad-facing-ranges";
+import { installInsideLevels } from "./inside-levels";
+import { CadDoorDispatch, createDormRenderer, isDormCopy, type DormSource } from "./dorm-renderer";
+import { framePriority } from "./frame-priority";
 import "@babylonjs/loaders/glTF";
 import type { CadPlacement, CadBuildingSite, CadPoint3 } from "../shared/cad-building-geometry";
 import { cadEntryZones, cadDoorVisibilityGroup, configureCadWindowGlass, createCadInteriorVisibility } from "./cad-interior-visibility";
@@ -24,6 +29,7 @@ import {
 
 export type CadBuildingAsset = {
   id: string;
+  block?: number;
   identity: WorldAssetIdentity;
   url: string;
   glbSha256: string;
@@ -64,11 +70,20 @@ export function parseCadExteriorLods(json?: string | typeof exteriorPins): CadEx
 
 export const defaultCadExteriorLods = parseCadExteriorLods(exteriorPins);
 
+function localCadOption(name: string, location?: Pick<Location, "hostname" | "search">) {
+  if (!location || !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) return false;
+  const values = new URLSearchParams(location.search).getAll(name);
+  return values.length === 1 && values[0] === "1";
+}
+
 /** Near-plane ordering costs CPU time. Keep it a local comparison until
  * the recorded views also demonstrate a consistent frame-time benefit. */
 export function cadNearPlanesRequested(location?: Pick<Location, "hostname" | "search">) {
-  if (!location || !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) return false;
-  return new URLSearchParams(location.search).getAll("cadNearPlanes").join(",") === "1";
+  return localCadOption("cadNearPlanes", location);
+}
+
+export function nativeDormBoundsRequested(location?: Pick<Location, "hostname" | "search">) {
+  return localCadOption("b6Bounds", location);
 }
 
 async function loadPinnedRender(scene: Scene, url: string, pin: { bytes: number; sha256: string }, signal?: AbortSignal,
@@ -107,6 +122,7 @@ function createCadExteriorSelection(
   minimumDistanceMetres: number,
 ) {
   const originalMatrix = root.computeWorldMatrix(true).clone();
+  const atOrigin = createCadPlacementCheck(root, originalMatrix, localCadOption("steadyRoots", globalThis.location));
   let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity;
   for (const mesh of original) {
     const { minimumWorld, maximumWorld } = mesh.getBoundingInfo().boundingBox;
@@ -124,7 +140,7 @@ function createCadExteriorSelection(
     const z = Math.max(minZ - camera.z, camera.z - maxZ, 0);
     const distance = x * x + z * z;
     const far = distance >= (usingProxy ? leaveDistance : enterDistance) &&
-      root.computeWorldMatrix(true).equals(originalMatrix);
+      atOrigin();
     if (far === usingProxy) return;
     // Hidden preparation draws compile the chosen model through the existing
     // startup gates. A live transition must wait for the candidate materials.
@@ -172,7 +188,12 @@ export async function loadCadBuildings(
   const containers: AssetContainer[] = [];
   const pivots: TransformNode[] = [];
   const doors: ReturnType<typeof createCadDoorRenderer>[] = [];
+  const dispatch = new CadDoorDispatch();
+  const copies = assets.filter(isDormCopy);
+  let template: DormSource | undefined;
+  let dorms: ReturnType<typeof createDormRenderer> | undefined;
   const interiors: ReturnType<typeof createCadInteriorVisibility>[] = [];
+  let insideLevels: ReturnType<typeof installInsideLevels>;
   const exteriorSelections: ReturnType<typeof createCadExteriorSelection>[] = [];
   const facingRanges: NonNullable<ReturnType<typeof installCadFacingRanges>>[] = [];
   const nearFacing = options.nearFacingRanges ??
@@ -186,6 +207,11 @@ export async function loadCadBuildings(
     disposed = true;
     options.signal?.removeEventListener("abort", dispose);
     scene.onDisposeObservable.remove(sceneObserver);
+    dispatch.clear();
+    dorms?.dispose();
+    dorms = undefined;
+    template = undefined;
+    insideLevels?.dispose();
     for (const ranges of facingRanges) ranges.dispose();
     facingRanges.length = 0;
     for (const ranges of packedRanges) ranges.dispose();
@@ -253,6 +279,9 @@ export async function loadCadBuildings(
   try {
     assertActive();
     for (const asset of assets) {
+      if (isDormCopy(asset)) continue;
+      const copying = asset.id === "b06" && copies.length > 0;
+      let shell: readonly AbstractMesh[] | undefined;
       const released = asset.id === "b06" && asset.glbSha256 === geometryRelease.b06.sourceSha256
         ? geometryRelease.b06 : undefined;
       const repair = surfaceRepair[asset.id as keyof typeof surfaceRepair];
@@ -260,7 +289,7 @@ export async function loadCadBuildings(
       // original CAD identity so it can replace that model directly.
       const original = repair?.nativeSha256 === asset.glbSha256 ? repair : released;
       // The compact branch owns independent index prefixes for each floor.
-      const compact = options.compactCad && asset.site && asset.model?.floors && repair?.sha256 === original?.sha256;
+      const compact = (options.compactCad || copying) && asset.site && asset.model?.floors && repair?.sha256 === original?.sha256;
       const packed = !compact && !options.loadContainer && asset.id === "b06" &&
         original?.sha256 === sharedGeometry.b06.sourceSha256 && canLoadPackedCad(scene)
         ? sharedGeometry.b06 : undefined;
@@ -277,7 +306,7 @@ export async function loadCadBuildings(
       const geometry = inspectCadContainer(container, asset);
       const { meshes } = geometry;
       const { pivot, root } = addContainer(container, asset, render?.sha256 ?? asset.glbSha256, geometry);
-      const pin = options.exteriorLods?.get(asset.id);
+      const pin = options.exteriorLods?.get(asset.id) ?? (copying ? defaultCadExteriorLods.get(asset.id) : undefined);
       if (pin) {
         const url = `/cad-budget/v1/${asset.id}.glb?v=${pin.sha256}`;
         let proxy: AssetContainer | undefined;
@@ -300,6 +329,7 @@ export async function loadCadBuildings(
         if (proxy && proxyGeometry) {
           containers.push(proxy);
           const distant = addContainer(proxy, asset, pin.sha256, proxyGeometry, true);
+          if (copying) shell = proxyGeometry.meshes;
           if (pin.sha256 === defaultCadExteriorLods.get(asset.id)?.sha256) {
             const ranges = installCadFacingRanges(scene, distant.pivot, proxyGeometry.meshes);
             if (ranges) facingRanges.push(ranges);
@@ -317,36 +347,59 @@ export async function loadCadBuildings(
           asset.site ? door => cadDoorVisibilityGroup(zones, door) : undefined);
         doors.push(renderer);
       }
+      let interior: ReturnType<typeof createCadInteriorVisibility> | undefined;
       if (asset.site) {
         const budget = compact && original && asset.model?.floors
           ? createCadGeometryBudget(asset.site, original.sha256, meshes, asset.model.floors)
           : undefined;
-        interiors.push(createCadInteriorVisibility(
+        interior = createCadInteriorVisibility(
           pivot, meshes, asset.site, asset.placement, zones, renderer?.meshes ?? [], options.partitionB6Interior, budget,
-        ));
+        );
+        interiors.push(interior);
+        if (copying && budget && renderer)
+          template = {asset,meshes,exterior:shell,budget,interior,doors:renderer};
+        if (budget && !nearFacing && asset.id === "b06" && asset.model?.floors && framePriority(scene))
+          insideLevels = installInsideLevels(pivot, meshes, asset.model.floors);
         if (nearFacing && budget && pin && pin.sha256 === defaultCadExteriorLods.get(asset.id)?.sha256) {
           const ranges = installCadFacingRanges(scene, pivot, meshes, budget);
           if (ranges) facingRanges.push(ranges);
         }
       }
+      if (renderer) dispatch.register(definitions,changes=>{
+        renderer.setStates(changes);
+        interior?.setDoorStates(changes);
+      });
       if (packed) packedRanges.push(registerPackedCadSources(scene, meshes));
       assertActive();
       stats.buildings++;
       stats.meshes += meshes.length;
       stats.materials += container.materials.length;
     }
+    if (copies.length) {
+      if (!template) throw new Error("Pro kopie kolejí chybí úplná zdrojová B6.");
+      const refine = !nearFacing && !options.loadContainer && options.partitionB6Interior === true &&
+        framePriority(scene) && nativeDormBoundsRequested(globalThis.location);
+      dorms = createDormRenderer(scene,template,copies,dispatch,refine);
+      stats.buildings += copies.length;
+      stats.meshes += dorms.meshes;
+      assertActive();
+    }
     return {
-      stats, dispose, visibility: interiors.map(interior => interior.stats),
+      stats, dispose, visibility: [...interiors.map(interior => interior.stats), ...(dorms?.visibility ?? [])],
       updateVisibility(camera, preparing = false) {
         for (const ranges of facingRanges) ranges.restoreInterrupted();
-        for (const interior of interiors) interior.update(camera);
+        for (const interior of interiors) {
+          const space = interior.update(camera);
+          if (insideLevels && (space || insideLevels.attached) && interior.stats.buildingId === "b06")
+            insideLevels.update(camera, space, preparing);
+        }
         for (const selectExterior of exteriorSelections) selectExterior(camera, preparing);
+        dorms?.update(camera, preparing);
       },
       setDoorStates(states) {
         if (disposed) return;
         for (const ranges of facingRanges) ranges.restoreInterrupted();
-        for (const renderer of doors) renderer.setStates(states);
-        for (const interior of interiors) interior.setDoorStates(states);
+        dispatch.apply(states);
       },
     };
   } catch (error) {

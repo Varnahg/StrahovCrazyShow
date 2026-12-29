@@ -23,7 +23,7 @@ function wrappersFrom(value: unknown, result: Set<DrawWrapper>, label: "main" | 
   // These arrays are sparse render-pass tables. Observe existing entries only;
   // a high historic pass id must not allocate/scan all missing aliases.
   for (const key of Object.keys(value)) {
-    // Babylon 9.30 ObjectRenderer first releases its empty pass list. That calls
+    // Babylon 9.40 ObjectRenderer first releases its empty pass list. That calls
     // SubMesh._removeDrawWrapper(undefined), leaving this exact main-table
     // tombstone. It owns no context; preserve it without admitting named aliases.
     if (label === "main" && key === "undefined") {
@@ -35,8 +35,10 @@ function wrappersFrom(value: unknown, result: Set<DrawWrapper>, label: "main" | 
       while (escaped.length > 80) { preview = preview.slice(0, -1); escaped = JSON.stringify(preview); }
       throw new Error(`Unsupported pinned tree draw-cache ${label} pass key ${escaped}`);
     }
-    const wrapper = data(value, key);
-    if (wrapper == null) continue;
+    const pass = data(value, key);
+    if (pass == null) continue;
+    if (label === "shadow" && (typeof pass !== "object" || Object.getPrototypeOf(pass) !== Object.prototype)) throw unsupported();
+    const wrapper = label === "shadow" ? data(pass as object, "drawWrapper") : pass;
     if (!(wrapper instanceof DrawWrapper)) throw unsupported();
     result.add(wrapper);
   }
@@ -60,7 +62,7 @@ function invalidateCommands(mesh: Mesh, subMesh: SubMesh, nextIndexStart: number
   const scene = mesh.getScene(), engine = scene.getEngine();
   if (!engine.isWebGPU || engine.compatibilityMode !== false) return;
   if (mesh.isDisposed() || scene.isDisposed || engine.isDisposed) return;
-  if (AbstractEngine.Version !== "9.30.0" || engine.snapshotRendering !== false ||
+  if (AbstractEngine.Version !== "9.40.0" || engine.snapshotRendering !== false ||
       subMesh.getMesh() !== mesh || subMesh.getRenderingMesh() !== mesh || !mesh.subMeshes.includes(subMesh) ||
       !Number.isSafeInteger(nextIndexStart) || !Number.isSafeInteger(nextIndexCount) || nextIndexStart < 0 || nextIndexCount < 0 ||
       nextIndexStart + nextIndexCount > mesh.getTotalIndices()) throw unsupported();
@@ -97,22 +99,10 @@ function invalidateCommands(mesh: Mesh, subMesh: SubMesh, nextIndexStart: number
     const owners = nativeMap(data(table, "mm")), entries = owners.get(subMesh);
     const disposed = data(shadow, "_depthDisposed");
     if (typeof disposed !== "boolean" || disposed && entries !== undefined) throw unsupported();
-    if (entries !== undefined) for (const value of nativeMap(entries).values()) {
-      if (!value || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) throw unsupported();
-      const main = data(value, "mainDrawWrapper");
-      if (!(main instanceof DrawWrapper)) throw unsupported();
-      wrappers.add(main);
-      wrappersFrom(data(value, "drawWrapper"), wrappers, "shadow");
-    }
+    // Each generator now owns a sparse array of per-pass records (Babylon 9.40).
+    if (entries !== undefined) for (const passes of nativeMap(entries).values()) wrappersFrom(passes, wrappers, "shadow");
     if (replaceGeometry) for (const [other, records] of owners) {
-      if (other === subMesh) continue;
-      for (const record of nativeMap(records).values()) {
-        if (!record || typeof record !== "object") throw unsupported();
-        const main = data(record, "mainDrawWrapper");
-        if (!(main instanceof DrawWrapper)) throw unsupported();
-        foreignDepth.add(main);
-        wrappersFrom(data(record, "drawWrapper"), foreignDepth, "shadow");
-      }
+      if (other !== subMesh) for (const passes of nativeMap(records).values()) wrappersFrom(passes, foreignDepth, "shadow");
     }
   }
   const override = optionalData(subMesh, "_mainDrawWrapperOverride");
@@ -136,6 +126,13 @@ function invalidateCommands(mesh: Mesh, subMesh: SubMesh, nextIndexStart: number
       if (!indirect || typeof indirect !== "object" || !Number.isSafeInteger(count) || (count as number) < -1 ||
           !(values instanceof Uint32Array) || values.length !== 5) throw unsupported();
     }
+    // Validate every slot before clearing any owner's cached pipeline or range.
+    for (const name of ["_fastBundlePipeline", "_fastBundleWithoutColorWrite",
+      "_fastBundleWithoutColorWritePipeline", "_previousFastBundle", "_previousFastBundlePipeline",
+      "_previousFastBundleWithoutColorWrite", "_previousFastBundleWithoutColorWritePipeline", "_fastBundleDraw"]) {
+      data(context, name, true);
+    }
+    if (data(context, "_externalIndirectDrawBuffer") != null) throw unsupported();
     contexts.add(context);
   }
   if (replaceGeometry) {
@@ -154,7 +151,7 @@ function invalidateCommands(mesh: Mesh, subMesh: SubMesh, nextIndexStart: number
   // All owners/fields are validated before either mutation. Native draw owns
   // rebuilding and refreshing indirect GPU data with its actual instance count.
   for (const context of contexts) {
-    context.fastBundle = undefined;
+    WebGPUDrawContext.prototype._invalidateFastBundles.call(context);
     if (context.indirectDrawBuffer) (context as unknown as { _currentInstanceCount: number })._currentInstanceCount = -1;
   }
 }

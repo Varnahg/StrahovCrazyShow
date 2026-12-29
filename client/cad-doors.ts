@@ -56,9 +56,16 @@ type Range = { id: string; start: number; count: number };
 type Batch = {
   mesh: Mesh;
   attributes: Attributes;
-  closed: Attributes;
-  ranges: Range[];
+  closed: ReadonlyMap<string, Attribute>;
+  ranges: readonly Range[];
 };
+type Doors = ReadonlyMap<string, ReturnType<typeof placeCadDoorDefinition>>;
+const doorTemplates = new WeakMap<CadDoorRenderer, {
+  scene: Scene;
+  doors: Doors;
+  batches: Batch[];
+  exteriorOnly: boolean;
+}>();
 const dynamicKinds = new Set([
   VertexBuffer.PositionKind,
   VertexBuffer.NormalKind,
@@ -82,18 +89,30 @@ function fail(message: string): never {
   throw new Error("CAD door renderer: " + message);
 }
 
+// Door batches own moving vertex ranges. They must not be registered as
+// static geometry. Test their existing two-pose bounds only in local QA.
+function useDoorBounds(scene: Scene) {
+  const url = globalThis.location;
+  if (!url || !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ||
+      !scene.getEngine().isWebGPU || scene.activeCamera?.name !== "follow") return false;
+  const option = new URLSearchParams(url.search).getAll("doorBounds");
+  return option.length === 1 && option[0] === "1";
+}
+
 function renderPolicy(mesh: Mesh) {
   return {
-    receiveShadows: mesh.receiveShadows,
-    isVisible: mesh.isVisible,
-    visibility: mesh.visibility,
-    layerMask: mesh.layerMask,
-    renderingGroupId: mesh.renderingGroupId,
-    alphaIndex: mesh.alphaIndex,
-    sideOrientation: mesh.sideOrientation,
-    useVertexColors: mesh.useVertexColors,
-    hasVertexAlpha: mesh.hasVertexAlpha,
-    applyFog: mesh.applyFog,
+    appearance: {
+      receiveShadows: mesh.receiveShadows,
+      isVisible: mesh.isVisible,
+      visibility: mesh.visibility,
+      layerMask: mesh.layerMask,
+      renderingGroupId: mesh.renderingGroupId,
+      alphaIndex: mesh.alphaIndex,
+      sideOrientation: mesh.sideOrientation,
+      useVertexColors: mesh.useVertexColors,
+      hasVertexAlpha: mesh.hasVertexAlpha,
+      applyFog: mesh.applyFog,
+    },
     shadowCaster: mesh.metadata?.shadowCaster ?? true,
     cadBuilding: mesh.metadata?.cadBuilding,
     assetKey: mesh.metadata?.assetKey,
@@ -373,10 +392,10 @@ function sourceGroups(
 }
 
 function makeBatch(
-  scene: Scene,
   pivot: TransformNode,
   group: Group,
   index: number,
+  refine: boolean,
 ): Batch {
   // Contiguous ranges per door let one state upload only that door's data.
   const pieces = [...group.pieces].sort((a, b) =>
@@ -421,58 +440,56 @@ function makeBatch(
     }
     offset += count;
   }
-  const mesh = new Mesh("cad-door-batch:" + group.floor + ":" + index, scene);
+  for (const [kind, { size, data }] of attributes)
+    if (dynamicKinds.has(kind)) closed.set(kind, { size, data: data.slice() });
+  return uploadBatch(pivot, {
+    name: "cad-door-batch:" + group.floor + ":" + index,
+    material: group.material,
+    policy: group.policy,
+    metadata: group.source.metadata,
+    sourcePartIds: [...new Set(pieces.map((piece) => piece.part))],
+    floor: group.floor,
+    visibilityGroup: group.visibilityGroup,
+    minimum, maximum, indices, attributes, closed, ranges, refine,
+  });
+}
+
+type BatchData = Omit<Batch, "mesh"> & Pick<Group, "material" | "policy" | "floor" | "visibilityGroup"> & {
+  name: string;
+  metadata: Mesh["metadata"];
+  sourcePartIds: string[];
+  indices: NonNullable<ReturnType<Mesh["getIndices"]>>;
+  minimum: Vector3;
+  maximum: Vector3;
+  refine: boolean;
+};
+
+function uploadBatch(pivot: TransformNode, group: BatchData): Batch {
+  const { attributes, closed, ranges } = group;
+  const mesh = new Mesh(group.name, pivot.getScene());
   try {
     mesh.parent = pivot;
     mesh.material = group.material;
     mesh.isPickable = false;
-    const {
-      receiveShadows,
-      isVisible,
-      visibility,
-      layerMask,
-      renderingGroupId,
-      alphaIndex,
-      sideOrientation,
-      useVertexColors,
-      hasVertexAlpha,
-      applyFog,
-    } = group.policy;
-    Object.assign(mesh, {
-      receiveShadows,
-      isVisible,
-      visibility,
-      layerMask,
-      renderingGroupId,
-      alphaIndex,
-      sideOrientation,
-      useVertexColors,
-      hasVertexAlpha,
-      applyFog,
-    });
+    Object.assign(mesh, group.policy.appearance);
     const extras = {
-      ...group.source.metadata?.gltf?.extras,
+      ...group.metadata?.gltf?.extras,
       role: "door-batch",
       floorId: group.floor,
     };
     delete extras.doorId;
     mesh.metadata = {
-      ...group.source.metadata,
-      gltf: { ...group.source.metadata?.gltf, extras },
+      ...group.metadata,
+      gltf: { ...group.metadata?.gltf, extras },
       shadowCaster: group.policy.shadowCaster,
       cadDoorBatch: true,
       cadVisibilityGroup: group.visibilityGroup,
       floorId: group.floor,
       cadDoorIds: ranges.map((range) => range.id),
-      cadDoorSourcePartIds: [...new Set(pieces.map((piece) => piece.part))],
+      cadDoorSourcePartIds: group.sourcePartIds,
       cadDoorRanges: ranges.map((range) => ({ ...range })),
     };
     for (const [kind, attribute] of attributes) {
-      if (dynamicKinds.has(kind))
-        closed.set(kind, {
-          size: attribute.size,
-          data: attribute.data.slice(),
-        });
       mesh.setVerticesData(
         kind,
         attribute.data,
@@ -480,8 +497,17 @@ function makeBatch(
         attribute.size,
       );
     }
-    mesh.setIndices(indices);
+    mesh.setIndices(group.indices);
     // Discrete closed/open bounds are fixed; no per-update batch scan or stale closed culling.
+    const { minimum, maximum } = group;
+    if (group.refine) {
+      // The transform above is evaluated in doubles, but open positions
+      // are written to Float32. Keep both extrema, even at a clip plane.
+      // Both vectors belong to this batch, also when cloning a template.
+      minimum.minimizeInPlaceFromFloats(Math.fround(minimum.x), Math.fround(minimum.y), Math.fround(minimum.z));
+      maximum.maximizeInPlaceFromFloats(Math.fround(maximum.x), Math.fround(maximum.y), Math.fround(maximum.z));
+      mesh.cullingStrategy = Mesh.CULLINGSTRATEGY_STANDARD;
+    }
     mesh.setBoundingInfo(new BoundingInfo(minimum, maximum));
     mesh.computeWorldMatrix(true);
     return { mesh, attributes, closed, ranges };
@@ -515,9 +541,10 @@ export function createCadDoorRenderer(
       visibilityGroup,
     ),
     batches: Batch[] = [];
+  const refine = useDoorBounds(scene);
   try {
     for (const [index, group] of groups.entries())
-      batches.push(makeBatch(scene, pivot, group, index));
+      batches.push(makeBatch(pivot, group, index, refine));
   } catch (error) {
     for (const batch of batches) batch.mesh.dispose(false, false);
     throw error;
@@ -526,19 +553,81 @@ export function createCadDoorRenderer(
     [...sources].map((mesh) => [mesh, mesh.isEnabled(false)]),
   );
   for (const mesh of sources) mesh.setEnabled(false);
-  const state = new Map([...doors.keys()].map((id) => [id, false]));
-  const locations = new Map<string, { batch: Batch; range: Range }[]>();
+  return controlBatches(scene, doors, batches, enabled, false);
+}
+
+/** Reuse the closed CAD geometry in local coordinates. The original container
+ * owns the materials. Each pivot owns its own buffers and starts closed, even
+ * when the original floor is hidden or one of its doors is already open. */
+export function createCadDoorReplica(
+  source: CadDoorRenderer,
+  pivot: TransformNode,
+  exteriorOnly = false,
+): CadDoorRenderer {
+  const template = doorTemplates.get(source);
+  if (!template || (template.exteriorOnly && !exteriorOnly))
+    fail("missing, incomplete or disposed door template");
+  const { scene, doors } = template;
+  if (pivot.getScene() !== scene || pivot.isDisposed() || !scene.useRightHandedSystem)
+    fail("right-handed live CAD pivot required in the source scene");
+  const batches: Batch[] = [];
+  const refine = useDoorBounds(scene);
+  try {
+    for (const { mesh, attributes, closed, ranges } of template.batches) {
+      if (mesh.isDisposed()) fail("disposed door batch " + mesh.name);
+      const { cadVisibilityGroup, floorId, cadDoorSourcePartIds } = mesh.metadata;
+      if (exteriorOnly && cadVisibilityGroup !== "exterior") continue;
+      const indices = mesh.getIndices(false, true);
+      if (!mesh.material || !indices?.length)
+        fail("unavailable door batch " + mesh.name);
+      const copy: Attributes = new Map();
+      for (const [kind, attribute] of attributes) {
+        const { size, data } = closed.get(kind) ?? attribute;
+        copy.set(kind, { size, data: data.slice() });
+      }
+      const { minimum, maximum } = mesh.getBoundingInfo().boundingBox;
+      batches.push(uploadBatch(pivot, {
+        name: mesh.name,
+        material: mesh.material,
+        policy: renderPolicy(mesh),
+        metadata: mesh.metadata,
+        sourcePartIds: [...cadDoorSourcePartIds],
+        floor: floorId,
+        visibilityGroup: cadVisibilityGroup,
+        minimum: minimum.clone(),
+        maximum: maximum.clone(),
+        indices, attributes: copy, closed, ranges, refine,
+      }));
+    }
+    return controlBatches(scene, doors, batches, new Map(), exteriorOnly);
+  } catch (error) {
+    for (const batch of batches) batch.mesh.dispose(false, false);
+    throw error;
+  }
+}
+
+function controlBatches(
+  scene: Scene,
+  doors: Doors,
+  batches: Batch[],
+  enabled: Map<Mesh, boolean>,
+  exteriorOnly: boolean,
+): CadDoorRenderer {
+  const locations = new Map<string, {
+    open: boolean | undefined;
+    targets: { batch: Batch; range: Range }[];
+  }>();
   for (const batch of batches)
     for (const range of batch.ranges) {
-      let list = locations.get(range.id);
-      if (!list) locations.set(range.id, (list = []));
-      list.push({ batch, range });
+      let location = locations.get(range.id);
+      if (!location) locations.set(range.id, (location = { open: false, targets: [] }));
+      location.targets.push({ batch, range });
     }
   const stats = {
-    doors: doors.size,
-    sourceMeshes: sources.size,
+    doors: locations.size,
+    sourceMeshes: enabled.size,
     batches: batches.length,
-    materials: new Set(groups.map((group) => group.material)).size,
+    materials: new Set(batches.map(({ mesh }) => mesh.material)).size,
     vertices: batches.reduce(
       (n, batch) => n + batch.mesh.getTotalVertices(),
       0,
@@ -552,32 +641,30 @@ export function createCadDoorRenderer(
     verticesUpdated: 0,
     bytesUploaded: 0,
   };
-  let disposed = false;
   const dispose = () => {
-    if (disposed) return;
-    disposed = true;
+    if (!doorTemplates.delete(renderer)) return;
     scene.onDisposeObservable.remove(observer);
     for (const { mesh } of batches) mesh.dispose(false, false);
     for (const [mesh, wasEnabled] of enabled)
       if (!mesh.isDisposed()) mesh.setEnabled(wasEnabled);
     locations.clear();
-    state.clear();
-    doors.clear();
     batches.length = 0;
     enabled.clear();
   };
   const observer = scene.onDisposeObservable.add(dispose);
-  return {
+  const renderer: CadDoorRenderer = {
     stats,
     meshes: batches.map(batch => batch.mesh),
     dispose,
     setStates(next) {
-      if (disposed) fail("renderer disposed");
+      const template = doorTemplates.get(renderer);
+      if (!template) fail("renderer disposed");
+      const { doors } = template;
       const seen = new Set<string>();
       for (const item of next) {
         if (
           !item ||
-          !state.has(item.id) ||
+          !doors.has(item.id) ||
           typeof item.open !== "boolean" ||
           seen.has(item.id)
         )
@@ -585,14 +672,18 @@ export function createCadDoorRenderer(
         seen.add(item.id);
       }
       for (const item of next) {
-        if (state.get(item.id) === item.open) continue;
+        const location = locations.get(item.id);
+        if (!location || location.open === item.open) continue;
         const transform = cadDoorModelTransform(
           doors.get(item.id)!.definition,
           item.open,
         );
         const c = Math.cos(transform.rotationY),
           s = Math.sin(transform.rotationY);
-        for (const { batch, range } of locations.get(item.id)!) {
+        // Rozsahy i atributy se odesílají postupně. Stav je známý až po
+        // posledním úspěšném zápisu, včetně při opravě selhání ovladače.
+        location.open = undefined;
+        for (const { batch, range } of location.targets) {
           for (const [kind, { size, data: base }] of batch.closed) {
             const data = batch.attributes.get(kind)!.data,
               start = range.start * size,
@@ -624,9 +715,11 @@ export function createCadDoorRenderer(
           }
           stats.verticesUpdated += range.count;
         }
-        state.set(item.id, item.open);
+        location.open = item.open;
         stats.stateChanges++;
       }
     },
   };
+  doorTemplates.set(renderer, { scene, doors, batches, exteriorOnly });
+  return renderer;
 }

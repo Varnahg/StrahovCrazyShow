@@ -91,15 +91,14 @@ function colliderCorners(car: VehicleEntity) {
   return result;
 }
 
-test("physics proxy encloses the actual GLB body, roof, bumpers and mirrors", () => {
+test("archived 3.56 m proxy encloses the original GLB body, roof, bumpers and mirrors", () => {
   const buffer = readFileSync(
       new URL("../public/models/strahov-compact.glb", import.meta.url),
     ),
     glb = JSON.parse(
       buffer.subarray(20, 20 + buffer.readUInt32LE(12)).toString(),
     ),
-    sim = setup(),
-    half = (sim.car.collider.shape as RAPIER.Cuboid).halfExtents;
+    half = { x: 1.02, y: 0.615, z: 1.78 };
   let checked = 0;
   for (const node of glb.nodes) {
     if (node.mesh === undefined || node.name.startsWith("Wheel")) continue;
@@ -132,7 +131,6 @@ test("physics proxy encloses the actual GLB body, roof, bumpers and mirrors", ()
     }
   }
   assert.ok(checked >= 18);
-  sim.dispose();
 });
 
 for (const heightfield of [false, true]) {
@@ -178,7 +176,10 @@ test("accelerator, service brake, gated reverse and governor work through chassi
     sim.car.speed > 8 && sim.car.speed <= VEHICLE_TUNING.maxForwardSpeed + 0.5,
     `forward speed ${sim.car.speed}`,
   );
+  const beforeBrake = sim.car.speed;
   sim.tick({ throttle: 0, brake: 1, steer: 0 }, 90);
+  assert.ok(sim.car.speed <= beforeBrake - 15, "at least 10 m/s² mean deceleration");
+  sim.tick({ throttle: 0, brake: 1, steer: 0 }, 75);
   assert.ok(Math.abs(sim.car.speed) < 0.1, `service brake ${sim.car.speed}`);
   const stop = sim.car.position.z;
   sim.tick({ throttle: -1, steer: 0 }, 180);
@@ -379,11 +380,11 @@ test("sustained slalom and alternating turns remain upright with front-wheel ste
 });
 
 test("car completes both loops of a figure-eight and returns close to the crossing", () => {
-  const sim = setup(true, 800);
+  const sim = setup(true, 2400);
   sim.tick(idle, 180);
   // Begin both loops at settled cruise speed. A speed-sensitive real steering
   // radius cannot return to the same crossing while the first loop accelerates.
-  sim.tick({ throttle: 0.4, steer: 0 }, 1200);
+  sim.tick({ throttle: 0.22, steer: 0 }, 2100);
   const crossing = { ...sim.car.position };
   let lastYaw = sim.car.yaw,
     minUp = 1;
@@ -391,7 +392,7 @@ test("car completes both loops of a figure-eight and returns close to the crossi
     let phase = 0,
       ticks = 0;
     while (sign * phase < Math.PI * 2 && ticks++ < 1200) {
-      sim.tick({ throttle: 0.4, steer: sign * 0.85 });
+      sim.tick({ throttle: 0.22, steer: sign * 0.85 });
       const yaw = sim.car.yaw;
       phase += Math.atan2(Math.sin(yaw - lastYaw), Math.cos(yaw - lastYaw));
       lastYaw = yaw;
@@ -463,7 +464,7 @@ test("holding S from cruise stops before reversing and W reverses that process w
     `braking-to-reverse took ${reverseAt / 60}s`,
   );
   assert.ok(sim.car.speed < -2);
-  assert.ok(maxStep < 0.27, `pose jump ${maxStep}m`);
+  assert.ok(maxStep < (VEHICLE_TUNING.maxForwardSpeed + 0.5) * FIXED_DT, `pose jump ${maxStep}m`);
   sim.tick({ throttle: 1, steer: 0 }, 180);
   assert.ok(sim.car.speed > 2);
   sim.dispose();

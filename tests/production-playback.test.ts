@@ -35,3 +35,23 @@ test("rejects attempts to add content or omit or poison a measurement", () => {
     [sample],
   ]) assert.equal(readPlaybackSummary(data), null);
 });
+
+test("projects only complete integer phases within a single reported hitch", () => {
+  const phases = { beforeRenderMs: 8, renderMs: 520, afterRenderMs: 2, pipelineCacheMisses: 3 };
+  const parsed = readPlaybackSummary({ ...sample, maxFramePhases: phases });
+  assert.deepEqual(parsed?.maxFramePhases, phases);
+  assert.notEqual(parsed?.maxFramePhases, phases);
+  const unknown = { ...phases, pipelineCacheMisses: null };
+  assert.deepEqual(readPlaybackSummary({ ...sample, maxFramePhases: unknown })?.maxFramePhases, unknown);
+  for (const maxFramePhases of [
+    null, undefined, [phases], { ...phases, name: "private" }, { ...phases, ["__proto__"]: {} },
+    { ...phases, beforeRenderMs: -1 }, { ...phases, afterRenderMs: 3 }, { ...phases, renderMs: 1.5 },
+    { ...phases, pipelineCacheMisses: Infinity }, { ...phases, pipelineCacheMisses: -1 },
+    { ...phases, pipelineCacheMisses: "1" }, { beforeRenderMs: 1, renderMs: 2, afterRenderMs: 3 },
+  ]) assert.equal(readPlaybackSummary({ ...sample, maxFramePhases }), null);
+  assert.equal(readPlaybackSummary({
+    ...sample, hitch100: 0, hitch500: 0, maxFrameMs: 99, maxFramePhases: { ...phases, renderMs: 12 },
+  }), null);
+  const { buildId: _, ...missing } = sample;
+  assert.equal(readPlaybackSummary({ ...missing, maxFramePhases: phases }), null);
+});

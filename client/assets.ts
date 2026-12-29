@@ -16,6 +16,7 @@ import { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial";
 import { Color3 } from "@babylonjs/core/Maths/math.color";
 import { CAR_SPAWN } from "../shared/world";
 import { acquireCarPack, CAR_PACK_MANIFEST, type CarRig } from "./car-pack";
+import { createVehicleFleet } from "./vehicle-body";
 import { writeQuaternion } from "./transform-updates";
 export async function loadEnvironment(scene: Scene) {
   const placed: { root: TransformNode; interior: boolean }[] = [];
@@ -86,6 +87,8 @@ export async function loadEnvironment(scene: Scene) {
   };
 }
 export type CarLoadOptions = {
+  /** Live fleet. The original GLB loaders remain available for archive and comparison. */
+  fleet?: boolean;
   sourceParking?: boolean;
   /** Fixed slots share a single geometry family independently of moving cars. */
   parkingLod?: "far" | "budget";
@@ -125,6 +128,7 @@ export function createCarWheelUpdater(
   driving: readonly TransformNode[],
   parked: readonly TransformNode[],
   isDisposed: () => boolean,
+  connections: readonly Vec3[] = VEHICLE_WHEELS,
 ): CarModelController["updateWheels"] {
   const groups = parked.length ? [driving, parked] : [driving];
   const rotations = Array.from({ length: 4 }, () => Quaternion.Identity());
@@ -141,7 +145,7 @@ export function createCarWheelUpdater(
         state.parked && !state.wheelContact[i]
           ? AUTHORED_SUSPENSION
           : (state.wheelSuspension[i] ?? AUTHORED_SUSPENSION);
-      const y = VEHICLE_WHEELS[i].y - suspension;
+      const y = connections[i].y - suspension;
       const steering = i < 2 ? state.steering : 0;
       const spin = state.wheelSpin[i] ?? 0;
       if (
@@ -169,6 +173,7 @@ export async function loadCar(
   scene: Scene,
   options: CarLoadOptions = {},
 ): Promise<CarModelController> {
+  if (options.fleet) return createVehicleFleet(scene, createCarWheelUpdater, options.sourceParking);
   if (options.assetSource === undefined) return loadReviewedCar(scene, options);
   const container = await LoadAssetContainerAsync(
     options.assetSource ?? "/models/strahov-compact.glb",

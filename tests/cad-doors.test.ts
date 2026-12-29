@@ -4,6 +4,7 @@ import { cadLocalToWorld } from "../shared/cad-building-geometry";
 import {
   CadDoorStateStore,
   cadDoorCollisionPartIds,
+  cadDoorDefinitionsById,
   cadDoorModelPoint,
   cadDoorModelTransform,
   cadDoorPose,
@@ -11,6 +12,7 @@ import {
   placeCadDoorDefinition,
   validateCadDoorSnapshot,
   type CadDoorDefinition,
+  type CadDoorBuildingId,
   type CadDoorRequestContext,
 } from "../shared/cad-doors";
 
@@ -92,6 +94,39 @@ test("shared affine transform puts leaf and handle in the exact physics pose und
     ["moving-exact-id"],
   );
   assert.throws(() => cadDoorCollisionPartIds([door, door]), /Duplicate/);
+});
+
+test("Modelové části se smějí opakovat mezi domy, dveře mají celosvětově jedinečné ID", () => {
+  const buildings: CadDoorBuildingId[] = ["b02", "b03", "b04", "b05", "b06", "b07", "b08", "b09", "b10"];
+  const doors = buildings.map((buildingId, i) =>
+    placeCadDoorDefinition(
+      { ...raw, buildingId, id: buildingId + ":N01:A", collisionPartIds: ["B6-wall-leaf"] },
+      { translation: { ...placement.translation, x: i * 30 }, yaw: i * 0.1 },
+    ),
+  );
+  assert.equal(cadDoorDefinitionsById(doors).size, buildings.length);
+  assert.equal(new Set(doors.map(d => d.closedHandle.x)).size, buildings.length);
+  const sameBlock = { ...raw, id: "b02:N01:B", buildingId: "b02" as const };
+  assert.throws(() => cadDoorDefinitionsById([
+    ...doors, placeCadDoorDefinition(sameBlock, placement),
+  ]), /Shared movable door render part/);
+  assert.throws(() => cadDoorDefinitionsById([
+    ...doors, placeCadDoorDefinition({
+      ...sameBlock, renderPartIds: ["other"], collisionPartIds: ["B6-wall-leaf"],
+    }, placement),
+  ]), /Shared movable door collision part/);
+  assert.throws(() => cadDoorDefinitionsById([
+    ...doors, { ...doors[0], id: doors[1].id },
+  ]), /Duplicate door ID/);
+  for (const id of ["b00", "b01", "b11", "b2", "b06x", "B02"]) {
+    assert.throws(() => placeCadDoorDefinition({
+      ...raw, buildingId: id as CadDoorBuildingId, id: id + ":A",
+    }, placement), /Invalid/);
+  }
+  for (const id of ["A", "B06:N01:A", "b03:", "b03:  ", raw.id]) {
+    assert.throws(() => placeCadDoorDefinition({ ...raw, buildingId: "b03", id }, placement), /Invalid/);
+  }
+  assert.equal(placeCadDoorDefinition({ ...raw, id: "A" }, placement).id, "A");
 });
 
 test("native validation rejects non-finite/invalid definitions and copies all mutable geometry inputs", () => {

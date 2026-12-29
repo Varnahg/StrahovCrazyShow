@@ -26,6 +26,18 @@ test("actual MaterialDefines distribution canonicalizes complete literal blocks 
   assert.equal(emit(""), "");
 });
 
+test("native plugin layout stays ordered within the canonical key and malformed layouts do not opt in", () => {
+  const key = "MATERIALPLUGIN_UNIFORMLAYOUT";
+  const layout = "Lz:vec4:4,a:mat4:16:2;uv_32;fs";
+  const defines = Object.assign(new MaterialDefines(), { Z: true, [key]: layout, A: true });
+  defines.rebuild();
+  for (let i=0; i<2; i++) assert.equal(defines.toString(), `#define A\n#define ${key} ${layout}\n#define Z\n`);
+  for (const bad of [layout+" ", "Lx:vec3:", "Lx:vec3:3;bad", "La:float:1 #define A"]) {
+    defines[key] = bad;
+    assert.equal(defines.toString(), `#define Z\n#define ${key} ${bad}\n#define A\n`);
+  }
+});
+
 test("actual serializer preserves complete unknown blocks and reserved names byte for byte", () => {
   const invalid = ["#define A 1+2\n", "#define A B\n", "#define A 0x10\n", "#define A 1u\n", "#define A 01\n", "#define A Infinity\n", "#define A NaN\n", "#define A 1e999\n", "#define A(x) x\n", "#define A 1 // comment\n", "#define A /*x*/1\n", "#define A\r\n", "#define A\u2028#define B\n", "#define A\u2028\n", "#define A\u2029\n", "#define A\u0085\n", "#define A\u000c\n", "#define Ä 1\n", "#define A 1\\\n", "#define A\n#define A\n", "#if A\n#define B\n#endif\n", "#undef A\n", "#define __LINE__ 1\n", "#define GL_TEST 1\n", "#define a__b\n", "#define constructor 1\n", "#define WEBGPU 1\n", "#define IS_NDC_HALF_ZRANGE\n", "#define USE_REVERSE_DEPTHBUFFER\n", "#define defined 1\n", "#define A 1\t\n", "#define A\n\n"];
   for (const bad of invalid) { const text = "#define Z\n" + bad; assert.equal(emit(text), text, JSON.stringify(bad)); }

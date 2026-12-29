@@ -734,6 +734,8 @@ const field = (object: object, name: string): unknown =>
 const labelOf = (value: unknown, fallback: string) =>
   typeof value === "string" ? value.slice(0, 160) : fallback;
 
+export type PipelineCalls = { generation: number; sync: number; async: number; modules: number };
+
 /** Observes only this engine's methods and device; does not create, prewarm or
  * replace pipelines. CPU API-call durations are not GPU execution times. */
 export class WebGpuCompilationProfile {
@@ -743,6 +745,9 @@ export class WebGpuCompilationProfile {
   private hooks: Record<string, Availability> = {};
   private observerErrors = 0;
   private device?: object;
+  private syncHook?: Method;
+  private asyncHook?: Method;
+  private moduleHook?: Method;
   private tint?: object;
   private processor?: object;
   private engineCleanups: (() => void)[] = [];
@@ -960,8 +965,10 @@ export class WebGpuCompilationProfile {
     }
     const descriptor = Object.getOwnPropertyDescriptor(target, methodName);
     const owner = this;
+    const deviceGeneration = cleanups === this.deviceCleanups ? this.generation : undefined;
     const wrapper: Method = function (...args) {
-      if (!owner.active) return Reflect.apply(original, this, args);
+      if (!owner.active || (deviceGeneration !== undefined && owner.generation !== deviceGeneration))
+        return Reflect.apply(original, this, args);
       if (before) owner.safe(before);
       if (!phase) {
         const result = Reflect.apply(original, this, args);
@@ -1024,6 +1031,9 @@ export class WebGpuCompilationProfile {
         enumerable: descriptor?.enumerable ?? false,
       });
       this.hooks[hook] = "installed";
+      if (phase === "syncPipeline") this.syncHook = wrapper;
+      if (phase === "asyncPipeline") this.asyncHook = wrapper;
+      if (phase === "shaderModule") this.moduleHook = wrapper;
       cleanups.push(() => {
         if (
           Object.getOwnPropertyDescriptor(target, methodName)?.value !== wrapper
@@ -1120,6 +1130,7 @@ export class WebGpuCompilationProfile {
     if (next && next === this.device) return;
     const hadDevice = !!this.device;
     this.detach(this.deviceCleanups);
+    this.syncHook = this.asyncHook = this.moduleHook = undefined;
     if (this.device && deviceOwners.get(this.device) === this)
       deviceOwners.delete(this.device);
     this.device = undefined;
@@ -1273,6 +1284,22 @@ export class WebGpuCompilationProfile {
     return this.metrics.shaderPreparation.completed;
   }
 
+  /** Attempts, including rejected calls. No timing probe or snapshot here.
+   * Never report zero for a missing device or a replaced method. */
+  readPipelineCalls(out: PipelineCalls): boolean {
+    const device = this.device;
+    if (!this.active || !device || device !== this.engine._device || deviceOwners.get(device) !== this ||
+        !this.syncHook || !this.asyncHook || !this.moduleHook ||
+        field(device, "createRenderPipeline") !== this.syncHook ||
+        field(device, "createRenderPipelineAsync") !== this.asyncHook ||
+        field(device, "createShaderModule") !== this.moduleHook) return false;
+    out.generation = this.generation;
+    out.sync = this.metrics.syncPipeline.calls;
+    out.async = this.metrics.asyncPipeline.calls;
+    out.modules = this.metrics.shaderModule.calls;
+    return true;
+  }
+
   snapshot() {
     const finite = (value: unknown) =>
       typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -1329,6 +1356,7 @@ export class WebGpuCompilationProfile {
     if (this.device && deviceOwners.get(this.device) === this)
       deviceOwners.delete(this.device);
     owners.delete(this.engine);
+    this.syncHook = this.asyncHook = this.moduleHook = undefined;
     this.device = undefined;
     this.tint = undefined;
     if (this.processor && processorOwners.get(this.processor) === this)

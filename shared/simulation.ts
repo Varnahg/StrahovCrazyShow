@@ -34,6 +34,8 @@ import {
   type VehicleRotation,
   type VehicleState,
 } from "./vehicle";
+import { VEHICLES, vehicleModel } from "./vehicle-models";
+import { RoadTraffic } from "./traffic/controller";
 import { sampleTransitVehicles, transitObstacles } from "./transit";
 import { STREET_COLLISIONS } from "./streets";
 import { buildCampusExteriorPlan } from "./campus-exterior";
@@ -43,7 +45,8 @@ import type { PhotogrammetryCollision } from "./photogrammetry-gameplay";
 import { photogrammetryEntranceRepair } from "./photogrammetry-repairs";
 import { getPhotogrammetryGroundPatchGeometry } from "./photogrammetry-ground";
 import { buildingRoofGeometry } from "./building-roofs";
-import { cadCollisionParts, hasCadBuilding, CAD_DOOR_DEFINITIONS } from "./cad-buildings";
+import { cadCollisionParts, hasCadBuilding, CAD_DOOR_DEFINITIONS, DORM_COPIES } from "./cad-buildings";
+import { installDormCollisions } from "./dorm-collisions";
 import { CadDoorPhysics, type CadDoorCapsuleProbe, type CadDoorObstacleProbe } from "./cad-door-physics";
 import { cadDoorCollisionPartIds } from "./cad-doors";
 import { multiplyQuaternions, rotateQuaternionVector } from "./quaternion";
@@ -56,7 +59,11 @@ export class Simulation {
   world: RAPIER.World;
   actors = new Map<string, Actor>();
   readonly car: VehicleEntity;
+  private readonly roadster?: VehicleEntity;
+  private recoveryDelay=0;
+  private trafficDuringRecovery?: {actors:Simulation["actors"];cars:Map<string,VehicleEntity>};
   readonly cars: ReadonlyMap<string, VehicleEntity>;
+  readonly roadTraffic = new RoadTraffic();
   trafficBodies = new Map<string, RAPIER.RigidBody>();
   trafficAt = -Infinity;
   trafficCache: ReturnType<typeof transitObstacles> = [];
@@ -172,6 +179,7 @@ export class Simulation {
             RAPIER.TriMeshFlags.FIX_INTERNAL_EDGES,
           ),
         );
+      installDormCollisions(this.world, DORM_COPIES, movingDoorParts);
     }
     this.doorPhysics = new CadDoorPhysics(this.world, photogrammetry ? [] : CAD_DOOR_DEFINITIONS,
       { ignoredColliders: this.walkingColliders });
@@ -228,7 +236,9 @@ export class Simulation {
     const cars = new Map([[this.car.id, this.car]]);
     for (const slot of photogrammetry ? [] : PARKING_SLOTS) {
       if (cars.has(slot.id)) throw new Error("Duplicate vehicle ID " + slot.id);
-      cars.set(slot.id, this.createParkedCar(slot, slot.id));
+      const parked = this.createParkedCar(slot, slot.id);
+      cars.set(slot.id, parked);
+      if (parked.model === VEHICLES.roadster) this.roadster = parked;
     }
     this.cars = cars;
     const rail = (x: number, z: number, nx: number, nz: number) => {
@@ -318,8 +328,16 @@ export class Simulation {
   restorePublicCar(state: VehicleState) {
     // A remote vehicle is a replicated obstacle, never a second local driver.
     const car = this.cars.get(state.id);
-    if (car?.driverId === null)
-      car.restore({ ...state, parked: true, driverId: null });
+    if (car?.driverId !== null) return;
+    if (car === this.car && car.matchesParkedReplica(state)) {
+      // Pending writes on other bodies must still reach their colliders.
+      this.world.propagateModifiedBodyPositionsToColliders();
+      return;
+    }
+    const fixedReplica = car !== this.car || (state.parked && state.driverId === null);
+    car.restore({ ...state, parked: true, driverId: null,
+      ...(state.jetCharge!==undefined ? {flying:false,jetThrust:0,jetDrive:0}:{}),
+    },fixedReplica);
   }
   /** Occupancy is checked after selection, so a busy car never selects its neighbour. */
   nearestCar(p: { x: number; z: number }, maxDistance = 5) {
@@ -327,6 +345,7 @@ export class Simulation {
     let nearest: VehicleEntity | undefined;
     let best = maxDistance * maxDistance;
     for (const car of this.cars.values()) {
+      if (car.unavailable) continue;
       const position = car.parked ? car.parking.position : car.position;
       const dx = p.x - position.x, dz = p.z - position.z;
       const distance = dx * dx + dz * dz;
@@ -351,7 +370,7 @@ export class Simulation {
       undefined, collider, relocating?.body ?? collider.parent() ?? undefined,
     )) return true;
     for (const car of this.cars.values())
-      if (car !== relocating && car.collider !== collider &&
+      if (!car.unavailable && car !== relocating && car.collider !== collider &&
           car.collider.intersectsShape(shape, position, rotation))
         return true;
     for (const actor of this.actors.values())
@@ -361,7 +380,7 @@ export class Simulation {
     return false;
   }
   exitPosition(actor: Actor): Vec3 | null {
-    if (actor.vehicle && !vehicleExitAllowed(actor.car.speed)) return null;
+    if (actor.vehicle && !vehicleExitAllowed(actor.car.exitSpeed)) return null;
     const p = actor.position, yaw = actor.yaw;
     for (const angle of [yaw + Math.PI / 2, yaw - Math.PI / 2, yaw + Math.PI, yaw]) {
       const candidate = {
@@ -381,6 +400,7 @@ export class Simulation {
         candidate.z > BOUNDS.maxZ - 1
       )
         continue;
+      if (actor.vehicle && Math.abs(candidate.y - p.y) > 1.2) continue;
       if (!this.placementBlocked(actor.collider, candidate)) return candidate;
     }
     return null;
@@ -483,7 +503,7 @@ export class Simulation {
   }
   private recoveryFoot(actor: Actor, destination?: VehiclePose) {
     const car = destination && actor.car;
-    const center = destination && vehicleColliderPosition(destination);
+    const center = destination && vehicleColliderPosition(destination, actor.car.model);
     const capsule = actor.collider.shape;
     // Prefer the exact original spawn, then test eight directions in rings
     // spaced by one capsule diameter plus 10 cm, up to 3 m from spawn.
@@ -507,17 +527,18 @@ export class Simulation {
       }
     }
   }
-  private parkingPose(x: number, z: number, yaw: number): VehiclePose {
+  private parkingPose(x: number, z: number, yaw: number, id?: string): VehiclePose {
+    const model = vehicleModel(id);
     return {
       position: { x, y: this.surfaceHeight(x, z) - 0.0112, z },
-      rotation: groundRotation(x, z, yaw, 3.56, 2.04, (x, z) => this.surfaceHeight(x, z)),
+      rotation: groundRotation(x, z, yaw, model.length, model.width, (x, z) => this.surfaceHeight(x, z)),
     };
   }
   private createParkedCar(
     { x, z, yaw }: { x: number; z: number; yaw: number },
     id?: string,
   ) {
-    const { position, rotation } = this.parkingPose(x, z, yaw);
+    const { position, rotation } = this.parkingPose(x, z, yaw, id);
     return new VehicleEntity(this.world, position, {
       id,
       rotation,
@@ -537,12 +558,12 @@ export class Simulation {
       const [[x, z], [, end]] = lines[i - 1].points;
       const [[nx, nz], [, nextEnd]] = lines[i].points;
       if (z === nz && end === nextEnd)
-        yield this.parkingPose((x + nx) / 2, (z + end) / 2, Math.PI);
+        yield this.parkingPose((x + nx) / 2, (z + end) / 2, Math.PI, car.id);
     }
   }
   private recoveryPose(car: VehicleEntity) {
     for (const pose of this.recoveryPoses(car))
-      if (!this.placementBlocked(car.collider, vehicleColliderPosition(pose), pose.rotation))
+      if (!this.placementBlocked(car.collider, vehicleColliderPosition(pose, car.model), pose.rotation))
         return pose;
   }
   recoverOwnedCar(actor: Actor, authority?: VehicleState) {
@@ -554,10 +575,37 @@ export class Simulation {
     car.recover(pose.position, pose.rotation);
     return true;
   }
+  /** Disconnect cannot leave a fixed obstacle overhead. A failed manual R
+   * still leaves the original driver and input epoch completely untouched. */
+  disconnectVehicle(actor:Actor): VehicleEntity | undefined {
+    const car=actor.car;
+    if(car.driverId!==actor.id)return;
+    if(car.flying && !this.recoverOwnedCar(actor)) {
+      car.withdrawForRecovery();
+      this.recoveryDelay=60;
+      const cars=new Map(this.cars);
+      cars.delete(car.id);
+      this.trafficDuringRecovery={actors:this.actors,cars};
+    }
+    if(actor.vehicle)actor.setVehicle(false);
+    else if(car.driverId===actor.id)car.park();
+    return car;
+  }
+  private retryRecovery() {
+    if(--this.recoveryDelay>0)return;
+    const car=this.roadster;
+    if(car?.unavailable){
+      const target=this.recoveryPose(car);
+      if(!target){this.recoveryDelay=60;return}
+      car.recover(target.position,target.rotation);
+    }
+    this.trafficDuringRecovery=undefined;
+  }
+
   remove(id: string) {
     const a = this.actors.get(id);
     if (a) {
-      if (a.car.driverId === id) a.car.park();
+      this.disconnectVehicle(a);
       this.walkingColliders.delete(a.collider.handle);
       this.world.removeRigidBody(a.body);
       this.world.removeCharacterController(a.controller);
@@ -565,8 +613,9 @@ export class Simulation {
     }
   }
   tick(now = Date.now()) {
+    if(this.recoveryDelay)this.retryRecovery();
     if (now - this.trafficAt >= 33 || now < this.trafficAt) {
-      const frame = sampleTransitVehicles(now);
+      const frame = sampleTransitVehicles(now, this.roadTraffic, this.trafficDuringRecovery ?? this);
       this.trafficCache = transitObstacles(frame);
       this.trafficAt = now;
       this.trafficVelocities = new Map(
@@ -632,6 +681,7 @@ export class Simulation {
       });
       body.setNextKinematicRotation(q);
     }
+    if (this.roadster?.parked) this.roadster.rechargeParked();
     for (const car of this.cars.values())
       if (!car.parked) car.finishInputStep();
     stepRigidWorld(this.world);
@@ -660,7 +710,7 @@ export class Simulation {
     };
     const zero={x:0,y:0,z:0};
     for (const car of this.cars.values())
-      add(car.id, car.collider, car.body, car.parked ? zero : car.body.linvel(),
+      if(!car.unavailable) add(car.id, car.collider, car.body, car.parked ? zero : car.body.linvel(),
         car.parked ? zero : car.body.angvel(), .03);
     for (const [id,body] of this.trafficBodies) {
       const velocity=this.trafficVelocities.get(id);
@@ -849,7 +899,7 @@ export class Actor {
     if (this.vehicle) {
       const car = this.car;
       car.step(
-        { throttle: input.z, steer: input.x, handbrake: input.jump },
+        { throttle: input.z, steer: input.x, handbrake: input.jump, lift: input.run, roll: input.roll },
         dt,
       );
       this.grounded = car.grounded;

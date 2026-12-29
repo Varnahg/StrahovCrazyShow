@@ -115,7 +115,10 @@ const EDGE_CANDIDATE_PADDING = 2e-7;
 // polygons retain the original uncached predicate, including mutation semantics.
 const sourceRingRows = new WeakMap<StreetPoint[], Map<number, RingEdge[]>>();
 function indexSourceRing(ring: StreetPoint[]) {
-  if (sourceRingRows.has(ring)) return;
+  if (!sourceRingRows.has(ring)) sourceRingRows.set(ring, compileRingRows(ring));
+}
+
+function compileRingRows(ring: readonly StreetPoint[]) {
   const rows = new Map<number, RingEdge[]>();
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
     const [ax, az] = ring[i],
@@ -148,31 +151,71 @@ function indexSourceRing(ring: StreetPoint[]) {
       rows.set(row, bucket);
     }
   }
-  sourceRingRows.set(ring, rows);
+  return rows;
+}
+
+function rowContains(x: number, z: number, edges: RingEdge[]) {
+  let inside = false;
+  for (const edge of edges) {
+    const { ax, az, bx, bz, dx, dz, length2 } = edge;
+    if (
+      x >= edge.minX - EDGE_CANDIDATE_PADDING &&
+      x <= edge.maxX + EDGE_CANDIDATE_PADDING &&
+      z >= edge.minZ - EDGE_CANDIDATE_PADDING &&
+      z <= edge.maxZ + EDGE_CANDIDATE_PADDING
+    ) {
+      const t = length2
+        ? Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / length2))
+        : 0;
+      if (Math.hypot(x - ax - t * dx, z - az - t * dz) < 1e-7) return true;
+    }
+    if (az > z !== bz > z && x < ((bx - ax) * (z - az)) / (bz - az) + ax)
+      inside = !inside;
+  }
+  return inside;
+}
+
+/** Snapshot solid map footprints for trimming street triangles. Keep the
+ * original strict bounds check ahead of the tolerant edge test. Each row
+ * holds numeric edges only and never registers caller data as immutable. */
+export function compileStreetFootprintMask(rings: readonly (readonly StreetPoint[])[]) {
+  type Entry = { minX: number; maxX: number; minZ: number; maxZ: number; edges: RingEdge[] };
+  const rows = new Map<number, Entry[]>();
+  for (const ring of rings) {
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (const [x, z] of ring) {
+      minX = Math.min(minX, x);
+      maxX = Math.max(maxX, x);
+      minZ = Math.min(minZ, z);
+      maxZ = Math.max(maxZ, z);
+    }
+    if (!ring.length) continue;
+    if (![minX, maxX, minZ, maxZ].every(Number.isFinite))
+      throw new Error("Invalid building footprint");
+    for (const [row, edges] of compileRingRows(ring)) {
+      const bucket = rows.get(row) ?? [];
+      bucket.push({ minX, maxX, minZ, maxZ, edges });
+      rows.set(row, bucket);
+    }
+  }
+  return (x: number, z: number) => {
+    const bucket = rows.get(Math.floor(z / RING_BUCKET_METRES));
+    if (!bucket) return false;
+    for (const m of bucket) {
+      if (x >= m.minX && x <= m.maxX && z >= m.minZ && z <= m.maxZ &&
+          rowContains(x, z, m.edges)) return true;
+    }
+    return false;
+  };
 }
 
 function ringContains(x: number, z: number, ring: StreetPoint[]) {
-  let inside = false;
   const rows = sourceRingRows.get(ring);
   if (rows) {
-    for (const edge of rows.get(Math.floor(z / RING_BUCKET_METRES)) ?? []) {
-      const { ax, az, bx, bz, dx, dz, length2 } = edge;
-      if (
-        x >= edge.minX - EDGE_CANDIDATE_PADDING &&
-        x <= edge.maxX + EDGE_CANDIDATE_PADDING &&
-        z >= edge.minZ - EDGE_CANDIDATE_PADDING &&
-        z <= edge.maxZ + EDGE_CANDIDATE_PADDING
-      ) {
-        const t = length2
-          ? Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / length2))
-          : 0;
-        if (Math.hypot(x - ax - t * dx, z - az - t * dz) < 1e-7) return true;
-      }
-      if (az > z !== bz > z && x < ((bx - ax) * (z - az)) / (bz - az) + ax)
-        inside = !inside;
-    }
-    return inside;
+    const edges = rows.get(Math.floor(z / RING_BUCKET_METRES));
+    return edges ? rowContains(x, z, edges) : false;
   }
+  let inside = false;
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
     const [ax, az] = ring[i],
       [bx, bz] = ring[j];
@@ -272,7 +315,7 @@ export function streetSurfaceAt(
  * margin0 is exactly the prior indexed polygon predicate. Outer and hole edges
  * share one small-cell edge index: no second point-in-polygon pass is added.
  */
-export function isStreetSurface(x:number,z:number,margin=0){
+function streetSurfacePoint(x:number,z:number,margin=0){
   if(streetSurfaceAt(x,z)!==undefined)return true;
   if(!(margin>0)||!Number.isFinite(margin))return false;
   const limit=margin*margin;
@@ -283,6 +326,40 @@ export function isStreetSurface(x:number,z:number,margin=0){
   }
   return false;
 }
+
+/** Only photographic grass and flowers use the 35 cm pavement exclusion.
+ * The immutable surface index includes the outer edges and all holes. */
+export function createStreetSurfaceTest(url: Pick<Location, "hostname" | "search"> | undefined) {
+  if (!url || !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
+    return streetSurfacePoint;
+  const params = new URLSearchParams(url.search);
+  for (const key of ["grassCells", "grassPavement"]) {
+    const values = params.getAll(key);
+    if (values.length !== 1 || values[0] !== "1") return streetSurfacePoint;
+  }
+
+  // A one-metre tile plus 8 cm tuft corners fits inside a disc of radius
+  // 0.83 m. If the centre is outside pavement and farther than 0.83 + margin
+  // from every edge, no point in the square can enter the excluded strip.
+  // Cache only the last square. Never infer occupancy near a boundary.
+  let cx = NaN, cz = NaN, clear = false, observed = false;
+  return (x: number, z: number, margin = 0) => {
+    if (margin !== 0.35) return streetSurfacePoint(x, z, margin);
+    if (!(Math.abs(x - cx) <= 0.58 && Math.abs(z - cz) <= 0.58)) {
+      cx = Math.floor(x) + 0.5;
+      cz = Math.floor(z) + 0.5;
+      clear = !streetSurfacePoint(cx, cz, margin + 0.83);
+    }
+    if (!clear) return streetSurfacePoint(x, z, margin);
+    if (!observed) {
+      observed = true;
+      performance.mark("strahov-grass-pavement-clear");
+    }
+    return false;
+  };
+}
+
+export const isStreetSurface = createStreetSurfaceTest(globalThis.location);
 
 export function nearestStreet(x: number, z: number, roadsOnly = false) {
   let nearest:

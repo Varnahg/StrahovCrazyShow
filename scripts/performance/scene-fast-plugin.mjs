@@ -2,7 +2,7 @@ import {stageCar,canReuseWorlds} from "../../client/parking-instances.mjs";
 import {RENDER_ORIGIN} from "../../client/render-options.mjs";
 import { createHash } from "node:crypto";
 
-const hash="51d4050e1d0547f63c89507a26a51dc5560fedb36add4fed0d07b6f4b2806afe";
+const hash="a6c6bac0cf23dba84f1445f3e976b631808f5080e16bc2a0f9f464793301618f";
 const method="    _evaluateActiveMeshes() {";
 const count="this._totalVertices.addCount(mesh.metadata?.staticPackedRange?.vertexCount ?? mesh.metadata?.cadPackedRange?.vertexCount ?? mesh.getTotalVertices(), false);";
 const ready="if (!mesh.isReady() || !mesh.isEnabled() || mesh.scaling.hasAZeroComponent) {";
@@ -11,7 +11,9 @@ const ready="if (!mesh.isReady() || !mesh.isEnabled() || mesh.scaling.hasAZeroCo
 // Only activation is delayed, within this one evaluation. Pin all source bytes,
 // not just the splice points, before relying on native internal fields.
 export function selectionSource(source,diagnostic=false,cars=false) {
-  if (createHash("sha256").update(source).digest("hex")!==hash) throw Error("Unexpected Babylon Scene implementation");
+  const digest=createHash("sha256").update(source).digest("hex");
+  const archive=diagnostic===true && digest==="51d4050e1d0547f63c89507a26a51dc5560fedb36add4fed0d07b6f4b2806afe";
+  if (!archive && digest!==hash) throw Error("Unexpected Babylon Scene implementation");
   const code=source.replaceAll("\r\n","\n");
   const start=code.indexOf("        const meshes = this.getActiveMeshCandidates();",code.indexOf(method));
   const body=code.indexOf("        // Check each mesh",start);
@@ -34,7 +36,9 @@ export function selectionSource(source,diagnostic=false,cars=false) {
             }`);
   const methods=`
     _scsActivate(mesh, meshToRender) {
-${dispatch}
+${archive?"":`        const internalAbstractMeshDataInfo = mesh._internalAbstractMeshDataInfo;
+        const recordsEvaluation = this._renderingManager._recordsEvaluation;
+`}${dispatch}
     }
     _scsRecover({filtered: meshes, prepared}) {
 ${recovery}
@@ -56,7 +60,8 @@ ${collect}
   const live='scsSelectionEnabled && this._engine.isWebGPU && this._engine.compatibilityMode && !this._engine.snapshotRendering && this.activeCamera.name==="follow"';
   const gate=diagnostic==="unit" ? 'globalThis.selectionTrial===true' :
     diagnostic ? 'globalThis.selectionTrial===true && '+live : live;
-  const branch=`        const budget = (${gate}) && this.getActiveMeshCandidates.scsBudget;
+  // Frozen queues in 9.40 record activation order during the original loop.
+  const branch=`        const budget = (${gate}) && ${archive?"":"!this._renderingManager._recordsEvaluation && "}this.getActiveMeshCandidates.scsBudget;
         const inputs = budget && budget.beginSelection();
         if (inputs) {
             try { this._scsCollect(budget, inputs); }

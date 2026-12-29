@@ -9,6 +9,7 @@ import type { Scene } from "@babylonjs/core/scene";
 import { MAIN_SCENE_TRIANGLE_LIMIT } from "../shared/render-quality";
 import { readNativeLod } from "./opaque-sort";
 import { framePriority, NearView } from "./frame-priority";
+import { StaticRangeSelection, staticRangeRequested } from "./static-range-selection";
 
 type Candidates = ReturnType<Scene["getActiveMeshCandidates"]>;
 type Trees = { readonly minimumTreeTriangles: number; setTreeTriangleLimit(limit: number): void };
@@ -98,7 +99,7 @@ function additiveDetail(mesh: AbstractMesh) {
 export class SceneObjectBudget {
   readonly stats = { estimatedTriangles: 0, treeLimit: 95_000, reducedDetails: 0, distanceLimitedObjects: 0, nearestLimitedMetres: 0 };
   private readonly original: Scene["getActiveMeshCandidates"];
-  private readonly near?: NearView;
+  private readonly near?: Pick<NearView, "select" | "release">;
   private readonly result: Candidates = { data: [], length: 0 };
   private readonly costs = new Map<Node, ObjectCost>();
   private readonly omitted = new Set<Node>();
@@ -116,7 +117,11 @@ export class SceneObjectBudget {
   constructor(private readonly scene: Scene, private readonly camera: Camera,
     private readonly trees: () => Trees | undefined) {
     this.original = scene.getActiveMeshCandidates;
-    if (framePriority(scene)) this.near=new NearView(scene,camera);
+    if (framePriority(scene)) {
+      this.near = staticRangeRequested(globalThis.location)
+        ? new StaticRangeSelection(scene, camera)
+        : new NearView(scene, camera);
+    }
     this.before = scene.onBeforeActiveMeshesEvaluationObservable.add(() => {
       this.evaluating = scene.activeCamera === camera && scene.getEngine().currentRenderPassId === camera.renderPassId;
     });

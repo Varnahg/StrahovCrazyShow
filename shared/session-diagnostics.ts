@@ -1,3 +1,5 @@
+import { validOwnerList } from "./pipeline-owner-codes.ts";
+
 /** Local diagnostic wire format. Keep browser and disk limits identical. */
 export const DIAGNOSTICS_SCHEMA_VERSION = 1;
 export const MAX_DIAGNOSTICS_BATCH_BYTES = 128 * 1024;
@@ -175,6 +177,40 @@ export function diagnosticsBundlePath(value: unknown): string | null {
     : null;
 }
 
+// Only retain numeric observations from the contiguous engine frames ending
+// at the hitch. Never convert absent or truncated coverage to a zero count.
+function pipelineHistory(data: DiagnosticsData) {
+  const history = objectData(data.pipelineHistory);
+  const list = Array.isArray(history.frames) ? history.frames : [];
+  const source = integer(data.sourceEngineFrameId);
+  const frames = list.slice(-4).map(item => {
+    const f = objectData(item);
+    return {
+      frameId: integer(f.frameId), fromMs: metric(f.fromMs), toMs: metric(f.toMs),
+      generation: integer(f.generation), sync: integer(f.sync), async: integer(f.async), modules: integer(f.modules),
+    };
+  });
+  const previous = objectData(data.previous);
+  const complete = history.complete === true && list.length === 4 && source !== null &&
+    integer(data.nextEngineFrameId) === source + 1 &&
+    frames[3].fromMs === metric(previous.engineBeginMs) && frames[3].toMs === metric(previous.engineEndMs) &&
+    frames.every((f, i) => f.frameId === source - 3 + i && f.generation !== null &&
+      f.generation > 0 && f.generation === frames[0].generation &&
+      f.fromMs !== null && f.toMs !== null && f.toMs >= f.fromMs &&
+      (!i || f.fromMs >= frames[i - 1].toMs!) &&
+      f.sync !== null && f.async !== null && f.modules !== null);
+  // An owner code is optional. Only keep a whole, bounded group in an
+  // otherwise valid history. Zero represents an explicitly unresolved draw.
+  if (complete) {
+    for (const [i, frame] of frames.entries()) {
+      const codes = objectData(list[i]).syncOwners;
+      if (validOwnerList(codes, frame.sync))
+        Object.assign(frame, { syncOwners: codes });
+    }
+  }
+  return { complete, frames };
+}
+
 /** Re-project free-text browser attribution on both sides of the wire. The
  * raw invoker can contain DOM IDs and user-selected element names or URLs. */
 export function sanitizeDiagnosticsRecordData(kind: string, value: unknown): DiagnosticsData {
@@ -248,6 +284,7 @@ export function sanitizeDiagnosticsRecordData(kind: string, value: unknown): Dia
       rendererId: integer(data.rendererId),
       sourceEngineFrameId: integer(data.sourceEngineFrameId),
       nextEngineFrameId: integer(data.nextEngineFrameId),
+      ...(data.pipelineHistory === undefined ? {} : { pipelineHistory: pipelineHistory(data) }),
       ...timingFields(data, [
         "intervalStartMs",
         "intervalEndMs",

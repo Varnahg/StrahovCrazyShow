@@ -15,6 +15,7 @@ import { drapeTriangles, type GroundPoint } from "../shared/terrain";
 import { compileTerrainCutouts, subtractTerrainTriangle } from "../shared/terrain-cutouts";
 import { B4_FACADE_PLAN, b4FacadePlan } from "../shared/b4-facade-plan";
 import { BUILDINGS, buildingArchitecture } from "../shared/world";
+import { DORM_COPIES, hasCadBuilding } from "../shared/cad-buildings";
 import type { Building, Vec3 } from "../shared/types";
 import { renderBudget } from "../shared/render-quality";
 import { selectTriangleUpgrades } from "./scene-triangle-budget";
@@ -30,7 +31,7 @@ import {
 import type { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import { FACADE_DEPTH, metricFacadeFrame } from "./architecture-depth";
 import { createB4PanelMaterial } from "./b4-panel-material";
-import { createDormitoryInstances } from "./dormitory-instances";
+import { createCadDormNumbers, createDormitoryInstances } from "./dormitory-instances";
 import {
   appendBuildingDetailGeometry,
   createBuildingWindowModelCache,
@@ -787,12 +788,18 @@ export function buildArchitectureReality(context: {
   let windows = 0,
     detailTriangles = 0,
     farTriangles = 0;
-  const buildingList = context.buildings ?? BUILDINGS;
-  const dormitories = context.instanceDormBlocks && !context.authoredDetail
-    ? createDormitoryInstances(scene, canvasTexture, (name, material) => new Batch(name, material, true, false))
+  const buildings = context.buildings ?? BUILDINGS;
+  const cadDorms = DORM_COPIES.length > 0 && !context.authoredDetail;
+  const buildingList = cadDorms ? buildings.filter(b => !hasCadBuilding(b.id)) : buildings;
+  const batchForDorm = (name: string, material: StandardMaterial) => new Batch(name, material, true, false);
+  const cadNumbers = cadDorms && context.blockSixNumberRoot
+    ? createCadDormNumbers(scene, context.blockSixNumberRoot, canvasTexture, batchForDorm)
+    : undefined;
+  const dormitories = !cadDorms && context.instanceDormBlocks && !context.authoredDetail
+    ? createDormitoryInstances(scene, canvasTexture, batchForDorm)
     : undefined;
   const originalNumber = context.blockSixNumberRoot && dormitories?.numberOriginal(context.blockSixNumberRoot);
-  if (originalNumber) detailTriangles = farTriangles = originalNumber.getTotalIndices() / 3;
+  detailTriangles = farTriangles = cadNumbers?.triangles ?? (originalNumber?.getTotalIndices() ?? 0) / 3;
   for (const building of buildingList) {
     const catalog = buildingArchitecture(building),
       block = catalog?.block;
@@ -1574,6 +1581,7 @@ export function buildArchitectureReality(context: {
       for (const lod of lods)
         for (const mesh of [...lod.near, ...lod.far]) mesh.dispose();
       originalNumber?.dispose();
+      cadNumbers?.dispose();
       dormitories?.dispose();
       disposeEmptyWorldAssetRoots(assetRoots);
     },

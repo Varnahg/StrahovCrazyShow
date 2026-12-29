@@ -72,6 +72,9 @@ function fixture(t: TestContext, kind: "tree" | "litter" = "tree") {
     _currentRenderTarget: null, _currentVertexBuffers: {}, _currentOverrideVertexBuffers: null,
     _currentIndexBuffer: { underlyingResource: {}, is32Bits: false },
     _getCurrentRenderPass: () => pass,
+    _getRenderPassForDraw: (WebGPUEngine.prototype as any)._getRenderPassForDraw,
+    _getTextureState: (WebGPUEngine.prototype as any)._getTextureState,
+    _colorWriteLocal: true, _validateFastBundleDraw: (WebGPUEngine.prototype as any)._validateFastBundleDraw,
     createDrawContext: () => new WebGPUDrawContext(manager as any, null as any),
     createMaterialContext: () => new WebGPUMaterialContext(),
     applyStates() {}, bindUniformBufferBase() {}, _applyRenderPassChanges() {}, _reportDrawCall() {},
@@ -218,7 +221,7 @@ test("unchanged ranges allocate no wrappers; sparse pass aliases are observed wi
   const sparse = f.sub._getDrawWrapper(1_000_000, true)!; sparse.setEffect(f.main.effect);
   const mainKeys = Object.keys((f.sub as any)._drawWrappers);
   const table = (shadow.owner as any)._subMeshToDepthWrapper.mm.get(f.sub);
-  const aliases = Object.keys(table.get(shadow.generator).drawWrapper);
+  const aliases = Object.keys(table.get(shadow.generator));
   const wrapperCount = table.size;
   withProperty(shadow.owner, "getEffect", { value: () => assert.fail("observation created a shadow alias") }, () => {
     withProperty(f.sub, "_getDrawWrapper", { value: () => assert.fail("observation created a submesh wrapper") }, () => {
@@ -231,7 +234,7 @@ test("unchanged ranges allocate no wrappers; sparse pass aliases are observed wi
   });
   assert.deepEqual(Object.keys((f.sub as any)._drawWrappers), mainKeys);
   assert.equal(table.size, wrapperCount);
-  assert.deepEqual(Object.keys(table.get(shadow.generator).drawWrapper), aliases);
+  assert.deepEqual(Object.keys(table.get(shadow.generator)), aliases);
 });
 
 test("partial, empty/hidden, full and shifted ranges use the exact next command for direct and indirect contexts", t => {
@@ -366,7 +369,7 @@ test("actual allocated nonzero/multi-digit passes and existing high sparse main/
   const passes = [allocated[1], allocated[12], 1_000_001];
   const wrappers: DrawWrapper[] = [];
   const table = (f.sub as any)._drawWrappers;
-  const shadowTable = (shadow.owner as any)._subMeshToDepthWrapper.mm.get(f.sub).get(shadow.generator).drawWrapper;
+  const shadowTable = (shadow.owner as any)._subMeshToDepthWrapper.mm.get(f.sub).get(shadow.generator);
   for (const pass of passes) {
     const main = f.sub._getDrawWrapper(pass, true)!;
     if (!main.effect) { main.setEffect(f.main.effect); (f.main.effect as any)._refCount++; }
@@ -392,7 +395,7 @@ test("noncanonical main/shadow keys remain rejected atomically with only bounded
   const bundle = context.fastBundle, sentinel = (context as any)._currentInstanceCount;
   const tables = {
     main: (f.sub as any)._drawWrappers,
-    shadow: (shadow.owner as any)._subMeshToDepthWrapper.mm.get(f.sub).get(shadow.generator).drawWrapper,
+    shadow: (shadow.owner as any)._subMeshToDepthWrapper.mm.get(f.sub).get(shadow.generator),
   };
   for (const label of ["main", "shadow"] as const)
     for (const key of ["undefined", "-1", "01", "1.5", "named", "1\\d", '\n"\\'.repeat(100)]) {
@@ -460,7 +463,5 @@ test("undefined-pass exception does not admit live aliases, accessors or altered
     withProperty(f.sub, "_drawWrappers", { value: table }, reject);
   }
   const entry = (shadow.owner as any)._subMeshToDepthWrapper.mm.get(f.sub).get(shadow.generator);
-  const table = entry.drawWrapper.slice();
-  Object.defineProperty(table, "undefined", { value: undefined, writable: true, enumerable: true, configurable: true });
-  withProperty(entry, "drawWrapper", { value: table }, reject);
+  withProperty(entry, "undefined", { value: undefined, writable: true, enumerable: true, configurable: true }, reject);
 });
