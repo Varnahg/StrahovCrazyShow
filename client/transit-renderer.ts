@@ -21,6 +21,8 @@ import {
   type TransitBus,
 } from "../shared/transit";
 import type { Vec3 } from "../shared/types";
+import type { RoadTraffic } from "../shared/traffic/controller";
+import { createTrafficSignals } from "./traffic/signals";
 import {
   AvatarPrimitivePool,
   createAvatarRig,
@@ -41,6 +43,7 @@ type VehicleVisual = {
   spin: number;
   previousPosition?: Vec3;
   previousYaw?: number;
+  updateSignals?: ReturnType<ReturnType<typeof createTrafficSignals>["attach"]>;
   dispose?: () => void;
 };
 type PassengerVisual = {
@@ -64,6 +67,8 @@ export class TransitRenderer {
   private carPack?: Awaited<ReturnType<typeof acquireCarPack>>;
   private buses = new Map<string, VehicleVisual>();
   private cars = new Map<string, VehicleVisual>();
+  private readonly paints = ["#455d6d", "#aeb5b9", "#8e3833", "#343b43"];
+  private readonly signals?: ReturnType<typeof createTrafficSignals>;
   private passengers = new Map<string, PassengerVisual>();
   private displays = new Map<string, StandardMaterial>();
   private pool: AvatarPrimitivePool;
@@ -77,8 +82,10 @@ export class TransitRenderer {
     private scene: Scene,
     private sourceGround: (x: number, z: number) => number = groundHeight,
     private readonly triangleBudget = false,
+    private readonly roadTraffic?: RoadTraffic,
   ) {
     this.pool = new AvatarPrimitivePool(scene);
+    if (roadTraffic) this.signals = createTrafficSignals(scene);
     this.ready = Promise.all([
       this.loadBuses(),
       acquireCarPack(scene).then((acquired) => {
@@ -247,7 +254,7 @@ export class TransitRenderer {
   }
   update({ now, player, quality, dt }: TransitRenderInput) {
     if (this.disposed || !this.loaded) return;
-    const frame = sampleTransit(now);
+    const frame = sampleTransit(now, this.roadTraffic);
     this.lastFrame = frame;
     this.carPack?.pack.setQuality(quality);
     const radius = quality === "low" ? 210 : quality === "medium" ? 300 : 420;
@@ -328,9 +335,12 @@ export class TransitRenderer {
     for (const car of traffic) {
       let visual = this.cars.get(car.id);
       if (!visual) {
+        // The last digit is the stable slot in traffic:loop:0…3. Visibility
+        // and the order in which the observer reaches the cars are local.
+        const paint = this.paints[car.id.charCodeAt(car.id.length - 1) % this.paints.length];
         const rig = this.carPack!.pack.createRig(
           "ambient-car:" + car.id,
-          ["#455d6d", "#aeb5b9", "#8e3833", "#343b43"][this.cars.size % 4],
+          paint,
           true,
           this.triangleBudget ? "budget" : "adaptive",
         );
@@ -340,9 +350,14 @@ export class TransitRenderer {
           doors: [],
           spin: 0,
           dispose: rig.dispose,
+          updateSignals: this.signals?.attach(rig.root),
         };
         this.cars.set(car.id, visual);
       }
+      visual.updateSignals?.(car, now);
+      const previous = visual.previousPosition;
+      if (previous && previous.x === car.position.x && previous.z === car.position.z &&
+          previous.y === car.position.y && visual.previousYaw === car.yaw) continue;
       visual.root.position.set(
         car.position.x,
         car.position.y +
@@ -351,16 +366,17 @@ export class TransitRenderer {
           CAR_PACK_MANIFEST.groundOriginOffset,
         car.position.z,
       );
-      visual.root.rotation.y = car.yaw;
+      const dimensions = CAR_PACK_MANIFEST.dimensions;
       const carRotation = groundRotation(
         car.position.x,
         car.position.z,
         car.yaw,
-        3.56,
-        2.04,
+        dimensions.length,
+        dimensions.width,
         this.sourceGround,
       );
-      visual.root.rotationQuaternion = new Quaternion(
+      visual.root.rotationQuaternion ??= Quaternion.Identity();
+      visual.root.rotationQuaternion.copyFromFloats(
         carRotation.x,
         carRotation.y,
         carRotation.z,
@@ -389,7 +405,8 @@ export class TransitRenderer {
           }
         }
       }
-      visual.previousPosition = { ...car.position };
+      if (previous) Object.assign(previous, car.position);
+      else visual.previousPosition = { ...car.position };
       visual.previousYaw = car.yaw;
       visual.wheels.forEach((wheel, index) => {
         wheel.rotationQuaternion ??= Quaternion.Identity();
@@ -492,6 +509,7 @@ export class TransitRenderer {
     }
     this.buses.clear();
     this.cars.clear();
+    this.signals?.dispose();
     this.passengers.clear();
     this.displays.clear();
     this.carPack?.release();

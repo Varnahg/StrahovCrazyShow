@@ -5,7 +5,12 @@ import b06Site from "./data/cad-buildings/b06-site.json";
 import photoAlignment from "./data/cad-buildings/photo-alignment.json";
 import { osmAssetIdentity } from "./world-asset-identity";
 import type { Vec3 } from "./types";
-import { placeCadDoorDefinition, type CadDoorDefinition } from "./cad-doors";
+import {
+  CAD_DOOR_INTERACTION_RANGE, cadDoorPose, placeCadDoorDefinition,
+  type CadDoorDefinition, type CadDoorWorldDefinition,
+} from "./cad-doors";
+import { DORM_PLACEMENTS } from "./dorm-placements";
+import { DORM_COPIES_ENABLED } from "./dorm-mode";
 import {
   cadLocalToWorld,
   cadWorldToLocal,
@@ -65,18 +70,65 @@ export const CAD_BUILDINGS = [
     photoAlignment.buildings.b06.sourceRecipeSha256, photoAlignment.buildings.b06.placement),
 ] as const;
 
+// Keep the two original CAD exports identifiable. Replicas share their immutable
+// geometry and local part names but never the source building's world identity.
+const template = CAD_BUILDINGS[1];
+export const DORM_COPIES = DORM_COPIES_ENABLED ? DORM_PLACEMENTS.map(pose => {
+  const { id, osmId } = pose;
+  const identity = osmAssetIdentity("building","way",osmId);
+  const interactiveDoors: CadDoorDefinition[] = (template.model.interactiveDoors ?? []).map(door => {
+    if (!door.id.startsWith("b06:")) throw Error("Unexpected CAD door namespace");
+    return { ...door, id: id + door.id.slice(3), buildingId: id };
+  });
+  return {
+    ...template, ...pose, identity,
+    model: { ...template.model, id, identity: identity.key, interactiveDoors },
+    site: { ...template.site, id },
+  };
+}) : [];
+export const ALL_CAD_BUILDINGS = [...CAD_BUILDINGS, ...DORM_COPIES];
+const byBuilding = new Map<string,typeof ALL_CAD_BUILDINGS[number]>(
+  ALL_CAD_BUILDINGS.map(item => [item.id,item]),
+);
+
 /** Both the native render batches and Rapier use these exact authored poses. */
-export const CAD_DOOR_DEFINITIONS = CAD_BUILDINGS.flatMap(building =>
+export const CAD_DOOR_DEFINITIONS = ALL_CAD_BUILDINGS.flatMap(building =>
   (building.model.interactiveDoors ?? []).map(door => placeCadDoorDefinition(door, building.placement)),
 );
-export const CAD_DOOR_DEFINITION_HASH = CAD_BUILDINGS.find(building => building.id === "b06")!
-  .model.doorDefinitionHash ?? "0".repeat(64);
+// Pinned SHA-256 of [template door hash, placements] verified by the integration test.
+export const CAD_DOOR_DEFINITION_HASH = DORM_COPIES_ENABLED
+  ? "db4182cfbcdfc5eefdfd984667000d0d2db25a1ad3640d72cda4564ac4856a95"
+  : template.model.doorDefinitionHash ?? "0".repeat(64);
 
-const replacements = new Set<string>(CAD_BUILDINGS.map((building) => building.osmId));
+// Each door has just two discrete handle positions. Insert both into the
+// nearby cells once, in declaration order, so equal-distance ties stay stable.
+const doorStep = 4;
+const doorCell = (x: number,y: number,z: number) => x + 2048 * (z + 2048 * y);
+const doorBuckets = new Map<number, CadDoorWorldDefinition[]>();
+const noDoors: readonly CadDoorWorldDefinition[] = [];
+for (const door of CAD_DOOR_DEFINITIONS) {
+  const a = door.closedHandle, b = cadDoorPose(door,true).handle;
+  const lo = (p: number,q: number) => Math.floor((Math.min(p,q)-CAD_DOOR_INTERACTION_RANGE)/doorStep);
+  const hi = (p: number,q: number) => Math.floor((Math.max(p,q)+CAD_DOOR_INTERACTION_RANGE)/doorStep);
+  for (let x=lo(a.x,b.x); x<=hi(a.x,b.x); x++)
+    for (let y=lo(a.y,b.y); y<=hi(a.y,b.y); y++)
+      for (let z=lo(a.z,b.z); z<=hi(a.z,b.z); z++) {
+        const key=doorCell(x,y,z);
+        const bucket=doorBuckets.get(key);
+        if (bucket) bucket.push(door);
+        else doorBuckets.set(key,[door]);
+      }
+}
+export function cadDoorCandidatesAt(p: Readonly<Vec3>): readonly CadDoorWorldDefinition[] {
+  return doorBuckets.get(doorCell(Math.floor(p.x/doorStep),Math.floor(p.y/doorStep),
+    Math.floor(p.z/doorStep))) ?? noDoors;
+}
+
+const replacements = new Set<string>(ALL_CAD_BUILDINGS.map((building) => building.osmId));
 export const hasCadBuilding = (osmId: string) => replacements.has(osmId);
 
 export function cadDoorPosition(buildingId: string, doorId: string): Vec3 | undefined {
-  const building = CAD_BUILDINGS.find(item => item.id === buildingId);
+  const building = byBuilding.get(buildingId);
   const door = building?.model.doors.find(item => item.id === doorId);
   if (!building || !door) return undefined;
   const dx = door.closedEnd[0] - door.hinge[0], dy = door.closedEnd[1] - door.hinge[1];
@@ -88,7 +140,7 @@ export function cadDoorPosition(buildingId: string, doorId: string): Vec3 | unde
 }
 
 export function cadLevelHeight(buildingId: string, floorId: string, level = "main"): number | undefined {
-  const building = CAD_BUILDINGS.find(item => item.id === buildingId);
+  const building = byBuilding.get(buildingId);
   const floor = building?.model.floors.find(item => item.id === floorId);
   const height = level === "main" ? floor?.elevation : floor?.levelElevations?.[level];
   return building && height !== undefined ? height + building.placement.translation.y : undefined;
@@ -116,7 +168,7 @@ export function cadCollisionParts(): readonly CadCollisionPart[] {
   );
 }
 
-export const CAD_TERRAIN_CUTOUTS = CAD_BUILDINGS.flatMap((building) =>
+export const CAD_TERRAIN_CUTOUTS = ALL_CAD_BUILDINGS.flatMap((building) =>
   building.site.terrainCutouts.map((polygon) => ({
     id: `${building.id}:${polygon.id}`,
     loops: polygon.loops.map((ring) => ring.map(([x, z]) => {
@@ -126,10 +178,24 @@ export const CAD_TERRAIN_CUTOUTS = CAD_BUILDINGS.flatMap((building) =>
   })),
 );
 
+// Avoid scanning another building's floor polygons at every zone query.
+const zoneBounds = ALL_CAD_BUILDINGS.map(building => {
+  let minX=Infinity,minZ=Infinity,maxX=-Infinity,maxZ=-Infinity;
+  for (const {bounds} of building.site.supportSurfaces) {
+    for (const x of [bounds.minX,bounds.maxX]) for (const z of [bounds.minZ,bounds.maxZ]) {
+      const p=cadLocalToWorld({x,y:0,z},building.placement);
+      minX=Math.min(minX,p.x); minZ=Math.min(minZ,p.z);
+      maxX=Math.max(maxX,p.x); maxZ=Math.max(maxZ,p.z);
+    }
+  }
+  return {building,minX:minX-.01,minZ:minZ-.01,maxX:maxX+.01,maxZ:maxZ+.01};
+});
+
 /** position is the actor capsule center. The roof is outside unless another
  * actual modeled cover lies above it; open courtyards/shafts remain outside. */
 export function cadZoneAt(position: Vec3): string | undefined {
-  for (const building of CAD_BUILDINGS) {
+  for (const {building,minX,minZ,maxX,maxZ} of zoneBounds) {
+    if (position.x<minX || position.x>maxX || position.z<minZ || position.z>maxZ) continue;
     const local = cadWorldToLocal(position, building.placement);
     const space = cadSpaceAtLocalPosition(building.site, local);
     if (space) return `${building.id}:${space.floor}`;

@@ -49,6 +49,7 @@ function tinyWorld(options: { wall?: boolean; wallX?: number; recovery?: boolean
     // The pedestrian fixture has no driver. Actor.car still consults the
     // world's default car when Simulation.remove releases vehicle ownership.
     world, actors, car: { driverId: null }, walkingColliders: new Set<number>(), groundColliders: new Set<number>(),
+    disconnectVehicle: Simulation.prototype.disconnectVehicle,
     add(id: string, position: Vec3) { const actor = new Actor(runtime as unknown as Simulation, id, position); actors.set(id, actor); return actor; },
     remove(id: string) { removed++; Simulation.prototype.remove.call(runtime, id); },
     tick() {

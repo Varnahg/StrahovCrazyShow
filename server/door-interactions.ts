@@ -73,7 +73,7 @@ export class ServerDoorInteractions<C> {
     return this.pending.length;
   }
   snapshot(tick: number): CadDoorSnapshot {
-    return this.state.snapshot(tick);
+    return this.state.snapshotForTransport(tick);
   }
   /** actorId comes from authenticated server session, never from the payload. */
   receive(connection: C, actorId: string, raw: unknown): boolean {
@@ -104,12 +104,13 @@ export class ServerDoorInteractions<C> {
     if (this.disposed) return;
     if (!cadDoorTick(tick) || !Number.isFinite(nowMs))
       throw new Error("Invalid door flush clock");
+    if (!this.pending.length) return;
     const requests = this.pending;
     this.pending = [];
     this.pendingCounts.clear();
-    if (!requests.length) return;
-    // Same explicit current/next body trajectories for all decisions this tick.
-    const capsules = this.sim.doorCapsules();
+    // Collect current/next body trajectories once, only when an in-range
+    // request actually needs a sweep. A rejected packet never moves physics.
+    let capsules: readonly CadDoorCapsuleProbe[] | undefined;
     for (const { actorId, connection, request } of requests) {
       const actor = this.sim.actors.get(actorId);
       if (!actor || !this.transport.isCurrentConnection(connection, actorId))
@@ -127,8 +128,12 @@ export class ServerDoorInteractions<C> {
             state.open,
             actor.collider,
           ),
-        canChange: (door, _from, open) =>
-          this.sim.doorPhysics.guardChange(door.id, open, capsules, this.sim.doorObstacles()).allowed,
+        canChange: (door, _from, open) => {
+          capsules ??= this.sim.doorCapsules();
+          return this.sim.doorPhysics.guardChange(
+            door.id, open, capsules, this.sim.doorObstacles(),
+          ).allowed;
+        },
         apply: (id, open) => {
           this.sim.doorPhysics.apply(id, open);
         },

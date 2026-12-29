@@ -10,6 +10,9 @@ import type { Observer } from "@babylonjs/core/Misc/observable";
 import manifest from "../shared/data/assets/surfaces-manifest.json";
 import terrainManifest from "../shared/data/assets/terrain-materials-manifest.json";
 import { campusSurfaceArt, CampusSurfaceArtPlugin } from "./cinematic-art";
+import { CourtAsphaltPlugin, localAsphaltArt } from "./strahov-surface";
+import { createStreetWear, StreetWearPlugin } from "./strahov-surface-detail";
+import { MaterialProfile, textureQuality } from "./strahov-material-profile";
 import { registerDrapedGroundMaterial } from "./draped-ground-order";
 import {
   GroundCoverMaterialPlugin,
@@ -87,6 +90,9 @@ export function surfaceTexturePlan(metadata?: SurfaceMetadata | null) {
 /** Original CC0 channels describe generic material families; geometry and
  * appearance evidence remain in the campus reference atlas. */
 export class SurfacePack {
+  private readonly profile?: MaterialProfile;
+  private readonly asphalt = localAsphaltArt(globalThis.location);
+  private streetWear?: ReturnType<typeof createStreetWear>;
   private converted = new Map<Material, PBRMaterial>();
   private originals = new Map<PBRMaterial, Material>();
   private textures = new Map<string, Texture>();
@@ -105,6 +111,8 @@ export class SurfacePack {
   readonly stats = { meshVisits: 0, conversionPasses: 0, materialUpdates: 0 };
 
   constructor(private scene: Scene) {
+    const quality = textureQuality(globalThis.location);
+    if (quality) this.profile = new MaterialProfile(scene, quality);
     this.added = scene.onNewMeshAddedObservable.add((mesh) => this.track(mesh));
     this.removed = scene.onMeshRemovedObservable.add((mesh) => {
       this.pending.delete(mesh);
@@ -156,14 +164,21 @@ export class SurfacePack {
         original.subMaterials[i] = this.replace(original.subMaterials[i]);
       return original;
     }
-    if (!(original instanceof StandardMaterial)) return original;
+    if (!(original instanceof StandardMaterial)) {
+      if (this.profile && original instanceof PBRMaterial)
+        this.profile.apply(original);
+      return original;
+    }
     const existing = this.converted.get(original);
     if (existing) return existing;
     const plan = surfaceTexturePlan(original.metadata);
     if (!plan || original.alpha < 0.99) return original;
     const { family, kind, uScale, vScale } = plan;
-    const art =
-      kind === "soil" ? GROUND_SOIL_RESPONSE : campusSurfaceArt(kind)!;
+    const asphalt = kind === "asphalt" ? this.asphalt : undefined;
+    const mapped = asphalt && original.metadata.mappedStreetSurface === true;
+    const profile = mapped ? asphalt.reference : "vanickova";
+    const surfaceArt = asphalt ?? campusSurfaceArt(kind);
+    const art = kind === "soil" ? GROUND_SOIL_RESPONSE : surfaceArt!;
     const material = new PBRMaterial(original.name, this.scene);
     original.name += ":legacy";
     material.metadata = {
@@ -171,6 +186,7 @@ export class SurfacePack {
       physicallyBased: true,
       materialFamily: family.id,
       materialSurfaceKind: kind,
+      ...(asphalt && { asphaltReference: profile }),
       textureSource: family.source,
       textureLicense: manifest.license,
       authoredPavingJoints: plan.retainPavingJoints,
@@ -253,12 +269,14 @@ export class SurfacePack {
           smooth,
         }),
       );
-    } else
-      new CampusSurfaceArtPlugin(
-        material,
-        campusSurfaceArt(kind)!,
-        plan.retainPavingJoints,
-      );
+    } else if (profile === "ulice") {
+      new StreetWearPlugin(material, surfaceArt!, this.streetWear ??= createStreetWear(this.scene));
+      material.metadata.wearSource = "IPR Praha 2024-06-08, CC BY; local artistic wear, no measured depth";
+    } else {
+      const Plugin = profile === "dvur" ? CourtAsphaltPlugin : CampusSurfaceArtPlugin;
+      new Plugin(material, surfaceArt!, plan.retainPavingJoints);
+    }
+    this.profile?.apply(material);
     this.converted.set(original, material);
     this.originals.set(material, original);
     this.dryAlbedos.set(material, material.albedoColor.clone());
@@ -325,11 +343,14 @@ export class SurfacePack {
     this.pending.clear();
     for (const mesh of this.scene.meshes)
       mesh.material = this.originalMaterial(mesh.material);
+    this.profile?.dispose();
     for (const [original, material] of this.converted) {
       original.name = material.name;
       material.dispose(false, false);
     }
     for (const texture of this.textures.values()) texture.dispose();
+    this.streetWear?.dispose();
+    this.streetWear = undefined;
     this.converted.clear();
     this.originals.clear();
     this.textures.clear();

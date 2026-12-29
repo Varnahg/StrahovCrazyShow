@@ -183,6 +183,56 @@ test("queued checks ignore stale mesh revisions and are cancelled with the scene
   assert.equal(f.state().checks, 0);
 });
 
+test("unchanged pending pipelines yield draws but not checks or both acceptance renders", async () => {
+  let ready = false, checks = 0;
+  const f = fixture({timeoutMs: 2000, batchSize: 10,
+    effectsReady() { checks++; return ready; }, canWaitForPipeline: () => !ready});
+  const pending = f.start();
+  f.tick();
+  for (let i=0; i<99; i++) f.tick();
+  assert.equal(checks,99);
+  assert.equal(f.state().renders,1);
+  f.tick();
+  assert.equal(f.state().renders,2,"periodic retry after 100 ms");
+  ready = true;
+  f.tick();
+  assert.equal(f.state().renders,3,"immediate response");
+  f.finish();
+  const result = await pending;
+  assert.equal(result.status,"complete");
+  assert.equal(result.stages[0].renders,4);
+  assert.ok(result.stages.every(s=>s.lastState?.readyRenders===2));
+});
+
+test("a revision change retries now and waiting cannot bypass the deadline", async () => {
+  const f = fixture({batchSize: 10, effectsReady:()=>false, canWaitForPipeline:()=>true});
+  const pending=f.start();
+  f.tick(); f.tick();
+  assert.equal(f.state().renders,1);
+  f.settings(2); f.tick();
+  assert.equal(f.state().renders,2);
+  f.timeout();
+  const result=await pending;
+  assert.equal(result.status,"timeout");
+  assert.equal(result.stages[0].restarts,1);
+  assert.equal(f.state().loop,false);
+  assert.equal(f.state().restores,1);
+});
+
+test("no GPU wait for a mesh retry or a nonpipeline readiness failure", async () => {
+  let meshReady=false, waiting=true;
+  const f=fixture({batchSize:10,check:()=>meshReady,effectsReady:()=>false,canWaitForPipeline:()=>waiting});
+  const pending=f.start();
+  f.tick(); f.tick();
+  assert.equal(f.state().renders,2);
+  meshReady=true; f.tick();
+  assert.equal(f.state().renders,2);
+  waiting=false; f.tick();
+  assert.equal(f.state().renders,3);
+  f.dispose();
+  assert.equal((await pending).status,"disposed");
+});
+
 test("bounded batches and exactly one owned loop prepare the finite light counts with actual ready draws", async () => {
   const f = fixture();
   const pending = f.start();

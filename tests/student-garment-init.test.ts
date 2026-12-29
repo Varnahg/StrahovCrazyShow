@@ -40,9 +40,7 @@ test("new garment materials avoid repeated traversal of foreign draw wrappers an
         const skeleton = rig.skinnedBody!.skeleton, head = rig.head.getChildMeshes();
         foreignVisits = 0;
         const result = installStudentGarments(scene, rig, config);
-        // Sixteen real foreign draw wrappers, two new garment materials. Public
-        // batch leaves one final markDirty scan per new material; stock does 11.
-        assert.ok(foreignVisits <= 32, "configuration should scan each foreign wrapper at most once per new material");
+        assert.equal(foreignVisits, 0, "new garment materials have no bindings to invalidate");
         assert.equal(rig.skinnedBody!.skeleton, skeleton);
         assert.deepEqual(rig.head.getChildMeshes(), head);
         const garments = garmentMeshes(rig);

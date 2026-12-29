@@ -62,6 +62,8 @@ function sameCar(a: VehicleState | undefined, b: VehicleState) {
     a.id === b.id &&
     a.driverId === b.driverId &&
     a.parked === b.parked &&
+    a.flying === b.flying && a.unavailable === b.unavailable &&
+    a.jetCharge === b.jetCharge && a.jetThrust === b.jetThrust && a.jetDrive === b.jetDrive &&
     a.sleeping === b.sleeping &&
     a.steering === b.steering &&
     sameVector(a.position, b.position) &&

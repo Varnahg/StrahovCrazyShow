@@ -66,6 +66,15 @@ export class CarPack {
       assetId: manifest.assetId,
       depthCaster: false,
     };
+    // Jen zdroje patří pod tento uzel. Živé instance mají vlastní kořeny
+    // a samy registrují vybraný LOD. WebGPU drží seznamy zvlášť pro každý průchod.
+    const engine = scene.getEngine();
+    const url = globalThis.location;
+    if (engine.isWebGPU && engine.compatibilityMode && !engine.snapshotRendering &&
+        url && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+      const values = new URLSearchParams(url.search).getAll("carTemplates");
+      if (values.length === 1 && values[0] === "1") this.root.setEnabled(false);
+    }
   }
   static async load(scene: Scene, options: CarPackOptions = {}) {
     const pack = new CarPack(scene);

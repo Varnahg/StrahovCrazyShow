@@ -32,7 +32,7 @@ import {
 import { B6_LAYOUT } from "../shared/b6-interior";
 import { buildLandmarkReality } from "./landmark-reality";
 import { LANDMARK_BUILDING_REPLACEMENTS } from "../shared/landmark-reality";
-import { hasCadBuilding, CAD_BUILDINGS, cadCollisionParts, cadLevelHeight } from "../shared/cad-buildings";
+import { hasCadBuilding, CAD_BUILDINGS, DORM_COPIES, cadCollisionParts, cadLevelHeight } from "../shared/cad-buildings";
 import { TERRAIN_COVERAGE } from "../shared/world";
 import { buildPhotogrammetryEntranceRepair } from "./photogrammetry-repairs";
 import { buildPhotogrammetryGroundRepairs } from "./photogrammetry-ground";
@@ -155,7 +155,8 @@ export function buildWorld(
     osmAssetIdentity("building", "way", "53929071"),
     { x: 8, y: B6_LAYOUT.foundationOffset, z: -55 },
   );
-  const numberRoot = options.instanceDormBlocks && !options.photogrammetry && hasCadBuilding("53929071")
+  const numberRoot = (DORM_COPIES.length > 0 || options.instanceDormBlocks) &&
+    !options.photogrammetry && hasCadBuilding("53929071")
     ? getB6Root() : undefined;
   const architecture = options.photogrammetry
     ? undefined

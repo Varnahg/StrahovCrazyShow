@@ -1,3 +1,5 @@
+import { DORM_COPIES_ENABLED } from "./dorm-mode.ts";
+
 /** Model-local metres, Y up. Placement is a rigid Babylon-compatible Y rotation. */
 export type CadPoint3 = Readonly<{ x: number; y: number; z: number }>;
 export type CadPlacement = Readonly<{ translation: CadPoint3; yaw: number }>;
@@ -118,19 +120,61 @@ export function cadSurfaceHeightAtXZ(surface: CadSurface, x: number, z: number):
   return surface.plane.a * x + surface.plane.b * z + surface.plane.c;
 }
 
+// Replicas share immutable local arrays. Keep each candidate list in source
+// order, including both cells at a seam, so tied heights pick the same face.
+type SurfaceGrid = Map<number, Map<number, CadSurface[]>>;
+const surfaceGrids = new WeakMap<readonly CadSurface[], SurfaceGrid | null>();
+const cellAt = (metres: number) => Math.floor(metres / 2);
+const emptyCell: readonly CadSurface[] = [];
+
+function buildSurfaceGrid(surfaces: readonly CadSurface[]): SurfaceGrid | null {
+  const rows: SurfaceGrid = new Map();
+  // Bound memory for unexpectedly large drawings. A null index keeps the
+  // original full query without retrying construction on every frame.
+  let remaining = 32_768;
+  for (const surface of surfaces) {
+    const b = surface.bounds;
+    const left = cellAt(b.minX - EDGE_EPSILON), right = cellAt(b.maxX + EDGE_EPSILON);
+    const top = cellAt(b.minZ - EDGE_EPSILON), bottom = cellAt(b.maxZ + EDGE_EPSILON);
+    if (![left, right, top, bottom].every(Number.isSafeInteger) || left > right || top > bottom) return null;
+    remaining -= (right - left + 1) * (bottom - top + 1);
+    if (remaining < 0) return null;
+    for (let z = top; z <= bottom; z++) {
+      let row = rows.get(z);
+      if (!row) rows.set(z, row = new Map());
+      for (let x = left; x <= right; x++) {
+        const bucket = row.get(x);
+        if (bucket) bucket.push(surface);
+        else row.set(x, [surface]);
+      }
+    }
+  }
+  return rows;
+}
+
+function candidates(surfaces: readonly CadSurface[], point: CadPoint3) {
+  if (!DORM_COPIES_ENABLED) return surfaces;
+  let grid = surfaceGrids.get(surfaces);
+  if (grid === undefined) {
+    grid = buildSurfaceGrid(surfaces);
+    surfaceGrids.set(surfaces, grid);
+  }
+  return grid ? grid.get(cellAt(point.z))?.get(cellAt(point.x)) ?? emptyCell : surfaces;
+}
+
 /** Query Actor.position (capsule centre), not feet. Jumping keeps the same covered space. */
 export function cadSpaceAtLocalPosition(site: CadBuildingSite, center: CadPoint3): CadSpace | undefined {
   if (!Number.isFinite(center.y)) return undefined;
   let support: CadSurface | undefined, cover: CadSurface | undefined;
   let supportHeight = -Infinity, coverHeight = Infinity;
-  for (const surface of site.supportSurfaces) {
+  for (const surface of candidates(site.supportSurfaces, center)) {
     const height = cadSurfaceHeightAtXZ(surface, center.x, center.z);
     if (height !== undefined && height <= center.y + HEIGHT_EPSILON && height > supportHeight) {
       support = surface;
       supportHeight = height;
     }
   }
-  for (const surface of site.coverSurfaces) {
+  for (const surface of candidates(site.coverSurfaces, center)) {
     const height = cadSurfaceHeightAtXZ(surface, center.x, center.z);
     if (height !== undefined && height >= center.y - HEIGHT_EPSILON && height < coverHeight) {
       cover = surface;

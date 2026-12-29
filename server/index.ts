@@ -24,6 +24,9 @@ import {
 } from "./session-lifecycle";
 import { sanitizeProfile, cleanText } from "../shared/profile";
 import { initPhysics, Simulation } from "../shared/simulation";
+import { atRaceEntry } from "../shared/race/entry";
+import { Minigames } from "./minigames";
+import { RaceManager } from "./race/manager";
 import {
   CAD_DOOR_DEFINITIONS,
   CAD_DOOR_DEFINITION_HASH,
@@ -108,9 +111,11 @@ const sessions = new Map<
 const issueRates = new Map<string, number[]>();
 let worldId = "";
 let singletonRoomId: string | undefined;
-const publicPresence = createPublicPresenceHandler(() => store.players.size);
+const publicPresence = createPublicPresenceHandler(() => store.players.size + (activeRoom?.minigames.size ?? 0));
 await initPhysics();
 class StrahovRoom extends Room {
+  readonly minigames = new Minigames<Client>();
+  private race?: RaceManager;
   autoDispose = false;
   // Inputs arrive in 30 packets/s; this cap also bounds otherwise unknown messages.
   maxMessagesPerSecond = 150;
@@ -146,7 +151,7 @@ class StrahovRoom extends Room {
       yaw: this.carYaw,
       parked: car.parked,
       state: car.capture(),
-    });
+    }, { except: this.minigames.absent });
   }
   emoteExpiry = new Map<string, number>();
   private readonly accountCheckpoints = new Map<string, Checkpoint>();
@@ -155,14 +160,71 @@ class StrahovRoom extends Room {
   doorInteractions!: ServerDoorInteractions<Client>;
 
   private onGameMessage<T = any>(message: GameMessage, handle: (client: Client, value: T) => void) {
-    if (!production) {
-      this.onMessage(message, handle);
-      return;
-    }
     this.onMessage<T>(message, (client, value) => {
-      production.received(message);
+      if (this.minigames?.has(client.auth.id)) return;
+      production?.received(message);
       handle(client, value);
     });
+  }
+
+  private handleRace(client: Client, payload: unknown) {
+    const id = client.auth.id;
+    if (this.connections.get(id) !== client) return;
+    if (this.minigames.has(id)) {
+      this.minigames.handle(id, client, payload);
+      return;
+    }
+    if (!payload || typeof payload !== "object" || !("type" in payload) ||
+        payload.type !== "join" || !store.rate(id, "race-join", 3, 3000)) return;
+    const player = store.players.get(id), actor = this.sim.actors.get(id);
+    if (!player || !actor || actor.vehicle || !actor.grounded ||
+        !atRaceEntry(actor.position, this.sim.surfaceHeight(actor.position.x, actor.position.z))) {
+      client.send("race", { type: "error", reason: "Přijď pěšky k závodní bráně na centrálním parkovišti." });
+      return;
+    }
+    this.race ??= new RaceManager(
+      (who, event) => this.connections.get(who)?.send("race", event),
+      (who, heat, reason) => this.returnFromRace(who, heat, reason),
+    );
+    if (!this.minigames.enter(client, this.race, player, actor.capture())) {
+      client.send("race", { type: "error", reason: "Závod už běží nebo je obsazený. Zkus další rozjížďku." });
+      return;
+    }
+    this.captureCheckpoint(id);
+    this.doorInteractions.forgetActor(id);
+    this.emoteExpiry.delete(id);
+    this.inputQueues.delete(id);
+    this.sim.remove(id);
+    store.players.delete(id);
+    this.broadcastPresence();
+    this.syncSocial();
+  }
+
+  private returnFromRace(id: string, heat: number, reason: string) {
+    const client = this.connections.get(id);
+    if (!client) return;
+    const visit = this.minigames.take(id, client);
+    if (!visit) return;
+    const { returnState, player } = visit;
+    const actor = this.sim.add(id);
+    const safe = this.sim.safeWalkingPosition(actor, returnState.position);
+    if (safe) actor.resetOnFoot(safe, returnState.yaw);
+    else this.sim.respawnActor(id);
+    const queue = new TimelineInputQueue(++this.nextInputEpoch, this.simulationClock.tick);
+    this.inputQueues.set(id, queue);
+    player.emote = "";
+    synchronizePlayer(player, actor, queue.ack);
+    store.players.set(id, player);
+    // The client retires the race view first. Doors must precede the new
+    // authority epoch and the next motion delta needs a complete baseline.
+    client.send("race", { type: "left", heat, reason });
+    this.sendWorldState(client);
+    client.send("events", store.events);
+    client.send("activity", store.activity);
+    this.sendAuthority(client, true, "client-request");
+    this.sendMotionKeyframe(client);
+    this.broadcastPresence();
+    this.syncSocial();
   }
 
   onCreate() {
@@ -172,6 +234,7 @@ class StrahovRoom extends Room {
       );
     singletonRoomId = this.roomId;
     activeRoom = this;
+    this.onMessage<unknown>("race", (client, payload) => this.handleRace(client, payload));
     this.doorInteractions = new ServerDoorInteractions(
       this.sim,
       CAD_DOOR_DEFINITIONS,
@@ -180,7 +243,7 @@ class StrahovRoom extends Room {
         isCurrentConnection: (client, id) =>
           this.connections.get(id) === client && this.inputQueues.has(id),
         sendResult: (client, result) => client.send("doorResult", result),
-        broadcastDelta: (delta) => this.broadcast("doorDelta", delta),
+        broadcastDelta: (delta) => this.broadcast("doorDelta", delta, { except: this.minigames.absent }),
       },
     );
     const receiveInputs = (c: Client, raws: unknown[]) => {
@@ -351,13 +414,13 @@ class StrahovRoom extends Room {
     this.onGameMessage("saveEvent", (c, d) =>
       this.safe(c, () => {
         if (store.saveEventChange(c.auth.id, d).changed)
-          this.broadcast("events", store.events);
+          this.broadcast("events", store.events, { except: this.minigames.absent });
       }),
     );
     this.onGameMessage("cancelEvent", (c, d) =>
       this.safe(c, () => {
         if (store.cancelEvent(c.auth.id, cleanText(d?.id, 80)))
-          this.broadcast("events", store.events);
+          this.broadcast("events", store.events, { except: this.minigames.absent });
       }),
     );
     this.onGameMessage("emote", (c, d) => {
@@ -365,7 +428,7 @@ class StrahovRoom extends Room {
       const p = store.players.get(c.auth.id)!;
       p.emote = ["👋", "❤️", "🎉", "👍"].includes(d) ? d : "👋";
       this.emoteExpiry.set(p.id, Date.now() + 3500);
-      this.broadcast("emote", { id: p.id, emote: p.emote });
+      this.broadcast("emote", { id: p.id, emote: p.emote }, { except: this.minigames.absent });
     });
     this.onGameMessage("vehicle", (c) =>
       this.safe(c, () => {
@@ -378,7 +441,7 @@ class StrahovRoom extends Room {
         const car = a.vehicle ? a.car : this.sim.nearestCar(a.position);
         if (!car) throw new Error("Dojdi k autu.");
         if (a.vehicle) {
-          if (!vehicleExitAllowed(a.speed))
+          if (!vehicleExitAllowed(car.exitSpeed))
             throw new Error("Nejdřív zastav auto.");
           const exit = this.sim.exitPosition(a);
           if (!exit)
@@ -435,19 +498,19 @@ class StrahovRoom extends Room {
       this.safe(c, () => {
         const result = store.findChange(c.auth.id, Number(d));
         if (result.completed) this.award("Průzkumník kopce");
-        if (result.changed) this.broadcast("activity", store.activity);
+        if (result.changed) this.broadcast("activity", store.activity, { except: this.minigames.absent });
       }),
     );
     this.onGameMessage("quizStart", (c, d) =>
       this.safe(c, () => {
         if (store.startQuiz(c.auth.id, d))
-          this.broadcast("activity", store.activity);
+          this.broadcast("activity", store.activity, { except: this.minigames.absent });
       }),
     );
     this.onGameMessage("quizAnswer", (c, d) =>
       this.safe(c, () => {
         if (store.answer(c.auth.id, Number(d)))
-          this.broadcast("activity", store.activity);
+          this.broadcast("activity", store.activity, { except: this.minigames.absent });
       }),
     );
     this.setSimulationInterval(() => {
@@ -460,7 +523,7 @@ class StrahovRoom extends Room {
           const p = store.players.get(id);
           if (p) {
             p.emote = "";
-            this.broadcast("emote", { id, emote: "" });
+            this.broadcast("emote", { id, emote: "" }, { except: this.minigames.absent });
           }
         }
       const result = this.simulationClock.advance(
@@ -480,6 +543,7 @@ class StrahovRoom extends Room {
           }
           this.doorInteractions.flush(tick, now);
           this.sim.tick(time);
+          if (this.minigames.size) this.minigames.step();
         },
         (plan) => {
           if (plan.dropped > 0)
@@ -492,12 +556,18 @@ class StrahovRoom extends Room {
         synchronizePlayer(p, a);
       }
       if (store.tick()) {
-        this.broadcast("activity", store.activity);
+        this.broadcast("activity", store.activity, { except: this.minigames.absent });
         if (!store.activity.quiz.running) this.award("Kvízový nadšenec");
       }
       if (result.dropped > 0)
         for (const [id, queue] of this.inputQueues)
           this.resetInputEpoch(id, queue);
+      // The room advances all drivers together. During catch-up publish only
+      // the last complete route sample, never the positions of their blockers.
+      if (result.steps > 0 && this.inputQueues.size) {
+        const traffic = this.sim.roadTraffic.takePacket();
+        if (traffic) this.broadcast("traffic", traffic, { except: this.minigames.absent });
+      }
       this.networkClockTiming.record({
         elapsedMs: elapsed * 1000,
         cpuMs: performance.now() - now,
@@ -512,12 +582,13 @@ class StrahovRoom extends Room {
           tick: this.simulationClock.tick, elapsedMs: elapsed * 1000, steps: result.steps,
           droppedMs: result.dropped * 1000, cpuMs: performance.now() - now,
         });
-        if (this.clients.length) {
-          production?.motionBroadcast(this.clients.length);
+        if (this.inputQueues.size) {
+          production?.motionBroadcast(this.inputQueues.size);
           wireTrace?.record("server-motion-broadcast", { tick: this.simulationClock.tick, connections: this.clients.length });
           this.broadcast(
             "motion",
             this.motionEncoder.encode(this.captureMotion()),
+            { except: this.minigames.absent },
           );
         }
         for (const c of this.clients)
@@ -542,7 +613,7 @@ class StrahovRoom extends Room {
             (e) => e.owner && e.endsAt > Date.now() - 86400000,
           ),
         ];
-        this.broadcast("events", store.events);
+        this.broadcast("events", store.events, { except: this.minigames.absent });
         if (store.pruneAttendance()) this.syncSocial();
       }
       const changes = store.forgetIdentities(
@@ -550,7 +621,7 @@ class StrahovRoom extends Room {
         Boolean(accounts),
       );
       if (changes.social) this.syncSocial();
-      if (changes.activity) this.broadcast("activity", store.activity);
+      if (changes.activity) this.broadcast("activity", store.activity, { except: this.minigames.absent });
       store.pruneChatOrigins();
       pruneRateWindows(issueRates, SESSION_ISSUE_WINDOW_MS);
       void gateway?.prune().catch(reportAccountFailure);
@@ -685,22 +756,26 @@ class StrahovRoom extends Room {
       activity: store.activity,
       ...(account ? { rewards: account.rewards } : {}),
     });
-    client.send("car", {
-      ...this.carPosition,
-      yaw: this.carYaw,
-      parked: this.sim.car.parked,
-      state: this.sim.car.capture(),
-    });
+    this.sendWorldState(client);
     this.broadcastPresence();
     this.syncSocial();
     this.sendAuthority(client, true, "join");
     this.sendMotionKeyframe(client);
     production?.playerJoin(client.ref);
   }
+  private sendWorldState(client: Client) {
+    client.send("car", {
+      ...this.carPosition,
+      yaw: this.carYaw,
+      parked: this.sim.car.parked,
+      state: this.sim.car.capture(),
+    });
+  }
   onLeave(client: Client, code?: number) {
     const id = client.auth?.id,
       a = this.sim.actors.get(id);
     if (this.connections.get(id) !== client) return;
+    const visit = this.minigames.take(id, client, true);
     production?.playerLeave(client.ref, code);
     const login: Login | undefined = client.auth.login;
     if (login) {
@@ -710,6 +785,7 @@ class StrahovRoom extends Room {
       if (tracked) tracked.expires = Date.now() + SESSION_RECONNECT_TTL_MS;
     }
     const session = sessions.get(client.auth.token);
+    if (session && visit) session.savedState = visit.returnState;
     if (a && session) {
       session.savedState = a.capture();
       if (a.vehicle)
@@ -723,11 +799,10 @@ class StrahovRoom extends Room {
           grounded: false,
         };
     }
-    if (a?.vehicle) {
-      const car = a.car;
-      a.setVehicle(false);
-      this.publishCar(car);
-    }
+    // The simulation owns both a safe landing and a delayed return if all
+    // bays are blocked. Publish the release before discarding the driver.
+    const releasedCar = a && this.sim.disconnectVehicle(a);
+    if (releasedCar) this.publishCar(releasedCar);
     this.connections.delete(id);
     this.doorInteractions.forgetActor(id);
     this.emoteExpiry.delete(id);
@@ -740,6 +815,7 @@ class StrahovRoom extends Room {
     this.syncSocial();
   }
   onDispose() {
+    this.minigames.dispose();
     this.doorInteractions?.dispose();
     this.sim.dispose();
     if (singletonRoomId === this.roomId) {
@@ -751,7 +827,8 @@ class StrahovRoom extends Room {
   updateAccountProfile(id: string, profile: Profile) {
     const client = this.connections.get(id);
     if (client?.auth.login) {
-      Object.assign(store.players.get(id)!, profile);
+      const player = store.players.get(id) ?? this.minigames.player(id);
+      if (player) Object.assign(player, profile);
       this.broadcastPresence();
     }
     this.syncSocial();
@@ -773,13 +850,14 @@ class StrahovRoom extends Room {
   }
   private award(name: string) {
     if (!accounts) {
-      for (const client of this.clients) client.send("reward", name);
+      this.broadcast("reward", name, { except: this.minigames.absent });
       return;
     }
-    const ids = [...this.connections.keys()];
+    const ids = [...this.connections.keys()].filter(id => !this.minigames.has(id));
     if (!ids.length) return;
     void accounts.run("reward", ids, name).then(awarded => {
-      for (const id of awarded) this.connections.get(id)?.send("reward", name);
+      for (const id of awarded)
+        if (!this.minigames.has(id)) this.connections.get(id)?.send("reward", name);
     }, reportAccountFailure);
   }
   private captureCheckpoint(id: string) {
@@ -836,6 +914,7 @@ class StrahovRoom extends Room {
       const accepted = store.deliverChat(sender, data?.channel, data?.text, data?.replyTo, (to, message) => {
         const target = this.connections.get(to);
         if (
+          this.minigames?.has(to) ||
           !(target instanceof WebSocketClient) ||
           target.readyState !== target.ref.OPEN
         ) return false;
@@ -973,11 +1052,11 @@ class StrahovRoom extends Room {
     c.send("motion", this.motionEncoder.keyframe(this.captureMotion()));
   }
   broadcastPresence() {
-    this.broadcast("presence", [...store.players.values()]);
+    this.broadcast("presence", [...store.players.values()], { except: this.minigames.absent });
   }
   syncSocial(ids: Iterable<string> = this.connections.keys()) {
     for (const id of ids)
-      this.connections.get(id)?.send("social", store.privateState(id));
+      if (!this.minigames.has(id)) this.connections.get(id)?.send("social", store.privateState(id));
   }
 }
 const http = createServer();

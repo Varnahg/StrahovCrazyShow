@@ -5,6 +5,8 @@ import { Scene } from "@babylonjs/core/scene";
 import map from "../shared/data/map.json";
 import transit from "../shared/data/transit.json";
 import groundFixture from "./fixtures/static-ground-source.json";
+import { dormStreetDelta, overlapDepth } from "./helpers/traffic-street-audit";
+import { DORM_COPIES_ENABLED } from "../shared/dorm-mode";
 import {
   STREETS,
   STREET_FEATURES,
@@ -81,10 +83,36 @@ test("source tags retain named streets, a real width, underground exclusion and 
   assert(!STREET_FEATURES.some((f) => f.tags.tunnel === "yes"));
 });
 
+test("native DMR half-cells distinguish B4's added apron, interior cut and unaffected streets", () => {
+  const delta = (x: number, z: number) => dormStreetDelta([{
+    outer: [[x, z], [x + 4, z], [x, z + 4]], holes: [], area: 8,
+  }]);
+  const unchanged = { triangles: 0, vertices: 0 };
+  // The NW half of a 4 m cell becomes sixteen 1 m half-cells. Inside
+  // the cutout its only face is removed, with no new fragment vertices.
+  assert.deepEqual(delta(100, 100), DORM_COPIES_ENABLED ? { triangles: 15, vertices: 45 } : unchanged);
+  assert.deepEqual(delta(84, 68), DORM_COPIES_ENABLED ? { triangles: -1, vertices: 0 } : unchanged);
+  assert.deepEqual(delta(-100, -150), unchanged);
+});
+
+test("measure the entire overlap on both sides of the seam, not only its centroid", () => {
+  const half = (left: number, right: number) => ({
+    outer: [[left, 0], [right, 0], [right, 1], [left, 1]] as [number, number][],
+    holes: [], area: right - left,
+  });
+  const depth = (x: number) => overlapDepth(
+    [[-0.002, 0.1], [x, 0.4], [x, 0.6]], [half(0, 1)], [half(-1, x)],
+  );
+  assert.ok(depth(0.0011) <= MATERIAL_ROUNDING_ERROR);
+  // The centroid is just 0.34 mm from the seam but the overlap is 1.5 mm.
+  assert.ok(depth(0.0015) > MATERIAL_ROUNDING_ERROR);
+});
+
 test("joined pavement has upward triangle normals, preserves holes and avoids footprint interiors", () => {
   let triangles = 0,
     roundingSlivers = 0,
-    maxSliverWidth = 0;
+    maxSliverWidth = 0,
+    maxOverlapDepth = 0;
   for (const surface of STREET_SURFACES) {
     const data = streetVertexData(surface.polygons, undefined, surface.material === "asphalt");
     const positions = data.positions as number[],
@@ -131,13 +159,22 @@ test("joined pavement has upward triangle normals, preserves holes and avoids fo
             boundaryDistance(x, z, [p.outer, ...p.holes]),
           ),
         );
+        // A 1 m landing cell can split a face exactly across a rounded
+        // boundary. Its full altitude includes the non-overlapping part.
+        // Bound every vertex of the true intersection against BOTH edges.
+        const depth = overlapDepth(
+          [a, b, c].map(n => [positions[n], positions[n + 2]]),
+          STREET_SURFACES.find(s => s.material === mappedMaterial)!.polygons,
+          surface.polygons,
+        );
         assert(
-          width <= MATERIAL_ROUNDING_ERROR &&
+          depth <= MATERIAL_ROUNDING_ERROR &&
             edgeDistance <= MATERIAL_ROUNDING_ERROR,
-          `meaningful overlapping materials ${surface.material}/${mappedMaterial} at ${x},${z}; triangle width=${width},boundary=${edgeDistance}`,
+          `meaningful overlapping materials ${surface.material}/${mappedMaterial} at ${x},${z}; triangle width=${width},overlap=${depth},boundary=${edgeDistance}`,
         );
         roundingSlivers++;
         maxSliverWidth = Math.max(maxSliverWidth, width);
+        maxOverlapDepth = Math.max(maxOverlapDepth, depth);
       }
       for (const bounds of buildingBounds) {
         if (
@@ -169,6 +206,7 @@ test("joined pavement has upward triangle normals, preserves holes and avoids fo
     triangles,
     roundingSlivers,
     maxSliverWidth,
+    maxOverlapDepth,
     sourceCoordinateQuantum: STREET_QUANTUM,
   });
 });
@@ -177,8 +215,11 @@ test("asphalt compaction reduces real render indices while retaining source attr
   const { polygons } = STREET_SURFACES.find((surface) => surface.material === "asphalt")!;
   const reference = streetVertexData(polygons);
   const compact = streetVertexData(polygons, undefined, true);
-  assert.equal(reference.indices!.length / 3, 104_301);
-  assert.equal(compact.indices!.length / 3, 95_863);
+  const delta = dormStreetDelta(polygons);
+  // Full DMR faces outside the extra cutouts retain the same 8,438
+  // reductions. A clipped or refined cell must not be reassembled.
+  assert.equal(reference.indices!.length / 3, 104_301 + delta.triangles);
+  assert.equal(compact.indices!.length / 3, 95_863 + delta.triangles);
   assert.deepEqual(compact.positions, reference.positions);
   assert.deepEqual(compact.normals, reference.normals);
   assert.deepEqual(compact.uvs, reference.uvs);
@@ -354,11 +395,11 @@ test("mapped and photo-interpreted lamps share exact pole/base collisions and un
     const mesh = result.meshes.find(
       (candidate) => candidate.name === entry.name,
     )!;
-    const canonical = streetVertexData(
-      entry.sourcePolygonIndices.map((index) => originalGravel.polygons[index]),
-    );
-    assert.equal(mesh.getTotalVertices(), entry.vertices);
-    assert.equal(mesh.getTotalIndices() / 3, entry.triangles);
+    const polygons = entry.sourcePolygonIndices.map(index => originalGravel.polygons[index]);
+    const canonical = streetVertexData(polygons);
+    const delta = dormStreetDelta(polygons);
+    assert.equal(mesh.getTotalVertices(), entry.vertices + delta.vertices);
+    assert.equal(mesh.getTotalIndices() / 3, entry.triangles + delta.triangles);
     for (const [kind, values] of [
       ["position", canonical.positions],
       ["normal", canonical.normals],

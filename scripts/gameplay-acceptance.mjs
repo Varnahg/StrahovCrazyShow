@@ -9,16 +9,20 @@ import { assessFrameSample, DEFAULT_FRAME_ACCEPTANCE, gameplayAcceptancePolicy, 
 const finite = value => typeof value === "number" && Number.isFinite(value);
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const point = value => value && [value.x, value.y, value.z].every(finite);
+const motionSpeed = context => context.vehicle === true ? Math.abs(context.speed) : context.speed;
 const hashPattern = /^[a-f0-9]{64}$/;
 const sessionPattern = /^[a-f0-9-]{36}$/i;
 
-/** Omezený agregátor původních záznamů. Uchovává jen intervaly (nejvýše
- * MAX_ACCEPTANCE_FRAMES) a čítače; neukládá kopii resource/LoAF/raw payloadů. */
+/** Omezený agregátor uchovává intervaly (nejvýše MAX_ACCEPTANCE_FRAMES),
+ * čítače, minulý vzorek a dosud nepřiřazené časy korekcí. onMotion dostane
+ * po započtení úseku oba původní kontexty pouze ke čtení. */
 export class GameplayAcceptanceCollector {
-  constructor({ sourceHash, policy = {} }) {
+  constructor({ sourceHash, policy = {}, onMotion }) {
     if (!hashPattern.test(sourceHash ?? "")) throw new Error("Expected explicit sourceHash");
+    if (onMotion !== undefined && typeof onMotion !== "function") throw new TypeError("Expected onMotion callback");
     this.sourceHash = sourceHash;
     this.policy = gameplayAcceptancePolicy(policy);
+    this.onMotion = onMotion;
     this.frames = [];
     this.issues = new Map();
     this.sessionId = null;
@@ -43,7 +47,7 @@ export class GameplayAcceptanceCollector {
     this.resyncEvents = 0;
     this.correctionEvents = 0;
     this.maxCorrectionMetres = 0;
-    this.motionBarrier = 0;
+    this.motionBarriers = [];
     this.browserVisible = null;
     this.hiddenAtMs = null;
     this.hiddenIntervals = [];
@@ -119,11 +123,13 @@ export class GameplayAcceptanceCollector {
       }
     }
     if (kind === "network-correction" && this.browserVisible !== false) {
-      if (typeof data.resync !== "boolean" || data.correctionAvailable !== true || !finite(data.correctionMetres) || data.correctionMetres < 0) {
+      const valid = typeof data.resync === "boolean" && data.correctionAvailable === true &&
+        finite(data.correctionMetres) && data.correctionMetres >= 0;
+      if (!valid || data.resync || data.correctionMetres >= 0.35) this.motionBarriers.push(atMs);
+      if (!valid) {
         this.issue("invalid-correction", "Korekce nemá známou platnou vzdálenost nebo typ."); return;
       }
       if (data.resync) this.resyncEvents++;
-      if (data.resync || data.correctionMetres >= 0.35) this.motionBarrier++;
       this.correctionEvents++;
       this.maxCorrectionMetres = Math.max(this.maxCorrectionMetres, data.correctionMetres);
     }
@@ -153,7 +159,8 @@ export class GameplayAcceptanceCollector {
     if (Math.abs(sum - (data.toMs - data.fromMs)) > intervals.length * 0.11 + 1)
       this.issue("window-duration", "Intervaly neodpovídají délce snímkového okna.");
     const previous = this.previousWindow;
-    if (previous && data.fromMs < previous.toMs - 1)
+    const overlap = previous && data.fromMs < previous.toMs - 1;
+    if (overlap)
       this.issue("window-overlap", "Snímková okna se překrývají nebo jsou duplicitní.");
     const eligible = data.visibility === "visible" && !data.afterVisibilityChange && data.fromMs >= this.readyAtMs;
     const contiguous = eligible && previous?.eligible && data.fromMs <= previous.toMs + 2;
@@ -164,8 +171,8 @@ export class GameplayAcceptanceCollector {
       this.issue(previous ? "window-gap" : "leading-window-gap", "Před snímkovým oknem chybí nevysvětlený časový úsek.");
     if (data.visibility === "unknown") this.issue("unknown-visibility", "Část herního intervalu nemá známou viditelnost.");
     const context = data.context;
-    const current = { ...data, recordedAtMs: atMs, eligible, motionBarrier: this.motionBarrier };
-    this.previousWindow = current;
+    // Jen ověřený kontext může založit další úsek pohybu.
+    this.previousWindow = { toMs: data.toMs, eligible };
     this.pendingLeaveAtMs = null;
     if (!eligible) { this.excludedWindows++; return; }
     if (this.frames.length + intervals.length > MAX_ACCEPTANCE_FRAMES) {
@@ -176,6 +183,7 @@ export class GameplayAcceptanceCollector {
     this.windowCount++;
     if (!context || context.mode !== "multiplayer" || !["connected", "connecting", "disconnected"].includes(context.connection) ||
         !point(context.position) || !finite(context.speed) || !finite(data.contextAtMs) || data.contextAtMs > atMs + 1 ||
+        data.contextAtMs < previous?.contextAtMs ||
         !["low", "medium", "high"].includes(context.rendering?.quality)) {
       this.issue("invalid-context", "Chybí platný připojený herní kontext, rychlost nebo kvalita."); return;
     }
@@ -185,9 +193,10 @@ export class GameplayAcceptanceCollector {
     if (!net || !count(net.corrections) || !count(net.resyncs) || !count(net.timeline?.inputEpoch)) {
       this.issue("missing-network", "Chybí platné kumulativní síťové čítače a epocha."); return;
     }
+    const validAuthorityAge = finite(net.authorityAgeMs) && net.authorityAgeMs >= 0;
     if (net.authorityAgeMs === null || net.authorityAgeMs === undefined)
       this.issue("missing-authority-age", "Chybí stáří autority potřebné k ověření síťové čerstvosti.");
-    else if (!finite(net.authorityAgeMs) || net.authorityAgeMs < 0)
+    else if (!validAuthorityAge)
       this.issue("invalid-authority-age", "Stáří autority není platné číslo.");
     else { this.authorityAgeSamples++; this.maxAuthorityAgeMs = Math.max(this.maxAuthorityAgeMs, net.authorityAgeMs); }
     this.networkSamples++;
@@ -201,20 +210,26 @@ export class GameplayAcceptanceCollector {
       }
     }
     this.previousCounters = { corrections: net.corrections, resyncs: net.resyncs };
-    // Pohyb je odhad z recorderu, ne input replay. Teleport/resync/gap nesmí
-    // vytvořit ujetou trasu; vzdálenost musí souhlasit s nenulovou rychlostí.
-    const old = previous?.context;
-    const dt = data.contextAtMs - (previous?.contextAtMs ?? NaN);
-    if (contiguous && old && point(old.position) && old.connection === "connected" && context.connection === "connected" &&
-        finite(old.speed) && context.speed >= 0.25 && old.speed >= 0.25 && dt > 0 && dt <= 2500 &&
-        old.network?.resyncs === net.resyncs && old.network?.timeline?.inputEpoch === net.timeline.inputEpoch &&
-        previous.motionBarrier === this.motionBarrier) {
-      const distance = Math.hypot(context.position.x - old.position.x, context.position.y - old.position.y, context.position.z - old.position.z);
-      if (distance >= 0.01 && distance <= Math.max(context.speed, old.speed) * dt / 1000 * 1.5 + 0.5) {
-        this.travelMetres += distance;
-        this.movementMs += Math.min(sum, dt);
-      }
-    }
+    if (!validAuthorityAge || context.connection !== "connected" || data.contextAtMs < this.readyAtMs) return;
+    this.previousWindow.context = context;
+    this.previousWindow.contextAtMs = data.contextAtMs;
+    // Recorder vysílá okno později, než odebral vzorek polohy. Korekce po
+    // odebrání vzorku ponecháme až pro úsek, který je skutečně překračuje.
+    const fromMs = previous?.contextAtMs, toMs = data.contextAtMs;
+    const blocked = this.motionBarriers.some(time => time > fromMs && time <= toMs);
+    if (this.motionBarriers.length) this.motionBarriers = this.motionBarriers.filter(time => time > toMs);
+    if (!contiguous || overlap || !previous.context || blocked) return;
+    const old = previous.context, dt = toMs - fromMs;
+    if (dt <= 0 || dt > 2500 || old.network.resyncs !== net.resyncs || old.network.corrections > net.corrections ||
+        old.network.timeline.inputEpoch !== net.timeline.inputEpoch) return;
+    const speed = motionSpeed(context), priorSpeed = motionSpeed(old);
+    if (speed < 0.25 || priorSpeed < 0.25) return;
+    const distance = Math.hypot(context.position.x - old.position.x, context.position.y - old.position.y, context.position.z - old.position.z);
+    if (distance < 0.01 || distance > Math.max(speed, priorSpeed) * dt / 1000 * 1.5 + 0.5) return;
+    const movementMs = Math.min(sum, dt);
+    this.travelMetres += distance;
+    this.movementMs += movementMs;
+    this.onMotion?.({ fromMs, toMs, previous: old, current: context, movementMs, distance });
   }
   assessment({ completeSession = false } = {}) {
     const framePolicy = Object.fromEntries(Object.keys(DEFAULT_FRAME_ACCEPTANCE).map(key => [key, this.policy[key]]));

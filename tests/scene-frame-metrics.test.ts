@@ -44,6 +44,11 @@ test("camera and all-pass counters stay separate and reset with the scene frame"
     assert.equal(result.camera.forward.z, -1);
     assert.equal(result.camera.viewMatrix.length, 16);
     assert.equal(result.camera.projectionMatrix.length, 16);
+    scene.fogStart=64;
+    scene.fogEnd=88;
+    const adjusted=metrics.snapshot(42,125);
+    assert.deepEqual([adjusted.camera.fogStart,adjusted.camera.fogEnd],[64,88]);
+    assert.deepEqual(sanitizeDiagnosticsData(adjusted), adjusted);
     assert.deepEqual(sanitizeDiagnosticsData(result), result);
     counter.fetchNewFrame(); calls.current = 0;
     scene.onBeforeRenderObservable.notifyObservers(scene);

@@ -24,7 +24,7 @@ import type { Input } from "../shared/types";
 
 const { source, selectMembers } = readGameSource();
 const members = selectMembers([
-  ...graphicsFixtureMembers, "applyRenderPreferences", "prepareGraphicsConfiguration", "cancelGraphicsApply",
+  ...graphicsFixtureMembers, "applyRenderPreferences", "prepareGraphicsConfiguration", "cancelGraphicsApply", "setDriveSuspended",
   "applyAdaptiveQuality", "applyRenderQuality", "renderingSnapshot", "setUiModal", "clearHeldInput", "blur",
   "frame", "finishDiagnosticCallback", "canServiceNetworkGap", "advanceSimulation", "updateNetworkPresentation", "resize",
 ]);
@@ -40,7 +40,7 @@ const make = new Script(`env => {
   const { exports, createRenderPreferences, parseRenderPreferences, resolveVisualSettings, sameRenderPreferences, renderBudget,
     GraphicsTransition, graphicsOperation, WebGpuPipelinePreparation, WebGpuShaderPreparation, StartupMaterialReadiness,
     prepareRenderQualities, MANUAL_HARDWARE_SCALING, waitForRenderStartup, arePreparationEffectsReady,
-    performance, document, paintStartupStage, sessionDiagnostics, readWebGpuMainPassTiming, vehicleCameraCanFollow,
+    performance, document, window, paintStartupStage, sessionDiagnostics, readWebGpuMainPassTiming, vehicleCameraCanFollow,
     canonicalInput, movementFromKeys, FIXED_DT, CAD_DOOR_DEFINITIONS, testImportMeta } = env;
   ${compiled}; return ApplicationGame;
 }`).runInThisContext();
@@ -83,6 +83,9 @@ function fixture(t: import("node:test").TestContext, options: { nativeSubmission
   const submissionGates: RenderStartupOptions[] = [];
   const submissionFrames = new Map<number, () => void>();
   const scopes: { disposed: boolean }[] = [];
+  const pipelineOptions: { maxEntries?: number; signal: AbortSignal }[] = [];
+  const location = {search: "?qualitySteps=1"};
+  let canWait = false;
   const scheduledFrames = new Map<number, FrameRequestCallback>();
   let animationFrameId = 0;
   let draws = 0, authorities = 0, flushes = 0, ticks = 0, resizeCount = 0, scale = 1, normalPresentation = 0;
@@ -103,12 +106,20 @@ function fixture(t: import("node:test").TestContext, options: { nativeSubmission
     assertHealthy() {}
   }
   const Game = make({
+    window: { location },
     ...graphicsFixtureEnvironment, exports: {}, parseRenderPreferences, sameRenderPreferences,
     GraphicsTransition: class extends GraphicsTransition<unknown> {
       constructor(host: GraphicsTransitionHost<unknown>) { super({ ...host, clock }); }
     },
     graphicsOperation, prepareRenderQualities, MANUAL_HARDWARE_SCALING,
-    WebGpuPipelinePreparation: PreparationAdapter, WebGpuShaderPreparation: PreparationAdapter, StartupMaterialReadiness: PreparationAdapter,
+    WebGpuPipelinePreparation: class extends PreparationAdapter {
+      constructor(_engine: unknown, options: { maxEntries?: number; signal: AbortSignal }) {
+        super();
+        pipelineOptions.push(options);
+      }
+      canWaitForPipeline() { return canWait; }
+      snapshot() { return { active: true, inert: false, skips: { capacity: 17 }, renders: { complete: 3, incomplete: 15 } }; }
+    }, WebGpuShaderPreparation: PreparationAdapter, StartupMaterialReadiness: PreparationAdapter,
     waitForRenderStartup: async (gate: RenderStartupOptions) => {
       gateCalls++;
       submissionGates.push(gate);
@@ -138,6 +149,7 @@ function fixture(t: import("node:test").TestContext, options: { nativeSubmission
   const adaptive = new AdaptiveQualityController({ preferences: options.initialPreferences ?? createRenderPreferences("medium") });
   const game: any = Object.assign(new Game(), {
     ...graphicsLifecycleFixture(), adaptive, ready: true, disposed: false, rendererFailed: false,
+    localPreparationDiagnostics: true,
     appliedQualityRevision: -1, preparingRenderQuality: false, quality: "medium", uiModal: false,
     keys: new Set<string>(), canvas: { style: { cursor: "" } }, yaw: .3, lastCameraInput: 0,
     renderHealth: { snapshot: () => ({ valid: healthy, errorCount: healthy ? 0 : 1, phase: healthy ? "ready" : "failed" }), report: () => { healthy = false; } },
@@ -205,6 +217,7 @@ function fixture(t: import("node:test").TestContext, options: { nativeSubmission
     assert.equal(clock.timers.size, 0); assert.equal(scheduledFrames.size, 0); assert.equal(submissionFrames.size, 0);
   });
   return { game, adaptive, clock, submitted, events, states, sent, stepped, predicted, phases, preparations, scopes, ownerFlags, submissionGates,
+    location, pipelineOptions, waitForPending(value: boolean) { canWait = value; },
     failPreparation: (status: string) => { failingStatus = status; },
     async submissionFrame() {
       assert.ok(submissionFrames.size > 0, "a submission frame must be scheduled");
@@ -216,12 +229,62 @@ function fixture(t: import("node:test").TestContext, options: { nativeSubmission
   };
 }
 
+test("live Apply limits pipeline admission and never sleeps through a shader completion", async t => {
+  const f = fixture(t);
+  const original = f.game.prepareLightingVariants;
+  const waits: boolean[] = [];
+  f.game.prepareLightingVariants = (render: () => void, gate: { canWaitForPipeline(): boolean }, options: unknown) => {
+    waits.push(gate.canWaitForPipeline());
+    f.waitForPending(true);
+    waits.push(gate.canWaitForPipeline());
+    f.game.compilationProfile.shaderPreparationCompletions++;
+    waits.push(gate.canWaitForPipeline());
+    render();
+    waits.push(gate.canWaitForPipeline());
+    f.waitForPending(false);
+    waits.push(gate.canWaitForPipeline());
+    return original(render, gate, options);
+  };
+  const pending = f.game.applyRenderPreferences(createRenderPreferences("high"));
+  await turn();
+  assert.deepEqual(waits,[false,true,false,true,false]);
+  assert.deepEqual(f.pipelineOptions.map(o=>o.maxEntries),[2]);
+  const progress = f.events.find(e=>e.kind==="graphics-lighting-progress")?.data;
+  assert.equal(progress.waits,2);
+  assert(progress.paced && progress.active && !progress.inert && progress.capacitySkips>0);
+  assert.equal(f.pipelineOptions[0].signal,f.preparations[0].signal);
+  assert.equal(f.adaptive.preferences.mode,"medium");
+  f.submitted.resolve();
+  assert(await pending);
+  assert.equal(f.adaptive.preferences.mode,"high");
+});
+
+test("the public, missing and ambiguous quality step options retain unpaced preparation", async t => {
+  for (const [local,query] of [[false,"?qualitySteps=1"],[true,""],[true,"?qualitySteps=1&qualitySteps=1"]] as const){
+    const f=fixture(t);
+    f.location.search=query;
+    f.game.localPreparationDiagnostics=local;
+    const pending=f.game.applyRenderPreferences(createRenderPreferences("high"));
+    await turn();
+    assert.deepEqual(f.pipelineOptions.map(o=>o.maxEntries),[undefined]);
+    f.submitted.resolve();
+    assert(await pending);
+  }
+});
+
 test("actual live Apply keeps ready, authority consumption, neutral network input and flush active without normal scene draws", async t => {
   const f = fixture(t), previous = f.adaptive.preferences;
+  const sound: boolean[] = [], jets: boolean[] = [];
+  f.game.audio = { setSuspended: (value: boolean) => sound.push(value) };
+  f.game.carFleet = { setSuspended: (value: boolean) => jets.push(value) };
   const operation = f.game.applyRenderPreferences(createRenderPreferences("ultra"));
   await turn();
   assert.equal(f.game.ready, true);
   assert.equal(f.game.graphicsApplying, true);
+  assert.deepEqual(sound, [true]);
+  // A fresh authority during submission is not a displayed driving frame.
+  f.game.setDriveSuspended(false);
+  assert.deepEqual(jets, [true]);
   assert.equal(f.game.uiModal, true);
   assert.equal(f.counts().gateCalls, 1);
   assert.equal(f.adaptive.preferences, previous, "readiness alone cannot confirm settings before submission");
@@ -253,6 +316,11 @@ test("actual live Apply keeps ready, authority consumption, neutral network inpu
   assert.equal(await operation, true, JSON.stringify(f.states));
   assert.equal(f.game.ready, true);
   assert.equal(f.game.graphicsApplying, false);
+  assert.deepEqual(sound, [true]);
+  f.game.setDriveSuspended(true);
+  f.game.setDriveSuspended(false);
+  assert.deepEqual(sound, [true, false]);
+  assert.deepEqual(jets, sound);
   assert.equal(f.game.uiModal, false);
   assert.equal(f.adaptive.preferences.mode, "ultra");
   assert.equal(f.game.graphicsSettingsRevision, 1);
@@ -300,6 +368,8 @@ test("actual target deadline restores previous graphics without confirming timed
   assert.equal(f.game.graphicsApplying, false);
   assert.equal(f.game.uiModal, false);
   assert.deepEqual(f.preparations.map(pass => pass.mode), ["ultra", "medium"]);
+  assert.deepEqual(f.pipelineOptions.map(o=>o.maxEntries), [2,2]);
+  assert.notEqual(f.pipelineOptions[0].signal, f.pipelineOptions[1].signal);
   assert.ok(f.preparations.every(pass => pass.timeout <= 60_000));
   assert.ok(f.states.some(state => state.phase === "restoring"));
   assert.equal(f.states.at(-1)?.restartRequired, false);

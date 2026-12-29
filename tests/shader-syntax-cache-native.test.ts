@@ -118,8 +118,8 @@ test("native Standard/PBR/shadow first unique-Effect sweep preserves full WGSL a
   const stats = cached.cache.snapshot();
   assert.equal(stats.requests, 64); assert.equal(stats.misses, 12); assert.equal(stats.hits, 52);
   assert.equal(stats.promotions, 6); assert.equal(stats.probationEntries, 0); assert.equal(stats.residentEntries, 6);
-  assert.equal(stats.entries, 6); assert.equal(stats.nodes, 19659); assert.equal(stats.operators, 5044);
-  assert.equal(stats.textUnits, 1426379);
+  assert.equal(stats.entries, 6); assert.equal(stats.nodes, 20457); assert.equal(stats.operators, 5255);
+  assert.equal(stats.textUnits, 1496665);
   const pbr = corpus.find((item: any) => item.shader === "pbr");
   const variant = { ...pbr, attributeKinds: { position: 3, normal: -3 } };
   assert.equal(identity(cached.run(variant)), identity(reference.run(variant)), "fresh nonfloat attribute bindings on syntax hit");

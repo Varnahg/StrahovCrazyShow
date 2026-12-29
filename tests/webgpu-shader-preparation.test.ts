@@ -17,8 +17,8 @@ function fixture(options: WebGpuShaderPreparationOptions = {}, override?: (engin
   Object.assign(engine, { _device: {}, _compiledEffects: {}, _isDisposed: false, _glslangAndTintAreFullyLoaded: true,
     onDisposeObservable: new Observable(), onContextLostObservable: new Observable(), onContextRestoredObservable: new Observable(),
     onReleaseEffectsObservable: new Observable(),
-    _compilePipelineStageDescriptor(...args: any[]) { calls.push(args); return { vertexStage: { module: {} }, fragmentStage: { module: {} } }; },
-    _compileRawPipelineStageDescriptor(...args: any[]) { calls.push(args); return { vertexStage: { module: {} }, fragmentStage: { module: {} } }; },
+    _compilePipelineStageDescriptor(...args: any[]) { calls.push(args); return { vertexStage: { module: { getCompilationInfo: async () => ({messages:[]}) } }, fragmentStage: { module: { getCompilationInfo: async () => ({messages:[]}) } } }; },
+    _compileRawPipelineStageDescriptor(...args: any[]) { calls.push(args); return { vertexStage: { module: { getCompilationInfo: async () => ({messages:[]}) } }, fragmentStage: { module: { getCompilationInfo: async () => ({messages:[]}) } } }; },
   });
   override?.(engine);
   const original = engine._preparePipelineContextAsync;
@@ -102,7 +102,7 @@ test("abort before dispatch rejects owned promises, restores hooks and does not 
   f.queue.dispose();
 });
 
-test("native Effect disposal, releaseEffects and direct context disposal retire queued work without a fault", async () => {
+test("native disposal retires queued work but 9.40 releaseEffects keeps a still-owned context alive", async () => {
   const f = fixture();
   try {
     const one = f.submit(), two = f.submit(), three = f.submit();
@@ -111,7 +111,13 @@ test("native Effect disposal, releaseEffects and direct context disposal retire 
     f.engine._compiledEffects.one = effect; effect.dispose();
     two.ctx.dispose();
     f.engine._compiledEffects.three = { getPipelineContext: () => three.ctx }; f.engine.releaseEffects();
-    await Promise.all([one, two, three].map(j => assert.rejects(j.promise, { name: "AbortError" })));
+    await Promise.all([one, two].map(j => assert.rejects(j.promise, { name: "AbortError" })));
+    assert.equal(three.ctx.isDisposed, false);
+    assert.equal(f.queue.snapshot().queued, 1);
+    f.tick();
+    await three.promise;
+    assert.deepEqual(f.ready, [three.ctx]);
+    three.ctx.dispose();
     assert.equal(f.frames.size, 0); assert.equal(f.queue.isReady(), true); assert.deepEqual(f.errors, []);
   } finally { f.queue.dispose(); }
 });

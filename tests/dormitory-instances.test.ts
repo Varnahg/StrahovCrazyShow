@@ -11,6 +11,7 @@ import { createDormitoryInstances } from "../client/dormitory-instances";
 import { getWorldAssetRoot } from "../client/world-asset-identity";
 import { cadWorldToLocal } from "../shared/cad-building-geometry";
 import { CAD_BUILDINGS, CAD_B6_ENTRY, hasCadBuilding } from "../shared/cad-buildings";
+import { DORM_COPIES_ENABLED } from "../shared/dorm-mode";
 import { COMMON_DORM_ENTRANCES, LANDMARK_BUILDING_REPLACEMENTS } from "../shared/landmark-reality";
 import { buildingBaseHeight } from "../shared/terrain";
 import type { Building } from "../shared/types";
@@ -69,7 +70,7 @@ async function dispatch(instanceDormBlocks: boolean) {
   }
 }
 
-test("the optional B6 exterior reduces Babylon dispatches and makes near detail affordable", async t => {
+test("the optional B6 exterior reduces Babylon dispatches and makes near detail affordable", { skip: DORM_COPIES_ENABLED }, async t => {
   const before = await dispatch(false), after = await dispatch(true);
   assert.equal(before.far.grouped, 0);
   assert.equal(before.mixed.near, 0);
@@ -80,7 +81,7 @@ test("the optional B6 exterior reduces Babylon dispatches and makes near detail 
   t.diagnostic(JSON.stringify({ before, after }));
 });
 
-test("native instances follow each OSM wall in both levels, with independently movable numbered roots", () => {
+test("native instances follow each OSM wall in both levels, with independently movable numbered roots", { skip: DORM_COPIES_ENABLED }, () => {
   const engine = new NullEngine(), scene = new Scene(engine);
   scene.useRightHandedSystem = true;
   const model = buildArchitectureReality({ scene, buildings: dorms, baseElevation, instanceDormBlocks: true });
@@ -151,8 +152,13 @@ test("the ordinary world keeps the CAD original, special blocks and 60,000 trian
   const model = buildArchitectureReality({ scene, buildings, baseElevation, instanceDormBlocks: true,
     blockSixNumberRoot: root });
   try {
-    assert.equal(model.metrics.dormitoryInstances?.buildings, 8);
-    assert.equal(model.metrics.dormitoryInstances?.instances, 80);
+    if (DORM_COPIES_ENABLED) {
+      assert.equal(model.metrics.dormitoryInstances, undefined);
+      assert.equal(scene.meshes.filter(m => m.metadata?.wallNumber).length, 9);
+    } else {
+      assert.equal(model.metrics.dormitoryInstances?.buildings, 8);
+      assert.equal(model.metrics.dormitoryInstances?.instances, 80);
+    }
     assert.ok(model.assetRoots.every(r => !hasCadBuilding(r.metadata.sourceId)));
     assert.equal(root.getChildMeshes().length, 1);
     const sign = root.getChildMeshes()[0];
@@ -176,8 +182,14 @@ test("the ordinary world keeps the CAD original, special blocks and 60,000 trian
       model.update(buildingArchitecture(b)!.footprint.center, "high");
       const active = visible(scene);
       assert.ok(triangles(active) <= 60_000);
-      assert.ok(active.some(m => m.metadata.sourceId === b.id && m.metadata.lod === "near"));
-      assert.ok(active.every(m => m.metadata.sourceId !== b.id || m.metadata.lod === "near"));
+      if (DORM_COPIES_ENABLED) {
+        const own = active.filter(m => m.metadata.sourceId === b.id);
+        assert.equal(own.length, 1);
+        assert.equal(own[0].metadata.wallNumber, buildingArchitecture(b)!.block);
+      } else {
+        assert.ok(active.some(m => m.metadata.sourceId === b.id && m.metadata.lod === "near"));
+        assert.ok(active.every(m => m.metadata.sourceId !== b.id || m.metadata.lod === "near"));
+      }
       assert.ok(active.includes(sign));
     }
     model.setTriangleLimit(model.metrics.farTriangles);

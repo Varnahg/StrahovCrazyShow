@@ -4,6 +4,19 @@ import { AdaptiveQualityController, type AdaptiveFrameInput, type AdaptiveQualit
 import { RENDER_BUDGETS, isRenderQualityMode, isRenderTargetFps } from "../shared/render-quality";
 import { analysePresentationIntervals, measurePresentationRate } from "../client/presentation-rate";
 
+test("a gameplay ceiling limits auto quality without replacing display rate or saved preference", () => {
+  const { controller } = harness({ targetFps: 144, maxRenderFps: 100, presentationHz: 144 });
+  assert.equal(controller.state.effectiveTargetFps, 100);
+  assert.equal(controller.state.presentationHz, 144);
+  assert.equal(controller.preferences.targetFps, 144);
+  controller.setTargetFps(120);
+  assert.equal(controller.state.effectiveTargetFps, 100);
+  controller.setPresentationHz(60);
+  assert.equal(controller.state.effectiveTargetFps, 60);
+  controller.setPresentationHz(null);
+  assert.equal(controller.state.effectiveTargetFps, 100);
+});
+
 function harness(options: AdaptiveQualityOptions = {}) {
   const controller = new AdaptiveQualityController(options);
   let nowMs = 0;

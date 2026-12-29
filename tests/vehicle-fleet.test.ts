@@ -50,11 +50,15 @@ test("all 24 mapped bays keep one chassis each and reuse it across entry and exi
       y: Math.fround(groundHeight(slot.x, slot.z) - 0.0112),
       z: Math.fround(slot.z),
     });
-    const q = groundRotation(slot.x, slot.z, slot.yaw);
+    const q = groundRotation(slot.x, slot.z, slot.yaw, car.model.length, car.model.width);
+    assert.equal(sim.world.intersectionWithShape(
+      collider.translation(), collider.rotation(), collider.shape, undefined, undefined, collider, body,
+    ), null, "unobstructed full-size chassis " + slot.id);
     for (const k of ["x", "y", "z", "w"] as const)
       assert.ok(Math.abs(car.rotation[k] - q[k]) < 1e-6);
     actor.setVehicle(true, slot.id);
     assert.equal(actor.car, car);
+    assert.ok(sim.exitPosition(actor), 'exit for ' + slot.id);
     assert.equal(body.isDynamic(), true);
     assert.equal(actor.body.isEnabled(), false);
     assert.equal(car.driverId, actor.id);

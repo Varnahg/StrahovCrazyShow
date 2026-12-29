@@ -540,6 +540,47 @@ test("low WebGPU actual Game prepares two car variants before original13 and sub
   assert.equal(f.counts().programs, before);
 });
 
+test("spawn visibility is confined to the final startup current-off stage, even on cancellation", async t => {
+  t.mock.method(AuthoredLightPreparation, "supportsSpawn", () => true);
+  for (const mode of ["manual", "auto", "cancel", "review", "settings"] as const) {
+    const f = fixture(t, "medium", true);
+    if (mode !== "auto") f.game.adaptive.preferences = createRenderPreferences("medium");
+    f.game.terrainReview = mode === "review";
+    const mesh = f.subjects[0].mesh;
+    mesh.metadata.roadPaint = true;
+    const stages = new Set<string>();
+    f.hook(() => {
+      if (mesh.alwaysSelectAsActiveMesh) stages.add(f.game.quality + "/" + f.stage());
+    });
+    const pending = mode === "settings"
+      ? f.game.prepareLightingVariants(f.draw, undefined, { timeoutMs: 60000, signal: new AbortController().signal, restoreQuality() {} })
+      : f.startAllQualities();
+    if (mode === "cancel") {
+      await f.until("current-off");
+      assert.equal(mesh.alwaysSelectAsActiveMesh, true);
+      f.game.cancelLightPreparation();
+    }
+    const result = await f.finish(pending);
+    assert.equal(result.status, mode === "cancel" ? "disposed" : "complete");
+    assert.equal(mesh.alwaysSelectAsActiveMesh, false);
+    assert.deepEqual([...stages], mode === "review" || mode === "settings" ? [] : ["medium/current-off"]);
+  }
+});
+
+test("Game hands a free vehicle slot to the torch and preserves the interior reservation",t=>{
+  const f=fixture(t,"medium",true);
+  const rig=f.game.avatars.get("local");
+  const car=t.mock.method(f.beam,"update",(...args:unknown[])=>args[4]?f.beam:undefined);
+  const torch=t.mock.method(f.torch,"update",()=>{});
+  for(const interior of [false,true,false]){
+    f.game.b6Reality={interiorLightEnabled:interior};
+    f.game.updateRenderEnvironment(f.game.actor.position,rig,true,0,0,f.game.timeOverride,true);
+    assert.equal(car.mock.calls.at(-1)?.arguments[4],!interior);
+    assert.equal(torch.mock.calls.at(-1)?.arguments[5],interior?undefined:f.beam);
+    assert.equal(torch.mock.calls.at(-1)?.arguments[2],true);
+  }
+});
+
 test("manual Medium WebGPU warms the actual headlight receivers before the first drive", async t => {
   const f = fixture(t, "medium", true);
   f.game.adaptive.preferences = createRenderPreferences("medium");

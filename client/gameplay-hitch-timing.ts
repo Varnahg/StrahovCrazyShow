@@ -1,3 +1,6 @@
+import type { PipelineCalls, WebGpuCompilationProfile } from "./webgpu-compilation-profile";
+import type { PipelineOwnerProbe } from "./pipeline-owner";
+
 type GameState = "running" | "graphics-applying";
 type Scope = "main" | "rtt" | "compute" | "frame" | "other";
 type GpuReason = "awaiting-readback" | "ordered-readback" | "unsupported" | "timer-disabled"
@@ -44,11 +47,108 @@ const frame = () => ({
   lossesBefore: 0, losses: 0,
 });
 type Frame = ReturnType<typeof frame>;
+type FrameCalls = PipelineCalls & { frameId: number; fromMs: number; toMs: number };
+type PipelineHistory = { complete: boolean; frames: (FrameCalls & { syncOwners?: number[] })[] };
+type CounterOwner = Pick<WebGpuCompilationProfile, "readPipelineCalls">;
+const counters = (): PipelineCalls => ({ generation: 0, sync: 0, async: 0, modules: 0 });
+
+/** Reuse numeric slots during gameplay. Copy the completed suffix only at a
+ * hitch so pending GPU receipts cannot observe later frames or a new device. */
+class RecentCalls {
+  private readonly slots = Array.from({length: 4}, () => ({
+    ...counters(), frameId: -1, fromMs: 0, toMs: 0,
+  }));
+  private readonly start = counters();
+  private open = -1;
+  private readonly lag?: {
+    frameId: number; unknown: number; withSync: number; withoutSync: number;
+    hitchesWithSync: number; hitchesWithoutSync: number; calls: number;
+  };
+  private lastNonRunning = -1;
+
+  constructor(private readonly owner: CounterOwner, measureLag: boolean) {
+    if (measureLag) this.lag = {
+      frameId: -1, unknown: 0, withSync: 0, withoutSync: 0,
+      hitchesWithSync: 0, hitchesWithoutSync: 0, calls: 0,
+    };
+  }
+
+  // Count each N -> N+1 Game interval once. Reuse the already recorded
+  // counters for N-2. A missing slot is never evidence of zero calls.
+  interval(id: number, ms: number, running: boolean) {
+    const lag = this.lag;
+    if (!lag || lag.frameId === id) return;
+    lag.frameId = id;
+    if (!running || id < 2 || id - 2 <= this.lastNonRunning || this.open !== id + 1 ||
+        !Number.isFinite(ms) || ms <= 0) { lag.unknown++; return; }
+    for (let n = id - 2; n <= id; n++) {
+      const slot = this.slots[n % this.slots.length];
+      if (slot.frameId !== n || slot.generation !== this.start.generation) { lag.unknown++; return; }
+    }
+    const sync = this.slots[(id - 2) % this.slots.length].sync;
+    if (sync > 0) {
+      lag.withSync++;
+      lag.calls += sync;
+      if (ms > 100) lag.hitchesWithSync++;
+    } else {
+      lag.withoutSync++;
+      if (ms > 100) lag.hitchesWithoutSync++;
+    }
+  }
+
+  totals() {
+    return this.lag && { ...this.lag };
+  }
+
+  boundary(id: number) {
+    this.lastNonRunning = id;
+  }
+
+  begin(id: number) {
+    this.open = -1;
+    try { if (this.owner.readPipelineCalls(this.start)) this.open = id; }
+    catch { /* A missing or unreadable hook cannot supply a baseline. */ }
+  }
+
+  finish(source: Frame) {
+    const id = source.id, before = this.start;
+    if (!Number.isSafeInteger(id) || id < 0) return;
+    if (this.lag && source.host.gameState !== "running") this.lastNonRunning = id;
+    const slot = this.slots[id % this.slots.length];
+    slot.frameId = -1;
+    const { engineBeginMs: from, engineEndMs: to } = source.host;
+    if (this.open !== id || from === null || to === null || to < from) return;
+    this.open = -1;
+    try {
+      if (!this.owner.readPipelineCalls(slot) || slot.generation !== before.generation ||
+          slot.sync < before.sync || slot.async < before.async || slot.modules < before.modules) return;
+      slot.sync -= before.sync;
+      slot.async -= before.async;
+      slot.modules -= before.modules;
+      slot.fromMs = from;
+      slot.toMs = to;
+      slot.frameId = id;
+    } catch { /* Keep this frame unmeasured without changing endFrame. */ }
+  }
+
+  snapshot(id: number): PipelineHistory {
+    const frames: FrameCalls[] = [];
+    if (!Number.isSafeInteger(id) || this.open !== id + 1) return { complete: false, frames };
+    for (let n = id; n >= 0 && frames.length < this.slots.length; n--) {
+      const slot = this.slots[n % this.slots.length];
+      if (slot.frameId !== n || slot.generation !== this.start.generation) break;
+      frames.push({ ...slot });
+    }
+    return { complete: frames.length === this.slots.length, frames: frames.reverse() };
+  }
+}
+
 type Interval = {
   schema: 1; stage: "detected" | "gpu-update"; rendererId: number; sourceEngineFrameId: number; nextEngineFrameId: number;
   intervalStartMs: number; intervalEndMs: number; intervalMs: number; reportedAtMs: number;
   previous: Frame["host"]; next: Pick<Frame["host"], "rafStartMs" | "engineBeginMs" | "gameStartMs" | "gameState">;
   afterGameMs: number | null; afterEngineMs: number | null; outsideRafMs: number | null; gpu: Gpu;
+  pipelineHistory?: PipelineHistory;
 };
 type Pending = { event: Interval; timer: OrderedTimer; tickets: (Ticket | null)[]; deadline: number };
 const elapsed = (end: number | null, start: number | null) => start !== null && end !== null && end >= start ? end - start : null;
@@ -144,10 +244,13 @@ export class GameplayHitchTiming {
   private readonly slots = new WeakMap<Ticket["slot"], number>();
   private readonly pending: Pending[] = [];
   private wake?: ReturnType<typeof setTimeout>;
+  private readonly calls?: RecentCalls;
 
   constructor(engine: Engine, private readonly rendererId: number, private readonly emit: (row: Interval) => void,
-    private readonly recording: () => boolean, private readonly now = () => performance.now()) {
+    private readonly recording: () => boolean, private readonly now = () => performance.now(), profile?: CounterOwner,
+    private readonly measureLag = false, private readonly owners?: PipelineOwnerProbe) {
     this.engine = engine as NativeEngine;
+    if (profile?.readPipelineCalls) this.calls = new RecentCalls(profile, measureLag);
     if (typeof location !== "undefined" && ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname) &&
         new URLSearchParams(location.search).get("hitchTrace") === "1") {
       const anchor = performance.now();
@@ -189,6 +292,7 @@ export class GameplayHitchTiming {
         // Babylon increments frameId inside the original endFrame, after submitting WebGPU work.
         if (source && native.frameId === source.id + 1) {
           source.host.engineEndMs = this.now();
+          this.calls?.finish(source);
           source.losses = Math.max(0, synchronousLosses(source.timer) - source.lossesBefore);
         }
         this.active = false;
@@ -206,6 +310,7 @@ export class GameplayHitchTiming {
     host.engineEndMs = host.rafEndMs = host.gameStartMs = host.gameEndMs = null;
     host.gameState = null;
     source.id = this.engine.frameId;
+    this.calls?.begin(source.id);
     const native = this.engine._timestampQuery;
     let timer = native && typeof native.submitted === "function" && Array.isArray(native.history) ? native : undefined;
     if (timer !== this.timer) this.observeTimer(timer);
@@ -250,12 +355,25 @@ export class GameplayHitchTiming {
     catch { /* Unsupported/immutable timer. Preserve CPU boundaries. */ }
   }
 
-  gameStart(at: number, state: GameState) {
+  pipelineLag() {
+    return this.calls?.totals();
+  }
+
+  visibilityChanged() {
+    if (this.measureLag) this.calls?.boundary(this.current.id);
+  }
+
+  gameStart(at: number, state: GameState, visible = true) {
     if (!this.active || this.current.id !== this.engine.frameId) return;
     const next = this.current.host;
     next.gameStartMs = at;
     next.gameState = state;
     const source = this.previous, previous = source.host, start = previous.gameStartMs;
+    if (this.measureLag) {
+      if (!visible) this.calls?.boundary(this.current.id);
+      if (start !== null)
+        this.calls?.interval(source.id, at - start, state === "running" && source.id + 1 === this.current.id);
+    }
     if (source.id + 1 !== this.current.id || start === null || at - start <= 100) return;
     // History/recorder failure must never abort the current Game callback.
     try { this.detect(source, start, at, state); } catch { /* Optional local diagnostics. */ }
@@ -271,7 +389,19 @@ export class GameplayHitchTiming {
       afterGameMs: elapsed(previous.engineEndMs, previous.gameEndMs),
       afterEngineMs: elapsed(next.engineBeginMs, previous.engineEndMs), outsideRafMs: elapsed(next.rafStartMs, previous.rafEndMs),
       reportedAtMs: this.now(), gpu,
+      ...(this.calls ? { pipelineHistory: this.calls.snapshot(source.id) } : {}),
     };
+    // Enrich only the copy at detection. A delayed GPU receipt must never
+    // re-read the owner's ring after those frame numbers have been reused.
+    if (this.owners && event.pipelineHistory?.complete) {
+      for (const frame of event.pipelineHistory.frames) {
+        if (!frame.sync) continue;
+        try {
+          const codes = this.owners.read(frame);
+          if (codes) frame.syncOwners = codes;
+        } catch { /* Missing attribution must not erase a measured hitch. */ }
+      }
+    }
     this.emit(event);
     if (gpu.status === "pending" && source.timer) {
       // >3 s worth of consecutive severe intervals means the host starved our timer.
@@ -350,5 +480,6 @@ export class GameplayHitchTiming {
     for (const undo of this.restore.reverse()) undo();
     this.restore.length = 0;
     this.active = false;
+    this.owners?.dispose();
   }
 }

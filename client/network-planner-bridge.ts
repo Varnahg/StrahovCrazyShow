@@ -2,6 +2,7 @@
 // The SDK receives private ArrayBuffers, never views into reusable shared storage.
 const slots = 512, stride = 16, header = 40, start = header + slots * stride;
 const byteLimit = 8 * 1024 * 1024;
+type Receiver = (data: string | ArrayBuffer, stamp: number) => void;
 const enum Cell { Published, Read, WrittenBytes, ReadBytes, Active, Matches, Disagreements, Generation, Wake, Closed }
 export class NetworkInbox {
   readonly buffer: SharedArrayBuffer;
@@ -61,15 +62,26 @@ export class NetworkInbox {
     return Atomics.exchange(this.counters,Cell.Wake,1)===0?"notify":"queued";
   }
 
-  drain(receive: (data: string | ArrayBuffer, stamp: number) => void, until=Infinity) {
+  drain(receive: Receiver, until=Infinity) {
+    this.consume(receive, until, true);
+  }
+
+  /** @internal A frame can consume bytes but cannot cancel the worker's
+   * outstanding notification. Leave it armed even after an empty poll. */
+  beforeInput(receive: Receiver, until: number) {
+    this.consume(receive, until, false);
+  }
+
+  private consume(receive: Receiver, until: number, notified: boolean) {
     if (this.draining) return;
+    // Only the notification task owns Wake. Release it before reading the end
+    // so a concurrent publish beyond the snapshot can schedule another task.
+    if (notified) Atomics.store(this.counters,Cell.Wake,0);
+    const stop=Atomics.load(this.counters,Cell.Published);
+    let cursor=Atomics.load(this.counters,Cell.Read);
+    if (cursor===stop) return;
     this.draining=true;
     try {
-      // Re-arm before taking the snapshot. A concurrent publish beyond stop must
-      // schedule a fresh wake even while some of this batch is still unread.
-      Atomics.store(this.counters,Cell.Wake,0);
-      const stop=Atomics.load(this.counters,Cell.Published);
-      let cursor=Atomics.load(this.counters,Cell.Read);
       while(cursor!==stop) {
         const pos=(cursor%slots)*stride;
         const stamp=this.headers.getFloat64(pos);

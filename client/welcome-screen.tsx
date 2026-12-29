@@ -494,13 +494,13 @@ export function WelcomeScreen({
                 <dt>
                   <kbd>Shift</kbd>
                 </dt>
-                <dd>{cs ? "Běh" : "Run"}</dd>
+                <dd>{cs ? "Běh / tah a vzlet Roadsteru" : "Run / Roadster thrust and takeoff"}</dd>
               </div>
               <div>
                 <dt>
                   <kbd>{cs ? "Mezerník" : "Space"}</kbd>
                 </dt>
-                <dd>{cs ? "Skok" : "Jump"}</dd>
+                <dd>{cs ? "Skok / ruční brzda / přerušit tah pro přistání" : "Jump / handbrake / cut thrust to land"}</dd>
               </div>
               <div>
                 <dt>
@@ -512,7 +512,19 @@ export function WelcomeScreen({
                 <dt>
                   <kbd>V</kbd>
                 </dt>
-                <dd>{cs ? "Změna pohledu" : "Change view"}</dd>
+                <dd>{cs ? "Jen v autě · kokpit / vnější pohled" : "Car only · cockpit / chase view"}</dd>
+              </div>
+              <div>
+                <dt><kbd>{cs ? "Levý klik" : "Left click"}</kbd></dt>
+                <dd>{cs
+                  ? "V kabině se rozhlížej bez držení. Další klik nebo Esc vrátí pohled dopředu a uvolní kurzor."
+                  : "In the cockpit, look around without holding the button. Click again or press Esc to look ahead and release the cursor."}</dd>
+              </div>
+              <div>
+                <dt><kbd>Q / X</kbd></dt>
+                <dd>{cs
+                  ? "Výkrut ve výšce. Trysky Roadsteru mají omezenou energii. Na zemi uvolni Shift pro dobití."
+                  : "Roll at altitude. The Roadster's jets have limited energy. Release Shift on the ground to recharge."}</dd>
               </div>
               <div>
                 <dt>

@@ -2,6 +2,7 @@ import { Engine } from "@babylonjs/core/Engines/engine";
 import { AbstractEngine } from "@babylonjs/core/Engines/abstractEngine.pure.js";
 import { _CommonDispose } from "@babylonjs/core/Engines/engine.common.js";
 import { PREFERRED_GPU_POWER } from "./gpu-diagnostics";
+import { installStageReuse, stageReuseRequested } from "./webgpu-stage-source";
 import { getRenderBackendSelection, WebGpuInitializationError,
   type RenderBackend, type RenderBackendSelection } from "./render-fallback";
 export { selectRenderBackend, type RenderBackend } from "./render-fallback";
@@ -131,6 +132,8 @@ export async function initializeSelectedRenderEngine<T extends ManagedEngine>(
   const engine = await initializeRenderEngine(canvas, selection.backend, runtime, signal);
   try {
     checkAbort(signal);
+    if (selection.backend === "webgpu" && engine.compatibilityMode && stageReuseRequested(globalThis.location))
+      installStageReuse(engine, (engine.constructor as typeof AbstractEngine).Version);
     selections.set(engine, Object.freeze({ ...selection }));
     return engine;
   } catch (error) {

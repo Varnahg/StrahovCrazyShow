@@ -376,6 +376,8 @@ async function captureCars(native: boolean) {
   camera.setTarget(new Vector3(0, 1, 50));
   camera.maxZ = 150;
   new HemisphericLight("ambient", Vector3.Up(), scene);
+  // The fallback belongs to the scene and must outlive the car lease.
+  const fallback = scene.defaultMaterial;
   const lease = await acquireCarPack(scene, {
     assetSources: Object.fromEntries(
       CAR_PACK_MANIFEST.lods.map((lod) => [
@@ -440,8 +442,10 @@ async function captureCars(native: boolean) {
     for (const rig of rigs) rig.dispose();
     lease.release();
     assert.equal(scene.meshes.length, 0);
-    assert.equal(scene.materials.length, 0);
+    assert.equal(scene.materials.length, 1);
+    assert.equal(scene.materials[0], fallback);
     scene.dispose();
+    assert.equal(scene.materials.length, 0);
     engine.dispose();
   }
 }

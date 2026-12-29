@@ -42,18 +42,18 @@ test("per-submit trace tags are local, opt-in and cleared after emission", t => 
   assert.deepEqual(cleared, names);
 });
 
-function fixture(withGpu = true) {
+function fixture(withGpu = true, profile?: ConstructorParameters<typeof GameplayHitchTiming>[5], measureLag = false) {
   const timer = timerFactory(), events: Event[] = [];
   let time = 0, record = true;
   const engine = { frameId: 8, _timestampQuery: withGpu ? timer : undefined,
     _renderLoop() { this.beginFrame(); draw(); this.endFrame(); time += 2; },
     beginFrame() { time += 1; }, endFrame() { time += 4; this.frameId++; } };
-  const monitor = new GameplayHitchTiming(engine, 42, event => events.push(event), () => record, () => time);
+  const monitor = new GameplayHitchTiming(engine, 42, event => events.push(event), () => record, () => time, profile, measureLag);
   let draw = () => {};
-  function run(rafStart: number, duringGame?: () => void) {
+  function run(rafStart: number, duringGame?: () => void, running = false, visible = true) {
     time = rafStart;
     draw = () => {
-      monitor.gameStart(time, engine.frameId === 8 ? "running" : "graphics-applying");
+      monitor.gameStart(time, running || engine.frameId === 8 ? "running" : "graphics-applying", visible);
       duringGame?.();
       time += 3;
       monitor.gameEnd(time);
@@ -114,6 +114,102 @@ test("true Babylon RAF and engine boundaries pair the exact Game callback stamps
     assert.equal(engine._renderLoop, original);
     babylon._queueNewFrameForRenderLoop = queue;
     engine.dispose();
+  }
+});
+
+test("a late GPU receipt keeps all four earlier frames, including a fast request two frames before the gap", async t => {
+  const observed = {generation:2, sync:90, async:8, modules:210};
+  const f=fixture(true,{readPipelineCalls(out){ Object.assign(out, observed);return true; }});
+  t.after(()=>f.monitor.dispose());
+  let ticket!: Ticket;
+  f.run(0,()=>observed.async++);
+  f.run(12,()=>{observed.sync+=3;observed.modules+=2;});
+  observed.sync+=8; // Outside of any engine frame.
+  f.run(24);
+  f.run(36,()=>{ ticket=f.submit([0]); });
+  f.run(600,()=>observed.sync++);
+  for(let i=1;i<=5;i++)f.run(600+i*15,()=>observed.sync++);
+  const expected={complete:true,frames:Array.from({length:4},(_,i)=>({
+    frameId:8+i,fromMs:12*i,toMs:12*i+8,generation:2,sync:i===1?3:0,async:i===0?1:0,modules:i===1?2:0,
+  }))};
+  assert.deepEqual(f.events[0].pipelineHistory,expected);
+  f.publish(ticket,1);
+  await pause(65);
+  assert.equal(f.events[1]?.stage,"gpu-update");
+  assert.deepEqual(f.events[1]?.pipelineHistory,expected);
+});
+
+test("the optional N-2 denominator includes smooth intervals and excludes missing or mixed generations", t => {
+  const observed = {generation:1, sync:0, async:0, modules:0};
+  let valid = true;
+  const owner = {readPipelineCalls(out: typeof observed) { Object.assign(out, observed); return valid; }};
+  const f = fixture(false, owner, true), ordinary = fixture(false, owner);
+  t.after(() => { f.monitor.dispose(); ordinary.monitor.dispose(); });
+  assert.equal(ordinary.monitor.pipelineLag(), undefined);
+  f.run(0, () => observed.sync += 21, true);
+  f.run(15, undefined, true);
+  f.run(30, () => observed.sync++, true);
+  f.run(160, undefined, true);
+  f.run(310, undefined, true);
+  f.run(330, undefined, true);
+  const before = f.monitor.pipelineLag();
+  assert.deepEqual(before, { frameId:12, unknown:2, withSync:2, withoutSync:1,
+    hitchesWithSync:1, hitchesWithoutSync:1, calls:22 });
+  observed.generation++;
+  f.run(345, undefined, true);
+  f.run(360, () => { valid = false; }, true);
+  valid = true;
+  f.run(375, undefined, true);
+  f.run(390);
+  f.run(405, undefined, true);
+  f.run(420, undefined, true);
+  f.run(435, undefined, true);
+  assert.equal(f.monitor.pipelineLag()?.unknown, 9);
+  f.run(450, undefined, true);
+  assert.equal(f.monitor.pipelineLag()?.withoutSync, 2);
+  assert.equal(before.unknown, 2);
+});
+
+test("visibility boundaries never count a hidden pause as a gameplay hitch in the N-2 sample", t => {
+  const f = fixture(false, {readPipelineCalls(out) {
+    Object.assign(out, { generation:1, sync:0, async:0, modules:0 }); return true;
+  }}, true);
+  t.after(() => f.monitor.dispose());
+  for (const ms of [0, 15, 30, 45]) f.run(ms, undefined, true);
+  f.monitor.visibilityChanged();
+  for (const ms of [900, 915, 930, 945]) f.run(ms, undefined, true);
+  f.run(1200, undefined, true, false);
+  for (const ms of [1500, 1515, 1530, 1545]) f.run(ms, undefined, true);
+  assert.deepEqual(f.monitor.pipelineLag(), { frameId:19, unknown:9, withSync:0, withoutSync:3,
+    hitchesWithSync:0, hitchesWithoutSync:0, calls:0 });
+});
+
+test("discontinuous, reset or unreadable counters cannot supply a full history", t=>{
+  for (const reason of ["pause","generation","decrease","unowned","unreadable","skip"]) {
+    let active=true;
+    const observed={generation:1,sync:3,async:1,modules:1};
+    const f=fixture(false,{readPipelineCalls(out){
+      if(!active && reason==="unreadable")throw Error("broken profile");
+      Object.assign(out,observed);return active;
+    }});
+    t.after(()=>f.monitor.dispose());
+    f.run(0);f.run(12);f.run(24);
+    if(reason==="pause")f.recording(false);
+    if(reason==="skip")f.engine.frameId++;
+    f.run(36,()=>{
+      if(reason==="unowned" || reason==="unreadable")active=false;
+      if(reason==="generation")observed.generation++;
+      if(reason==="decrease")observed.sync--;
+    });
+    active=true;
+    f.recording(true);
+    f.run(48);
+    f.run(300);
+    assert.equal(f.events.length,1,reason);
+    const history=f.events[0].pipelineHistory!;
+    assert.equal(history.complete,false,reason);
+    assert.equal(history.frames.length,reason==="skip"?2:1,reason);
+    assert.equal(history.frames.at(-1)?.frameId,f.events[0].sourceEngineFrameId);
   }
 });
 

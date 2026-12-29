@@ -10,6 +10,7 @@ import "@babylonjs/core/Meshes/instancedMesh";
 import "@babylonjs/core/Meshes/thinInstanceMesh";
 import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
 import { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial";
+import { Texture } from "@babylonjs/core/Materials/Textures/texture";
 import { MultiMaterial } from "@babylonjs/core/Materials/multiMaterial";
 import type { Material } from "@babylonjs/core/Materials/material";
 import { Skeleton } from "@babylonjs/core/Bones/skeleton";
@@ -47,6 +48,192 @@ function fixture(t: TestContext) {
   });
   return { engine, scene, camera, glass, outdoor, box, helper };
 }
+
+test("spawn covers the orbit and real nearby instances, releases only its own flags", t => {
+  const { box, camera, helper } = fixture(t);
+  camera.maxZ = 54;
+  const paint = box(), tree = box(), facade = box(), old = box();
+  paint.metadata = { roadPaint: true };
+  paint.position.x = 59.4; // edge of a one-metre box, orbit radius 5
+  tree.metadata = { sourceTreeModel: "real" };
+  tree.position.x = 63;
+  const instance = tree.createInstance("nearby");
+  instance.metadata = tree.metadata;
+  instance.position.set(1, 0, 0);
+  facade.metadata = { templateBlock: 6 };
+  old.alwaysSelectAsActiveMesh = true;
+  const disabled = box(), hidden = box(), masked = box(), corner = box(), unknown = box();
+  disabled.setEnabled(false);
+  hidden.isVisible = false;
+  masked.layerMask = 0;
+  corner.position.set(50, 0, 45);
+  unknown.metadata = {};
+  const owner = helper();
+  const release = owner.beginSpawn({ x: 0, z: 0 });
+  for (const mesh of [paint, instance, facade, old]) assert.equal(mesh.alwaysSelectAsActiveMesh, true);
+  for (const mesh of [tree, disabled, hidden, masked, corner, unknown]) assert.equal(mesh.alwaysSelectAsActiveMesh, false);
+  facade.dispose();
+  const retry = owner.beginSpawn({ x: 0, z: 0 });
+  release();
+  assert.equal(paint.alwaysSelectAsActiveMesh, true);
+  retry();
+  assert.equal(paint.alwaysSelectAsActiveMesh, false);
+  assert.equal(instance.alwaysSelectAsActiveMesh, false);
+  assert.equal(old.alwaysSelectAsActiveMesh, true);
+});
+
+test("a failed CAD sample restores prior selection and releases temporary drawing resources", t => {
+  const {scene,box,helper}=fixture(t);
+  t.mock.method(AuthoredLightPreparation,"supportsSpawn",()=>true);
+  const beam=new PointLight("vehicle",Vector3.Zero(),scene);
+  beam.metadata={simulatedVehicleLight:true};
+  beam.shadowEnabled=false;
+  const nearby=box();
+  const surface=(name:string)=>{
+    const material=new PBRMaterial("B6 / "+name,scene);
+    material.metadata={buildingId:"b06"};
+    const mesh=box(material);
+    mesh.metadata={cadBuilding:"b06"};
+    mesh.setEnabled(false);
+    return mesh;
+  };
+  const facade=surface("b6_facade_ivory"),ceramic=surface("b6_ceramic");
+  const count=scene.meshes.length;
+  const owner=helper();
+  const fault=t.mock.method(ceramic.geometry!,"applyToMesh",()=>{throw Error("released buffer");});
+  assert.throws(()=>owner.beginSpawn({x:0,z:0}),/released buffer/);
+  assert.equal(nearby.alwaysSelectAsActiveMesh,false);
+  assert.equal(scene.meshes.length,count);
+  assert.equal(facade.geometry?.meshes.length,1);
+  assert(!facade.isEnabled() && !ceramic.isEnabled());
+  fault.mock.restore();
+  owner.beginSpawn({x:0,z:0});
+  assert.equal(owner.selection.nightSamples,2);
+  owner.dispose();
+  assert.equal(scene.meshes.length,count);
+});
+
+test("night samples never enable the hidden CAD owner or modify its index range", t => {
+  const {scene,box,helper}=fixture(t);
+  const beam=new PointLight("vehicle",Vector3.Zero(),scene);
+  beam.metadata={simulatedVehicleLight:true};
+  beam.shadowEnabled=false;
+  const mat=new PBRMaterial("B6 / b6_ceramic",scene);
+  mat.metadata={buildingId:"b06"};
+  const source=box(mat);
+  source.metadata={cadBuilding:"b06"};
+  source.setEnabled(false);
+  const count=scene.meshes.length, indices=source.subMeshes[0].indexCount;
+  const owner=helper();
+  const begin=()=>owner.beginSpawn({x:0,z:0});
+  begin()();
+  assert.equal(owner.selection.nightSamples,0);
+  t.mock.method(AuthoredLightPreparation,"supportsSpawn",()=>true);
+  beam.setEnabled(false);
+  begin()();
+  assert.equal(owner.selection.nightSamples,0);
+  beam.setEnabled(true);
+  const stop=begin();
+  assert.equal(owner.selection.nightSamples,1);
+  const sample=scene.meshes.find(m=>m.metadata?.nightPreparation) as Mesh;
+  assert.equal(sample.material,mat);
+  assert.equal(sample.geometry,source.geometry);
+  assert.equal(sample.subMeshes[0].indexCount,3);
+  assert.equal(source.subMeshes[0].indexCount,indices);
+  assert(!source.isEnabled() && sample.alwaysSelectAsActiveMesh);
+  const next=begin();
+  assert(sample.isDisposed());
+  stop();
+  assert.equal(scene.meshes.length,count+1);
+  next();
+  assert.equal(scene.meshes.length,count);
+  assert.equal(source.geometry?.meshes.length,1);
+  assert(!source.isEnabled());
+  assert.equal(source.subMeshes[0].indexCount,indices);
+  assert(scene.materials.includes(mat));
+});
+
+test("vehicle preparation borrows only the enabled near shop frame in the speed view", t => {
+  const {scene, box, helper} = fixture(t);
+  const metal = new StandardMaterial("reality entrance galvanized frame", scene);
+  const painted = new StandardMaterial("reality Potraviny painted east wall", scene);
+  const frame = box(metal), duplicate = box(metal), other = box(metal), far = box(metal);
+  const disabled = box(metal), wall = box(painted), owner = helper();
+  const all = [frame, duplicate, other, far, disabled, wall];
+  for (const mesh of all) {
+    mesh.metadata.assetKey = "building:osm:way:7645350";
+    mesh.metadata.lod = "near";
+  }
+  other.metadata.assetKey = "building:osm:way:8111356";
+  far.metadata.lod = "far";
+  disabled.setEnabled(false);
+  const selected = () => all.filter(m => m.alwaysSelectAsActiveMesh);
+  owner.begin(true);
+  assert.deepEqual(selected(), []);
+  t.mock.method(AuthoredLightPreparation, "supportsSpawn", () => true);
+  owner.begin();
+  assert.deepEqual(selected(), []);
+  const previous = owner.begin(true);
+  assert.deepEqual(selected(), [frame]);
+  const release = owner.begin(true);
+  previous();
+  assert.deepEqual(selected(), [frame]);
+  release();
+  assert.deepEqual(selected(), []);
+  assert(!disabled.isEnabled() && scene.materials.includes(metal));
+});
+
+test("fir preparation uses an actual instance with a bounded lifetime", t=>{
+  const {scene,box,helper}=fixture(t);
+  t.mock.method(AuthoredLightPreparation,"supportsSpawn",()=>true);
+  const beam=new PointLight("vehicle",Vector3.Zero(),scene);
+  beam.metadata={simulatedVehicleLight:true};
+  beam.shadowEnabled=false;
+  const needles=new PBRMaterial("fir",scene);
+  needles.metadata={materialKey:"fir_tree_01"};
+  const tree=box(needles);
+  tree.isVisible=false;
+  const held=tree.createInstance("dormant");
+  held.metadata={sourceTreeModel:"fir",treeRole:"foliage"};
+  held.setEnabled(false);
+  const owner=helper();
+  owner.beginSpawn({x:0,z:0});
+  assert.equal(owner.selection.nightSamples,1);
+  assert.equal(tree.instances.length,2);
+  assert(!held.isEnabled());
+  owner.dispose();
+  assert.deepEqual(tree.instances,[held]);
+  assert(!held.isEnabled());
+});
+
+test("only untextured mapped lines can warm beyond the ordinary orbit", t => {
+  const { box, scene, camera, helper } = fixture(t);
+  camera.maxZ = 54;
+  const line = box(new PBRMaterial("unrelated line", scene));
+  const stencil = new PBRMaterial("bike", scene);
+  stencil.albedoTexture = new Texture(null, scene);
+  const bike = box(stencil), other = box();
+  for (const mesh of [line, bike, other]) {
+    mesh.metadata = { roadPaint: true };
+    mesh.position.x = 228;
+  }
+  const stop = helper().beginSpawn({ x: 0, z: 0 });
+  assert.equal(line.alwaysSelectAsActiveMesh, true);
+  assert.equal(bike.alwaysSelectAsActiveMesh, false);
+  assert.equal(other.alwaysSelectAsActiveMesh, false);
+  stop();
+  assert.equal(line.alwaysSelectAsActiveMesh, false);
+});
+
+test("spawn rolls back partial selection when a world transform fails", t => {
+  const { box, helper } = fixture(t);
+  const good = box(), bad = box();
+  const owner = helper();
+  const mock = t.mock.method(bad, "computeWorldMatrix", () => { throw Error("transform"); });
+  assert.throws(() => owner.beginSpawn({ x: 0, z: 0 }), /transform/);
+  mock.mock.restore();
+  assert.equal(good.alwaysSelectAsActiveMesh, false);
+});
 
 test("selection uses real source/material metadata and leaves resources and unrelated flags intact", t => {
   const f = fixture(t), glass = f.box(), outdoor = f.box(f.outdoor, "outdoor-artifacts");

@@ -6,6 +6,7 @@ import type { CarModelController } from "./assets";
 import type { Actor, Simulation } from "../shared/simulation";
 import type { PublicVehicle } from "../shared/vehicle-replication";
 import { remoteObstacle } from "../shared/vehicle-replication";
+import { JetExhaust, driverHasCockpit } from "./vehicle-jets";
 import { writeQuaternion, writeVector3 } from "./transform-updates";
 
 type Sample = { at: number; state: PublicVehicle };
@@ -21,8 +22,27 @@ export class CarFleet {
   private rotation = Quaternion.Identity();
   private end = Quaternion.Identity();
   private localId?: string;
+  private exhaust?: JetExhaust;
+  private exhaustExpiry = 0;
+  private suspended = false;
+
+  /** A loss of authority silences presentation, never Rapier or packet history. */
+  setSuspended(value:boolean) {
+    if(this.suspended===value)return;
+    this.suspended=value;
+    if(value){
+      this.exhaust?.hide();
+      this.exhaustExpiry=0;
+    } else {
+      for(const track of this.tracks.values()){
+        if(track.samples.at(-1)?.state.jetThrust)track.presented=false;
+      }
+    }
+  }
 
   attach(models: Models) {
+    this.exhaust?.dispose();
+    this.exhaust=undefined;
     this.models = models;
     for (const track of this.tracks.values()) track.presented=false;
   }
@@ -60,6 +80,18 @@ export class CarFleet {
       }
       const last=track.samples.at(-1);
       if (last && (last.at>at || last.state===state)) continue;
+      // Only a validated, frozen charge-only delta shares all of these
+      // objects. Never skip first presentation, ownership or pose changes.
+      if (state.parked && state.jetCharge!==undefined && last?.state.parked &&
+          track.applied && track.presented && this.localId!==state.id &&
+          state.position===last.state.position && state.rotation===last.state.rotation &&
+          state.wheelSpin===last.state.wheelSpin && state.wheelContact===last.state.wheelContact &&
+          state.wheelSuspension===last.state.wheelSuspension && state.steering===last.state.steering &&
+          state.unavailable===last.state.unavailable && Object.isFrozen(state) &&
+          sim?.cars.get(state.id)?.applyReplicaCharge(state.jetCharge)) {
+        track.samples[0]={at,state};
+        continue;
+      }
       if (last?.state.driverId!==state.driverId || state.parked || last?.at===at)
         track.samples.length=0;
       track.samples.push({at,state});
@@ -79,9 +111,34 @@ export class CarFleet {
     track.applied=true;
   }
 
-  private move(state: PublicVehicle, earlier?: PublicVehicle, t=1) {
+  // Only the Roadster owns a nozzle batch. Its timing follows the displayed
+  // pose (including a remote sample's interpolation), never replayed inputs.
+  private presentJets(root:TransformNode, state:PublicVehicle, expires:number, previous?:PublicVehicle, t=1) {
+    if(state.jetCharge===undefined || this.suspended)return;
+    const thrust=(previous?.jetThrust??0)*(1-t)+(state.jetThrust??0)*t;
+    if(state.parked || !thrust || driverHasCockpit(root)){
+      this.exhaust?.hide();
+      this.exhaustExpiry=0;
+      return;
+    }
+    const drive=(previous?.jetDrive??0)*(1-t)+(state.jetDrive??0)*t;
+    const charge=(previous?.jetCharge??0)*(1-t)+state.jetCharge*t;
+    this.exhaustExpiry=expires;
+    (this.exhaust??=new JetExhaust(root)).update(thrust,drive,charge);
+  }
+
+  private move(state: PublicVehicle, earlier?: PublicVehicle, t=1, expires=0) {
     const root=this.rootFor(state.id);
     if(!root) return;
+    if(state.jetCharge!==undefined){
+      if(state.unavailable){
+        root.setEnabled(false);
+        this.exhaust?.hide();
+        this.exhaustExpiry=0;
+        return;
+      }
+      if(!root.isEnabled(false))root.setEnabled(true);
+    }
     const p=state.position, q=state.rotation;
     if (earlier && t<1) {
       const a=earlier.position, b=earlier.rotation;
@@ -95,6 +152,7 @@ export class CarFleet {
       writeQuaternion(root,q);
     }
     this.models?.updateParkingWheels?.(state.id,state);
+    this.presentJets(root,state,expires,earlier,t);
   }
 
   render(sim: Simulation, actor: Actor, sampleAt: number, offset: Vector3,
@@ -115,9 +173,11 @@ export class CarFleet {
       this.position.addInPlace(offset);
       const root=this.rootFor(local.id);
       if(root) {
+        if(state.jetCharge!==undefined && !root.isEnabled(false))root.setEnabled(true);
         writeVector3(root.position,this.position.x,this.position.y,this.position.z);
         writeQuaternion(root,this.rotation);
         this.models?.updateParkingWheels?.(local.id,state);
+        this.presentJets(root,state,Infinity);
       }
     }
     for (const [id,track] of this.tracks) {
@@ -125,14 +185,18 @@ export class CarFleet {
       if(!track.applied)this.applyObstacle(sim,track);
       const list=track.samples, last=list.at(-1)!;
       if(last.state.parked || sampleAt>=last.at || list.length===1) {
-        this.move(last.state);
+        this.move(last.state,undefined,1,last.at+250);
         track.presented=track.applied;
         continue;
       }
       let i=1;
       while (i<list.length-1 && list[i].at<sampleAt) i++;
       const a=list[i-1], b=list[i];
-      this.move(b.state,a.state,Math.max(0,Math.min(1,(sampleAt-a.at)/(b.at-a.at))));
+      this.move(b.state,a.state,Math.max(0,Math.min(1,(sampleAt-a.at)/(b.at-a.at))),last.at+250);
+    }
+    if(this.exhaustExpiry && sampleAt>this.exhaustExpiry){
+      this.exhaust?.hide();
+      this.exhaustExpiry=0;
     }
   }
 
@@ -149,6 +213,9 @@ export class CarFleet {
         this.move(car.capture());
       }
     }
+    this.exhaust?.dispose();
+    this.exhaust=undefined;
+    this.exhaustExpiry=0;
     this.localId=undefined;
     this.tracks.clear();
   }

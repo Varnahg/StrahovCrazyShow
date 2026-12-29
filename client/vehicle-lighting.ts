@@ -16,8 +16,14 @@ import manifest from "../shared/data/assets/vehicles-manifest.json";
 import { installStaticSubmeshShadowCull } from "./static-submesh-shadows";
 import { EnabledMeshCandidates } from "./active-mesh-candidates";
 import { framePriority } from "./frame-priority";
+import { keepDayBeam } from "./light-layout";
 
 type BeamQuality = "low" | "medium" | "high";
+// Standard attenuation has a hard outer cutoff. The narrower torch fades
+// to <2% before that edge. Keep its cone identical on either light.
+const carCone = { angle: 0.8, exponent: 2, range: 32 };
+const torchCone = { angle: 0.72, exponent: 64, range: 24 };
+const beamIntensity = 1.6;
 const shadowMapSize = (quality: BeamQuality) =>
   quality === "high" ? 512 : quality === "medium" ? 256 : 128;
 
@@ -61,6 +67,8 @@ export class VehicleLighting {
   private visibleCasters: AbstractMesh[] = [];
   private wrappers = new Map<ShaderMaterial, ShadowDepthWrapper>();
   private disposed = false;
+  private standby = false;
+  private usingTorchCone = false;
   private customRenderList: RenderTargetTexture["getCustomRenderList"] = null;
   constructor(
     private scene: Scene,
@@ -71,21 +79,20 @@ export class VehicleLighting {
       this.origin.addInPlace(Vector3.FromArray(point));
     this.origin.scaleInPlace(1 / manifest.lights.frontCentres.length);
     this.origin.z += 0.025;
+    const cone = kind === "vehicle" ? carCone : torchCone;
     this.light = new SpotLight(
       kind === "vehicle"
         ? "shared car · simulated low beam"
         : "local player · flashlight",
       Vector3.Zero(),
       Vector3.Forward(),
-      kind === "vehicle" ? 0.8 : 0.72,
-      // Standard attenuation has a hard outer cutoff. A narrow smooth core
-      // fades the torch to <2% before that edge; preserve the car's low beam.
-      kind === "vehicle" ? 2 : 64,
+      cone.angle,
+      cone.exponent,
       scene,
     );
     this.light.diffuse = Color3.FromHexString("#fff2d4");
     this.light.falloffType = Light.FALLOFF_STANDARD;
-    this.light.range = kind === "vehicle" ? 32 : 24;
+    this.light.range = cone.range;
     this.light.renderPriority = 10;
     this.light.intensity = 0;
     this.light.setEnabled(false);
@@ -115,18 +122,46 @@ export class VehicleLighting {
     night: number,
     driving: boolean,
     quality = "medium",
+    spareLightSlot = false,
   ) {
     if (!this.disposed && driving && night > 0.1) {
       const world = root.computeWorldMatrix(true);
       Vector3.TransformCoordinatesToRef(
-        this.origin,
+        root.metadata?.beamOrigin ?? this.origin,
         world,
         this.light.position,
       );
       Vector3.TransformNormalToRef(this.direction, world, this.light.direction);
       this.light.direction.normalize();
     }
-    this.updateBeam(night, driving, quality);
+    this.updateBeam(night, driving, quality, spareLightSlot);
+    return this.standby && !this.disposed ? this : undefined;
+  }
+  private setCone(cone: typeof carCone) {
+    this.light.angle = cone.angle;
+    this.light.exponent = cone.exponent;
+    this.light.range = cone.range;
+    this.light.shadowMaxZ = cone.range;
+  }
+  private setPose(position: Vector3, direction: Vector3) {
+    this.light.position.copyFrom(position);
+    this.light.direction.copyFrom(direction).normalize();
+  }
+  /** Only the inactive, already bound beam may be aimed by the torch.
+   * Uniform changes happen before rendering without changing mesh membership. */
+  aimStandby(position: Vector3, direction: Vector3) {
+    if (this.disposed || !this.standby) return false;
+    if (!this.usingTorchCone) this.setCone(torchCone);
+    this.usingTorchCone = true;
+    this.setPose(position, direction);
+    this.light.intensity = beamIntensity;
+    return true;
+  }
+  releaseTorch() {
+    if (this.disposed || !this.usingTorchCone) return;
+    this.usingTorchCone = false;
+    this.setCone(carCone);
+    this.light.intensity = 0;
   }
   /** Already computed socket/camera pose: no temporary transform node or matrix. */
   updateFromPose(
@@ -135,13 +170,10 @@ export class VehicleLighting {
     enabled: boolean,
     quality = "medium",
   ) {
-    if (!this.disposed && enabled) {
-      this.light.position.copyFrom(position);
-      this.light.direction.copyFrom(direction).normalize();
-    }
+    if (!this.disposed && enabled) this.setPose(position, direction);
     this.updateBeam(1, enabled, quality);
   }
-  private updateBeam(night: number, driving: boolean, quality: string) {
+  private updateBeam(night: number, driving: boolean, quality: string, spareLightSlot = false) {
     if (this.disposed) return;
     const strength = Number.isFinite(night)
       ? Math.max(0, Math.min(1, night))
@@ -149,8 +181,19 @@ export class VehicleLighting {
     const resolvedQuality: BeamQuality =
       quality === "high" ? "high" : quality === "medium" ? "medium" : "low";
     const active = driving && strength > 0.1;
-    if (this.light.isEnabled(false) !== active) this.light.setEnabled(active);
-    this.light.intensity = active ? strength * 1.6 : 0;
+    // A free SPOT slot can serve the torch between drives. Reclaim
+    // it before assigning the driver's intensity, even on a camera change.
+    const standby = !active && spareLightSlot && this.kind === "vehicle" &&
+      (strength > 0.1 || keepDayBeam(this.scene)) && framePriority(this.scene);
+    // Intensity alone cannot distinguish the two inactive states.
+    const dayStandby = standby && strength <= 0.1;
+    if (dayStandby !== (this.light.metadata?.dayStandby === true)) this.light.metadata.dayStandby = dayStandby;
+    this.standby = standby;
+    if (!standby && this.usingTorchCone) this.releaseTorch();
+    const enabled = active || standby;
+    if (this.light.isEnabled(false) !== enabled) this.light.setEnabled(enabled);
+    this.light.intensity = active ? strength * beamIntensity : 0;
+    if (standby) this.light.shadowEnabled = false;
     if (!active) {
       // Babylon excludes disabled lights from both material light slots and
       // shadow collection. Retain the configured shadow mode while off: also
@@ -159,9 +202,12 @@ export class VehicleLighting {
       this.lastSelection = -Infinity;
       return;
     }
-    // The close-range torch retains a small occlusion map even on low.
+    // The fast view uses one unshadowed SPOT slot for the standby car and
+    // the active torch. Changing its shadow defines on a turn stalls WebGPU.
+    // Other profiles keep the close-range torch map even on low.
     this.light.shadowEnabled =
-      this.shadowsAllowed && (this.kind === "player" || (resolvedQuality !== "low" && !framePriority(this.scene)));
+      this.shadowsAllowed && (this.kind === "player" || resolvedQuality !== "low") &&
+      !framePriority(this.scene);
     if (!this.light.shadowEnabled) {
       this.lastSelection = -Infinity;
       return;

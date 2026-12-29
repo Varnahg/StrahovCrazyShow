@@ -30,7 +30,8 @@ function effect() {
     bindGroupLayouts: [], uniformBuffer: null,
   } } as any;
 }
-function fixture(t: TestContext, maxEntries = 64, retry?: () => void, diagnostics = false, compatibilityMode = true) {
+function fixture(t: TestContext, maxEntries = 64, retry?: () => void, diagnostics = false, compatibilityMode = true,
+  beforeInstall?: (cache: WebGPUCacheRenderPipelineTree) => void) {
   const requests: { descriptor: any; resolve(value?: any): void; reject(error: unknown): void; pipeline: any }[] = [];
   const sync: any[] = [], draws: any[] = [], clears: any[] = [];
   const encoders: { finished: boolean; commands: any[] }[] = [], stencilRefs: number[] = [];
@@ -82,7 +83,7 @@ function fixture(t: TestContext, maxEntries = 64, retry?: () => void, diagnostic
   const engine = Object.create(WebGPUEngine.prototype) as any;
   const drawContext = compatibilityMode ? { setVertexPulling() {} } : new WebGPUDrawContext({} as any, {} as any);
   const bundleList = new WebGPUBundleList(device as any);
-  Object.assign(engine, { _device: device, _cacheRenderPipeline: cache, _compatibilityMode: compatibilityMode,
+  Object.assign(engine, { _colorWriteLocal: true, _device: device, _cacheRenderPipeline: cache, _compatibilityMode: compatibilityMode,
     _snapshotRendering: { enabled: false, play: false, record: false }, _currentEffect: active,
     _currentRenderTarget: null, _currentVertexBuffers: {}, _currentOverrideVertexBuffers: null,
     _currentIndexBuffer: null, _currentDrawContext: drawContext,
@@ -107,6 +108,7 @@ function fixture(t: TestContext, maxEntries = 64, retry?: () => void, diagnostic
     _effect: clearEffect, _bindGroups: {}, _bundleCache: {}, _keyTemp: [] });
   engine._clearQuad = clear;
   const controller = new AbortController();
+  beforeInstall?.(cache);
   const helper = new WebGpuPipelinePreparation(engine, { signal: controller.signal, maxEntries, retryIncompleteFrame: retry, diagnostics });
   t.after(() => helper.dispose());
   const draw = () => engine._draw(0, 0, 0, 3, 1);
@@ -116,6 +118,41 @@ function fixture(t: TestContext, maxEntries = 64, retry?: () => void, diagnostic
   return { engine, device, cache, clearCache, clear, active, helper, requests, sync, draws, clears, draw, clearDraw,
     controller, encoders, stencilRefs, bundleList, submitBundles, nativeClear };
 }
+
+test("waiting requires live pending work and ends on the first available result", async t => {
+  const f=fixture(t);
+  const draw=()=>{f.draw(); f.clearDraw();};
+  assert.equal(f.helper.canWaitForPipeline(),false);
+  assert.equal(f.helper.render(draw),false);
+  assert.equal(f.requests.length,2);
+  assert.equal(f.helper.isReady(),false);
+  assert.equal(f.helper.canWaitForPipeline(),true);
+  f.requests[0].resolve(); await setImmediate();
+  assert.equal(f.helper.isReady(),false);
+  assert.equal(f.helper.canWaitForPipeline(),false);
+  assert.equal(f.helper.render(draw),false);
+  assert.equal(f.helper.canWaitForPipeline(),true);
+  f.requests[1].resolve(); await setImmediate();
+  assert.equal(f.helper.canWaitForPipeline(),false);
+  assert.equal(f.helper.render(draw),true);
+  assert.equal(f.helper.isReady(),true);
+  assert.equal(f.helper.canWaitForPipeline(),false);
+});
+
+test("invalid or retired pipeline ownership never suggests waiting", async t => {
+  const f=fixture(t);
+  f.helper.render(f.draw);
+  assert.equal(f.helper.canWaitForPipeline(),true);
+  f.active._pipelineContext=effect()._pipelineContext;
+  assert.equal(f.helper.isReady(),false);
+  assert.equal(f.helper.canWaitForPipeline(),false);
+  f.helper.render(f.draw);
+  f.controller.abort();
+  assert.equal(f.helper.canWaitForPipeline(),false);
+  for(const request of f.requests)request.resolve();
+  await setImmediate();
+  assert.equal(f.helper.canWaitForPipeline(),false);
+});
 
 test("NCM native main draw defers a cold miss, then creates and reuses only a completed bundle", async (t) => {
   const f = fixture(t, 64, undefined, true, false);
@@ -282,6 +319,52 @@ test("actual cache descriptors retain MSAA, texture state, MRT, stencil and nati
   f.requests.forEach((r) => r.resolve()); await setImmediate();
   assert.equal(f.helper.render(f.draw), true);
   assert.ok(f.draws.at(-1).pipeline === f.requests[1].pipeline);
+});
+
+test("a live burst of 31 cache misses is split before descriptors and all warm draws survive", async t => {
+  async function replay(limit: number) {
+    let descriptors = 0;
+    const f = fixture(t,limit,()=>{},false,true,cache=>{
+      const owner = cache as any;
+      const original = owner._buildRenderPipelineDescriptor;
+      owner._buildRenderPipelineDescriptor = function(...args: unknown[]) {
+        descriptors++;
+        return original.apply(this,args);
+      };
+    });
+    const effects = Array.from({length:31},()=>effect());
+    const draws = () => { for(const current of effects){ f.engine._currentEffect=current; f.draw(); } };
+    const batches: number[] = [];
+    for(let i=0;i<31;i++){
+      const start = f.requests.length;
+      const ready = f.helper.render(draws);
+      const n = f.requests.length-start;
+      assert.equal(descriptors, f.requests.length);
+      if (ready) break;
+      assert(n>0 && n<=limit);
+      batches.push(n);
+      assert(!f.helper.isReady());
+      assert(f.helper.canWaitForPipeline());
+      for (const job of f.requests.slice(start).reverse()) job.resolve();
+      await setImmediate();
+      assert(!f.helper.canWaitForPipeline());
+    }
+    assert(f.helper.isReady());
+    assert.equal(f.requests.length,31);
+    assert.equal(f.sync.length,0);
+    for(let i=0;i<2;i++){
+      const before=f.draws.length;
+      assert(f.helper.render(draws));
+      assert.deepEqual(f.draws.slice(before).map(d=>d.pipeline),f.requests.map(r=>r.pipeline));
+      assert.equal(f.requests.length,31);
+      assert(f.helper.isReady());
+    }
+    return batches;
+  }
+  for(const n of [64,2,2,64]){
+    const batches=await replay(n);
+    assert.deepEqual(batches,n===64?[31]:[...Array(15).fill(2),1]);
+  }
 });
 
 test("bounded work skips excess misses and allows later discovery without a deferred descriptor queue", async (t) => {

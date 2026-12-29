@@ -33,6 +33,10 @@ export class DriveWireSocket extends EventTarget {
   private unbind?: ()=>void;
   private rescued=0;
   private maxDelay=0;
+  private readonly receiveBeforeInput = (data: string | ArrayBuffer, stamp: number) => {
+    this.rescued++;
+    this.deliver(data,stamp);
+  };
 
   get receiptMs() {return this.inbox?.active ? this.currentReceipt : undefined;}
   get scheduler() {
@@ -59,14 +63,14 @@ export class DriveWireSocket extends EventTarget {
       timeline.observePlan=post;
       post({kind:"seed",state:timeline.plannerState()});
     }
-    if (inbox.active)inbox.drain((data,stamp)=>{
-      this.rescued++;
-      this.deliver(data,stamp);
-    },performance.timeOrigin+until);
+    if (inbox.active) inbox.beforeInput(this.receiveBeforeInput,performance.timeOrigin+until);
   }
 
   private deliver(data:string|ArrayBuffer,receivedAtMs:number) {
-    if(this.readyState!==1)return;
+    // The peer's atomic closed flag stops sends immediately. Its ordered
+    // close event still follows the inbox tasks for already received bytes.
+    // A local close, in contrast, changes state synchronously.
+    if(this.state!==1)return;
     const received=receivedAtMs-performance.timeOrigin;
     const now=performance.now();
     this.currentReceipt=received>=0 && received<=now ? received : undefined;
@@ -151,10 +155,10 @@ export class DriveWireSocket extends EventTarget {
   }
 
   close(code?: number, reason?: string) {
-    if (this.readyState >= 2) return;
+    if (this.state >= 2) return;
     this.unbind?.();
     this.state = 2;
-    this.worker.postMessage({ kind: "close", code, reason });
+    if (!this.inbox?.closed) this.worker.postMessage({ kind: "close", code, reason });
   }
 }
 

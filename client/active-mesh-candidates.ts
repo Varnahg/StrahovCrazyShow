@@ -3,8 +3,17 @@ import type { Observer } from "@babylonjs/core/Misc/observable";
 import type { Scene } from "@babylonjs/core/scene";
 
 type CandidateProvider = Scene["getActiveMeshCandidates"];
+type Registration = { mesh: AbstractMesh | null; observer: Observer<boolean> };
 const tracked = new WeakMap<Scene, EnabledMeshCandidates>();
 let activation = 0;
+
+function useRegistrationSlots() {
+  const url = globalThis.location;
+  if (!url || !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))
+    return false;
+  const values = new URLSearchParams(url.search).getAll("enabledSlots");
+  return values.length === 1 && values[0] === "1";
+}
 
 /** Removes only effectively disabled nodes that native Scene evaluation would
  * skip. Visibility, frustum, readiness, instances and LOD stay Babylon's job.
@@ -12,7 +21,11 @@ let activation = 0;
  * an already replaced provider is deliberately left alone.
  */
 export class EnabledMeshCandidates {
-  private readonly observers = new Map<AbstractMesh, Observer<boolean>>();
+  private readonly observers = new Map<
+    AbstractMesh,
+    Observer<boolean> | Registration
+  >();
+  private readonly slots?: Registration[];
   private readonly candidates = { data: [] as AbstractMesh[], length: 0 };
   private readonly detachScene: (() => void)[] = [];
   private sourceLength = -1;
@@ -39,6 +52,7 @@ export class EnabledMeshCandidates {
     const source = defaultProvider.call(scene);
     if (source.data !== scene.meshes || source.length !== scene.meshes.length)
       return;
+    if (useRegistrationSlots()) this.slots = [];
     const added = scene.onNewMeshAddedObservable.add((mesh) => {
       // Babylon defers added notifications. Removal/disposal can precede them.
       if (!this.disposed && scene.meshes.includes(mesh)) {
@@ -63,18 +77,30 @@ export class EnabledMeshCandidates {
   }
 
   private track(mesh: AbstractMesh) {
-    if (this.observers.has(mesh)) return;
+    if (!this.observers.has(mesh)) this.register(mesh);
+  }
+
+  private register(mesh: AbstractMesh) {
     const observer = mesh.onEffectiveEnabledStateChangedObservable.add(
       this.invalidate,
     );
-    this.observers.set(mesh, observer);
+    const entry = this.slots ? { mesh, observer } : observer;
+    this.observers.set(mesh, entry);
     // provide() can register a replacement before the deferred add callback.
     this.revision = ++activation;
+    return entry;
   }
 
   private untrack(mesh: AbstractMesh) {
-    const observer = this.observers.get(mesh);
-    if (!observer) return;
+    const entry = this.observers.get(mesh);
+    if (!entry) return;
+    // All slots for the same mesh share one registration. Invalidate even a
+    // duplicate or a remove/add in one task, without retaining a removed mesh.
+    let observer: Observer<boolean>;
+    if ("observer" in entry) {
+      entry.mesh = null;
+      observer = entry.observer;
+    } else observer = entry;
     mesh.onEffectiveEnabledStateChangedObservable.remove(observer);
     this.observers.delete(mesh);
   }
@@ -96,11 +122,28 @@ export class EnabledMeshCandidates {
     // synchronously through onMeshRemovedObservable.
     if (this.dirty || this.sourceLength !== source.length) {
       this.candidates.length = 0;
-      for (let i = 0; i < source.length; i++) {
-        const mesh = source.data[i];
-        this.track(mesh);
-        if (mesh.isEnabled())
-          this.candidates.data[this.candidates.length++] = mesh;
+      const slots = this.slots;
+      if (slots) {
+        // Cache registration only. A child can query its parent's live
+        // enabled state before the parent's notification has run.
+        for (let i = 0; i < source.length; i++) {
+          const mesh = source.data[i];
+          if (slots[i]?.mesh !== mesh) {
+            const entry = this.observers.get(mesh) ?? this.register(mesh);
+            // This owner always creates registrations when slots exist.
+            slots[i] = entry as Registration;
+          }
+          if (mesh.isEnabled())
+            this.candidates.data[this.candidates.length++] = mesh;
+        }
+        slots.length = source.length;
+      } else {
+        for (let i = 0; i < source.length; i++) {
+          const mesh = source.data[i];
+          this.track(mesh);
+          if (mesh.isEnabled())
+            this.candidates.data[this.candidates.length++] = mesh;
+        }
       }
       this.candidates.data.length = this.candidates.length;
       this.sourceLength = source.length;
@@ -119,6 +162,7 @@ export class EnabledMeshCandidates {
     for (const detach of this.detachScene) detach();
     this.detachScene.length = 0;
     for (const mesh of this.observers.keys()) this.untrack(mesh);
+    if (this.slots) this.slots.length = 0;
     this.candidates.data.length = this.candidates.length = 0;
   }
 }

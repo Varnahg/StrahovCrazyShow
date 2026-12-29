@@ -24,6 +24,8 @@ export type Input = {
   jump: boolean;
   seq: number;
   run?: boolean;
+  /** Roadster roll direction, ignored on foot and in ground vehicles. */
+  roll?: -1 | 1;
   vehicle?: boolean;
 };
 export type Player = Vec3 &

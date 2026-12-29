@@ -126,12 +126,14 @@ const allSee = (ids: string[]) =>
 
 try {
   const firstSession = await issue(0);
-  await assert.rejects(() =>
-    sdk.joinById(firstSession.worldId, {
-      token: firstSession.token,
-      protocol: PROTOCOL_VERSION - 1,
-    }),
-  );
+  // V16 has fleet identities but no model physics. V17 lacks flight inputs.
+  // Both attempts must leave the same token usable by a current client.
+  for (const protocol of new Set([16, 17, PROTOCOL_VERSION - 1])) {
+    await assert.rejects(() =>
+      sdk.joinById(firstSession.worldId, { token: firstSession.token, protocol }),
+      "incompatible protocol " + protocol + " must not join",
+    );
+  }
   const first = await join(firstSession);
   for (let i = 1; i < 12; i++) {
     const session = await issue(i);

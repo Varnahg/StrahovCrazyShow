@@ -109,3 +109,37 @@ test("the procedural fallback renders 24 shared parking bodies and restores thei
   assert.equal(node.position.x,original.x);
   assert.equal(bay.position.x,original.x);
 });
+
+test("validated V19 charge deltas never restore an unchanged parked Rapier obstacle",async t=>{
+  const {packFleet,readFleet}=await import("../shared/vehicle-replication");
+  const sim=new Simulation(), fleet=new CarFleet(), actor=sim.add("observer");
+  const engine=new NullEngine(),scene=new Scene(engine),root=new TransformNode("roadster",scene);
+  t.after(()=>{fleet.clear();sim.dispose();scene.dispose();engine.dispose()});
+  const id="photo-central-bay-9",car=sim.cars.get(id)!;
+  const source={...car.capture(),wheelContact:[true,true,true,true],jetCharge:0};
+  const move=t.mock.fn();
+  fleet.attach({parkingRoots:new Map([[id,root]]),updateParkingWheels:move});
+  const restore=t.mock.method(sim,"restorePublicCar");
+  let previous:ReadonlyMap<string,import("../shared/vehicle-replication").PublicVehicle>=new Map();
+  const apply=(i:number,change=false)=>{
+    const state={...source,jetCharge:i/720};
+    if(change) state.position={...source.position,x:source.position.x+0.11};
+    const packet=readFleet([...packFleet([state]).values()],previous,i===0)!;
+    previous=packet;
+    fleet.receive([...packet.values()],i*50,sim);
+    fleet.render(sim,actor,i*50,Vector3.Zero(),()=>{});
+  };
+  apply(0);
+  for(let i=3;i<=360;i+=3){
+    apply(i);
+    car.rechargeParked();
+    assert.equal(car.jetCharge,i/720);
+  }
+  assert.equal(restore.mock.callCount(),1);
+  assert.equal(move.mock.callCount(),1);
+  apply(363,true);
+  assert.equal(restore.mock.callCount(),2);
+  assert.equal(move.mock.callCount(),2);
+  assert.ok(Math.abs(car.position.x-source.position.x-0.11)<1e-5);
+  assert.equal(car.jetCharge,363/720);
+});

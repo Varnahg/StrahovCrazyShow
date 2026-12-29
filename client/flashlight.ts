@@ -22,6 +22,7 @@ export class PlayerFlashlight {
   private readonly direction = Vector3.Forward();
   private readonly cameraWorld = Matrix.Identity();
   private disposed = false;
+  private standby?: VehicleLighting;
   constructor(private readonly scene: Scene, shadowsEnabled = true) {
     this.beam = new VehicleLighting(scene, "player", shadowsEnabled);
     this.casing = new StandardMaterial("torch · graphite casing", scene);
@@ -76,6 +77,7 @@ export class PlayerFlashlight {
     enabled: boolean,
     firstPerson: boolean,
     quality: string,
+    standby?: VehicleLighting,
   ) {
     if (this.disposed) return;
     // A profile replacement may dispose the old rig before the next update.
@@ -116,11 +118,16 @@ export class PlayerFlashlight {
         );
       }
     }
-    this.beam.updateFromPose(this.position, this.direction, active, quality);
+    if (this.standby && (this.standby !== standby || !active))
+      this.standby.releaseTorch();
+    this.standby = active && standby?.aimStandby(this.position, this.direction) ? standby : undefined;
+    this.beam.updateFromPose(this.position, this.direction, active && !this.standby, quality);
   }
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.standby?.releaseTorch();
+    this.standby = undefined;
     this.beam.dispose();
     if (this.body && !this.body.isDisposed()) this.body.dispose(false, false);
     this.casing.dispose();

@@ -9,6 +9,7 @@ import { landmarkBuildingHeight } from "./landmark-reality";
 import { PROJECT_PLACES } from "./journal";
 import { groundHeight } from "./terrain";
 import { cadZoneAt, hasCadBuilding, CAD_B6_ENTRY } from "./cad-buildings";
+import { DORM_COPIES_ENABLED } from "./dorm-mode";
 import type { WorldMap, Place, Vec3, Building } from "./types";
 const sourceMap = rawMap as unknown as WorldMap;
 export const MAP: WorldMap = {
@@ -274,12 +275,20 @@ const roofClearanceHeights = new Map([
   ["49379072", 3.08],
   ["53920575", 3.56],
 ]);
+// Gameplay clearance only. Keep the mapped south edge and inset the annex
+// around B7's copied landing, pier and projecting wall. The downloaded OSM
+// polygon stays untouched. See docs/agents/handoffs/dormcore-20261228.md.
+const b7Annex: Building["points"] = [
+  [61.599, -18.571], [60.398, -18.547], [60.372, -19.847],
+  [48.999, -22.068], [49.18, -14.56], [61.68, -14.74], [61.599, -18.571],
+];
 // Consistent rendering/collision fallback. Explicit OSM heights and level counts
 // are preserved. Low-rise service/garage estimates are labelled in the catalogue.
 export const BUILDINGS = MAP.buildings
   .filter((b) => buildingVisible(b.points))
   .map((b) => ({
     ...b,
+    points: DORM_COPIES_ENABLED && b.id === "1374441208" ? b7Annex : b.points,
     height: landmarkBuildingHeight({
       ...b,
       height: Math.max(buildingArchitecture(b)?.renderHeight ?? b.height, roofClearanceHeights.get(b.id) ?? 0),

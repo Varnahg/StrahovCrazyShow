@@ -19,97 +19,30 @@ assert.equal(createHash('sha256').update(baselineBytes).digest('hex'),'355ec3272
 const baselines=JSON.parse(baselineBytes.toString('utf8'));
 const descriptor=Object.getOwnPropertyDescriptor(MaterialDefines.prototype,'toString');
 const results:any[]=[];
-function replaceOnce(source:string,before:string,after:string) {
-  assert.equal(source.split(before).length,2,'one exact historical shader fragment: '+before);
-  return source.replace(before,after);
-}
-function withPhotoGrassShape(body:{vertex:string;fragment:string}) {
-  const declaration=(source:string)=>replaceOnce(source,'  photoGrassFocus : vec3f,','  photoGrassFocus : vec3f,\n  photoGrassShape : vec3f,');
-  // The native processor removes the extra uniform declaration but retains its
-  // empty line at these stage-specific anchors. Do not normalize whitespace
-  // globally: every other historical byte still participates in the oracle.
-  const vertex=replaceOnce(declaration(body.vertex),'\nstruct Scene {viewProjection','\n\nstruct Scene {viewProjection');
-  const fragment=replaceOnce(declaration(body.fragment),'//#define FROMLINEARSPACE\n','//#define FROMLINEARSPACE\n\n');
-  return {
-    vertex:replaceOnce(replaceOnce(vertex,
-      '(positionUpdated.y+0.002)/0.060','(positionUpdated.y+0.002)/uniforms.photoGrassShape.x'),
-      'leafHeight*leafHeight*.001;','leafHeight*leafHeight*uniforms.photoGrassShape.y;'),
-    fragment,
-  };
-}
-// The instance-aware tree vertex code also names the ordinary tree's root,
-// scale (one) and wind explicitly. All other historical bytes must match.
-function withTreeWindBasis(body:{vertex:string;fragment:string}) {
-  const before=`let treeWorld = mesh.world;
-let treeGust = sin(uniforms.cleanTreeWind.x*.85+treeWorld[3].x*.07+treeWorld[3].z*.11)*.55+sin(uniforms.cleanTreeWind.x*1.9+treeWorld[3].x*.21)*.22;
-let treeT = clamp((positionUpdated.y-1.5)/8.5,0.0,1.0);
-let treeWeight = smoothstep(1.5,10.0,positionUpdated.y);
-let treeOffset = uniforms.cleanTreeWind.yz*treeGust*.008;
-let treeShear = treeOffset*(6.0*treeT*(1.0-treeT)/8.5);`;
-  const after=`let treeRoot = mesh.world[3].xz;
-let treeScaleY = 1.0;
-let treeWind = uniforms.cleanTreeWind.yz;
-let treeGust = sin(uniforms.cleanTreeWind.x*.85+treeRoot.x*.07+treeRoot.y*.11)*.55+sin(uniforms.cleanTreeWind.x*1.9+treeRoot.x*.21)*.22;
-let treeY = positionUpdated.y*treeScaleY;
-let treeT = clamp((treeY-1.5)/8.5,0.0,1.0);
-let treeWeight = smoothstep(1.5,10.0,treeY);
-let treeOffset = treeWind*treeGust*.008;
-let treeShear = treeOffset*(6.0*treeT*(1.0-treeT)/8.5*treeScaleY);`;
-  return {...body,vertex:replaceOnce(body.vertex,before,after)};
-}
-function withTreeWindValues(values:Record<string,unknown>) {
-  assert.equal(values.MATERIALPLUGIN_8,true,'historical shared plugin identity');
-  assert.equal(Object.hasOwn(values,'MATERIALPLUGIN_9'),false);
-  assert.equal(Object.hasOwn(values,'STRAHOV_TREE_WIND'),false);
-  const {MATERIALPLUGIN_8:_historical,...unchanged}=values;
-  return {...unchanged,MATERIALPLUGIN_9:true,STRAHOV_TREE_WIND:true};
-}
-function withTreeWindIdentity(source:string,format:'defines'|'prefix') {
-  // This fixed scenario order assigns the original MaterialPluginBase class 8
-  // and the new TreeWindPlugin class 9. Change exactly that identity and its
-  // explicit feature declaration; do not strip plugin flags or shader bytes.
-  assert.doesNotMatch(source,/MATERIALPLUGIN_9|STRAHOV_TREE_WIND/);
-  const line=(name:string)=>format==='defines'?`#define ${name}\n`:`const ${name} = true;\n`;
-  const anchor=format==='defines'?'#define TEXTURE_REPETITION_MODE 0\n':'const TEXTURE_REPETITION_MODE = 0;\n';
-  return replaceOnce(replaceOnce(source,line('MATERIALPLUGIN_8'),line('MATERIALPLUGIN_9')),
-    anchor,line('STRAHOV_TREE_WIND')+anchor);
-}
+// Only the upstream 9.40 serializer was substituted to obtain this independent
+// reference. Keep the 9.30 corpus for historical values and hardBind checks.
+// Pin complete compiled shader bodies, ordered layouts and native public values.
+const nativeBytes=readFileSync(new URL('./fixtures/material-defines-order/native-9.40.json',import.meta.url));
+const native=JSON.parse(nativeBytes.toString("utf8"));
+const digest=(value:unknown)=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
 for(const kind of kinds)test('patched distribution actual native WGSL/order reuse '+kind,async()=>{
-  const candidate=await scenario(kind);results.push(candidate);const baseline=(baselines as any)[kind].baseline,expected=(baselines as any)[kind].canonical;
+  const candidate=await scenario(kind);results.push(candidate);
+  const baseline=baselines[kind].baseline,expected=native[kind];
   const photoGrass=kind==='photo-grass'||kind==='photo-grass-thin';
   assert.deepEqual(Object.getOwnPropertyDescriptor(MaterialDefines.prototype,'toString'),descriptor,'no process-local serializer wrapper');
-  // The accepted JSON baseline omits undefined-valued properties. Same-engine
-  // exact public values (including undefined) are asserted inside scenario.
-  if(kind==='wind')assert.equal(candidate.states.length,5);
-  for(const index of kind==='wind'?[0,1,2,3,4]:[1,2]) {
-    const historicalValues = baseline.states[index].values;
-    if(kind === 'standard') {
-      // The later IBL fix explicitly declares this formerly absent false field.
-      // Keep the historical bytes and every actual value; this fixture has no IBL.
-      assert.equal(Object.hasOwn(historicalValues, 'LODBASEDMICROSFURACE'), false);
-      assert.equal(historicalValues.REFLECTION, false);
-    }
-    const expectedValues = kind === 'standard'
-      ? {...historicalValues, LODBASEDMICROSFURACE: false}
-      : kind==='wind'?withTreeWindValues(historicalValues):historicalValues;
-    const historicalMetadata=baseline.states[index].metadata;
-    // KEY-61 generalizes the existing wind to another authored plant. Preserve
-    // the complete old oracle; only this appended vec3 and two literal-to-UBO
-    // substitutions (+ native declaration-removal whitespace) are authorized. Bind groups, defines and every other byte
-    // must remain identical, including the non-thin / thin distinction.
-    if(photoGrass)assert.ok(historicalMetadata.leftOverUniforms.every((u:{name:string})=>u.name!=='photoGrassShape'));
-    const expectedMetadata=photoGrass?{...historicalMetadata,leftOverUniforms:[...historicalMetadata.leftOverUniforms,
-      {name:'photoGrassShape',type:'vec3f',length:0}]}:historicalMetadata;
-    assert.deepEqual(candidate.states[index].metadata,expectedMetadata);
-    const body=baseline.states[index].body;
-    assert.deepEqual(candidate.states[index].body,photoGrass?withPhotoGrassShape(body):kind==="wind"?withTreeWindBasis(body):body);
-    assert.deepEqual(JSON.parse(JSON.stringify(candidate.states[index].values)),expectedValues);
-    assert.equal(candidate.states[index].defines,kind==='wind'?withTreeWindIdentity(expected.states[index].defines,'defines'):expected.states[index].defines);
-    for(const stage of [0,1]) {
-      if(kind==='wind')assert.equal(candidate.states[index].prefixes[stage],withTreeWindIdentity(expected.states[index].prefixes[stage],'prefix'));
-      else assert.deepEqual(candidate.states[index].prefixes[stage].split('\n').sort(),baseline.states[index].prefixes[stage].split('\n').sort());
-    }
+  assert.equal(candidate.states.length,expected.states.length);
+  assert.equal(candidate.states.length,5);
+  for(const [index,state] of candidate.states.entries()){
+    const reference=expected.states[index];
+    assert.equal(digest(state.metadata),reference.metadata,kind+' binding metadata '+index);
+    assert.equal(digest(state.body),reference.body,kind+' shader body '+index);
+    assert.equal(digest(state.values),reference.values,kind+' public values '+index);
+    assert.equal(digest(state.prefixes.map((block:string)=>block.split("\n").sort())),reference.prefix,kind+' WGSL constants '+index);
+    assert.equal(digest(state.defines.split("\n").sort()),reference.defines,kind+' complete defines '+index);
+    const names=state.defines.trimEnd().split("\n").map((row:string)=>row.split(" ")[1]);
+    assert.deepEqual(names,names.toSorted(),kind+' canonical order '+index);
   }
+  assert.equal(candidate.programs,expected.programs-1);
   // Actual hardBind data proves the default grass still has the same 60mm
   // bending denominator and 0.001 strength; no value is taken from production
   // constants to make this expectation follow a regression.

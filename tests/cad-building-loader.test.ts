@@ -294,9 +294,9 @@ const startupCode = ts.transpileModule(
   { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
 ).outputText;
 const StartupHarness = new Script(`(function(environment) {
-  const {CAD_BUILDINGS, sessionDiagnostics} = environment;
+  const {ALL_CAD_BUILDINGS, sessionDiagnostics} = environment;
   ${startupCode}; return CadStartup;
-})`).runInThisContext()({ CAD_BUILDINGS: [asset], sessionDiagnostics: { event() {} } });
+})`).runInThisContext()({ ALL_CAD_BUILDINGS: [asset], sessionDiagnostics: { event() {} } });
 function startupFixture(scene: Scene) {
   return Object.assign(new StartupHarness(), {
     scene, canvas: { dataset: {} }, startupAssets: new Set(), startupAbort: new AbortController(),

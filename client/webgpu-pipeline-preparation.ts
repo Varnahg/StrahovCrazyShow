@@ -96,6 +96,7 @@ export class WebGpuPipelinePreparation {
   private incomplete = false;
   private lastComplete = false;
   private completionSerial = 0;
+  private lastDrawSerial = -1;
   private provenSerial = -1;
   private hasFault = false;
   private fault: unknown;
@@ -325,6 +326,7 @@ export class WebGpuPipelinePreparation {
     // inactive; it can be retired, never installed as speculative coverage.
     if (ready) this.retry?.();
     const serial = this.completionSerial;
+    this.lastDrawSerial = serial;
     this.rendering = true;
     try {
       callback();
@@ -354,6 +356,16 @@ export class WebGpuPipelinePreparation {
     if (this.inert) return this.recordReadiness(true);
     this.check(); this.prune();
     return this.recordReadiness(this.lastComplete && this.provenSerial === this.completionSerial && this.work.size === 0);
+  }
+
+  /** Called immediately after a failed readiness check. Only wait for an
+   * unchanged set of live promises. Even one usable result needs a real draw
+   * to let Babylon publish it. Invalidated work must not hold up a retry. */
+  canWaitForPipeline(): boolean {
+    if (!this.active || this.rendering || !this.incomplete || !this.work.size ||
+        this.completionSerial !== this.lastDrawSerial) return false;
+    for (const entry of this.work) if (!entry.pending || !entry.identity) return false;
+    return true;
   }
 
   private recordReadiness(ready: boolean): boolean {

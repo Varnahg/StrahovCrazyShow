@@ -152,6 +152,7 @@ export class TreeRenderer {
   private selectionScale = 1;
   private triangleLimit?: number;
   private minimumBudgetTriangles = 0;
+  private allocationOrderIndependent = false;
   private prototypeCount?: number;
   private revision = 0;
   private loaded?: Promise<void>;
@@ -928,10 +929,18 @@ export class TreeRenderer {
     const detail = selectTriangleUpgrades(minimum, near, limit);
     const remaining = middle.filter(option => !detail.selected.has(option.id));
     const intermediate = selectTriangleUpgrades(detail.triangles, remaining, limit);
-    return { near: detail.selected, middle: intermediate.selected };
+    // Reordering nonnegative upgrades cannot change an allocation that fits
+    // every request. With a rejected upgrade, even two unchanged desired LODs
+    // may trade places as the camera moves. The minimum omits requests entirely.
+    const orderIndependent = limit !== this.minimumBudgetTriangles &&
+      detail.selected.size === near.length && intermediate.selected.size === remaining.length &&
+      near.every(option => option.additionalTriangles >= 0) &&
+      remaining.every(option => option.additionalTriangles >= 0);
+    return { near: detail.selected, middle: intermediate.selected, orderIndependent };
   }
   private applyVisibility() {
     if (!this.alive()) return;
+    this.allocationOrderIndependent = false;
     const counts: [number, number, number] = [0, 0, 0]; let triangles = 0;
     const limit = this.triangleLimit;
     const detailed = limit === undefined ? undefined : this.selectBudgetDetail(limit);
@@ -973,6 +982,7 @@ export class TreeRenderer {
       if ((!group.pilot || group.stream) && lod < 2) this.detailCache.set(group.id + ":" + lod, ++this.revision);
     }
     this.stats.treeDetailCounts = counts; this.stats.activeTreeTriangles = triangles;
+    this.allocationOrderIndependent = detailed?.orderIndependent === true;
   }
   update(input: TreeRenderInput) {
     if (!this.alive()) return;
@@ -985,6 +995,7 @@ export class TreeRenderer {
       sampledAt: input.season.sampledAt, source: input.season.source, phaseDay: input.season.phaseDay,
     } : undefined;
     const selection = input.time - this.lastSelection >= .15 || this.previousQuality !== input.quality || input.time < this.lastSelection;
+    let needsAllocation = !this.allocationOrderIndependent;
     if (selection) {
       this.lastSelection = input.time; this.previousQuality = input.quality;
       const camera = this.scene.activeCamera;
@@ -1013,9 +1024,10 @@ export class TreeRenderer {
         tree.desired = desired > tree.desired
           ? Math.max(tree.desired, treeDetailLevel(distance - 5, input.quality))
           : desired;
+        if (tree.desired !== tree.active) needsAllocation = true;
       }
     }
-    if (selection || seasonChanged) this.applyVisibility();
+    if (seasonChanged || (selection && needsAllocation)) this.applyVisibility();
     if (selection && this.triangleLimit === undefined) { this.startDetailLoads(); this.trimDetailCache(); }
     this.metrics();
   }
@@ -1029,6 +1041,7 @@ export class TreeRenderer {
     this.stats.treeFetchedBytes = this.loader.stats.bytesFetched; this.stats.treeFetchRequests = this.loader.stats.requests;
   }
   private clearMeshes() {
+    this.allocationOrderIndependent = false;
     this.minimumBudgetTriangles = 0;
     this.prototypeCount = undefined;
     this.stats.treeDetailCounts = [0, 0, 0];

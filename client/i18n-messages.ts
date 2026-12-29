@@ -1,5 +1,30 @@
 /** Czech source strings are stable typed keys; English never changes content identifiers. */
 export const messages = {
+  "Tachometr": "Speedometer",
+  "Vpřed": "Forward",
+  "Zpátečka": "Reverse",
+  "Stojí": "Stopped",
+  "Trysky": "Jets",
+  "Tah": "Thrust",
+  "Let bez tahu": "Coasting",
+  "Dobíjení": "Charging",
+  "Připraveno": "Ready",
+  "Uvolni Shift": "Release Shift",
+  "Energie trysek {value} %": "Jet energy {value}%",
+  "Stav trysek není k dispozici": "Jet status unavailable",
+  "V · kokpit": "V · cockpit",
+  "Klik · rozhlížení / návrat": "Click · look around / reset",
+  " · Shift · trysky": " · Shift · jets",
+  "Herní rozhraní": "Game interface",
+  "Krytí pozadí HUD": "HUD background opacity",
+  "Průhledné": "Clear",
+  "Jemné": "Soft",
+  "Neprůhledné": "Solid",
+  "Minimapa": "Minimap",
+  "Čas, počasí, FPS a doplňující údaje": "Clock, weather, FPS and extra details",
+  "Zvuk hry": "Game audio",
+  "Hlasitost": "Volume",
+  "Ztlumit zvuk hry": "Mute game audio",
   "Zvětšit chat": "Expand chat",
   "Zmenšit chat": "Collapse chat",
   "Napsat zprávu…": "Write a message…",
@@ -198,6 +223,7 @@ export const messages = {
   "zobrazit cíl": "show destination",
   míst: "places",
   patro: "floor",
+  "Mezerník · přistát": "Space · land",
   "E · vystoupit": "E · exit",
   "Nalezeno {count}/{total}": "Found {count}/{total}",
   Jazyk: "Language",
@@ -350,9 +376,7 @@ export const messages = {
   "Blok {block} · {level}. podzemní podlaží": "Block {block} · basement level {level}",
   "Blok {block} · {level}. nadzemní podlaží": "Block {block} · above-ground level {level}",
   "Mezi bloky": "Between the halls",
-  "Zpátečka · ": "Reversing · ",
   "Za volantem · ": "Driving · ",
-  "Všechno je kousek pěšky": "Everything is a short walk away",
   "Obnovit spojení": "Reconnect",
   Akce: "Events",
   Mapa: "Map",
@@ -364,8 +388,8 @@ export const messages = {
   Nápověda: "Help",
   "Mapa © OpenStreetMap · ODbL. Prostorová předloha © IPR Praha · CC BY · 2023":
     "Map © OpenStreetMap · ODbL. Spatial reference © IPR Praha · CC BY · 2023",
-  "Levé kliknutí vybere cíl. Tažení levým nebo pravým tlačítkem otáčí kameru, kolečko přibližuje. Esc zavře nabídku nebo uvolní myš.":
-    "Left-click selects a target. Drag with either mouse button to rotate the camera; scroll to zoom. Esc closes a menu or releases the mouse.",
+  "Pěšky vybíráš cíl levým tlačítkem. V autě přepíná V kameru. V kabině levým kliknutím zapneš nebo vypneš rozhlížení, Esc uvolní kurzor.":
+    "On foot, left-click to select a target. In a car, V switches cameras. In the cockpit, left-click to toggle mouse look. Esc releases the cursor.",
   pohyb: "move",
   interakce: "interact",
   pohled: "view",
@@ -495,6 +519,7 @@ export const messages = {
   "Střední detail": "Medium detail",
   "Vyšší detail a rozlišení": "Higher detail and resolution",
   "Cíl snímkové frekvence": "Target frame rate",
+  "Vykreslování hry je omezené na {fps} FPS.": "Gameplay is capped at {fps} FPS.",
   "Cíl řídí automatickou kvalitu. Snímkování není omezené na 60 FPS; vyšší frekvence potřebuje odpovídající monitor a prohlížeč.":
     "The target controls automatic quality. Rendering is not capped at 60 FPS; higher rates need a suitable display and browser.",
   Aktuálně: "Current",
@@ -545,10 +570,14 @@ export const messages = {
     ". NPCs represent fictional passengers.",
   "Vrátit dopravu na skutečný čas": "Return traffic to real time",
   Ovládání: "Controls",
-  "W / S vpřed a vzad · A / D chůze doleva a doprava podle kamery, v autě zatáčení · tažení levým nebo pravým tlačítkem otáčí kameru · krátké levé kliknutí vybere postavu nebo značku · kolečko přiblíží pohled · Shift běh · mezerník skok / ruční brzda · E interakce · V pohled · R návrat · M mapa · J deník · G gesta (1–4) · Esc zavře nabídku nebo zruší výběr. V první osobě klikni do hry pro rozhlížení, Esc uvolní kurzor.":
-    "W / S forward and back · A / D move left and right relative to the camera, or steer the car · drag with either mouse button to rotate the camera · left-click selects a character or marker · scroll to zoom · Shift run · Space jump / handbrake · E interact · V view · R return · M map · J journal · G gestures (1–4) · Esc closes menus or clears the selection. In first person, click the game to look around; Esc releases the cursor.",
-  "V autě W přidává plyn, S nejdřív brzdí a po zastavení couvá. A/D zatáčí volantem nezávisle na pohledu myši. Mezerník brzdí zadní kola. E vystoupí až po zastavení na bezpečném místě. Tažením myši se rozhlédneš; při stání zůstane pohled natočený, za jízdy se po chvíli vrátí. V přepíná tři vzdálenosti vnější kamery auta.":
-    "In the car, W accelerates; S brakes first, then reverses after stopping. A/D steer independently of mouse view. Space brakes the rear wheels. E exits after stopping at a safe place. Drag to look around; the view stays put while parked and returns after a while when driving. V cycles through three exterior camera distances.",
+  "W / S pohyb · A / D doleva a doprava · Shift běh · mezerník skok · E interakce · R návrat · M mapa · J deník · G gesta (1–4) · Esc zavře nabídku nebo uvolní kurzor. Pěšky se díváš z první osoby. Kliknutím zachytíš myš, dalším kliknutím vybereš cíl uprostřed obrazu. Rozhlížet se dá i tažením pravým tlačítkem.":
+    "W / S move · A / D left and right · Shift run · Space jump · E interact · R return · M map · J journal · G gestures (1–4) · Esc closes a menu or releases the cursor. On foot you see through your own eyes. Click to capture the mouse and click again to select the target at the centre of the screen. You can also right-drag to look around.",
+  "V autě W přidává plyn, S brzdí a po zastavení couvá. A/D zatáčí, mezerník přibrzdí zadní kola pro smyk. Po zastavení vystoupíš klávesou E.":
+    "In a car, W accelerates and S brakes, then reverses once stopped. Steer with A/D and use Space to lock the rear wheels for a drift. Stop and press E to get out.",
+  "Klávesou V přepínáš kabinu a vnější pohled. V kabině klikni levým tlačítkem a rozhlížej se myší bez držení. Dalším kliknutím nebo Esc se podíváš dopředu a uvolníš kurzor. Vně auta měníš vzdálenost kolečkem.":
+    "Press V to switch between cockpit and chase view. In the cockpit, left-click once to look around without holding the button. Click again or press Esc to look ahead and release the cursor. In chase view, scroll to zoom.",
+  "Roadster má omezenou zásobu energie. Drž Shift pro tah a vzlet, W/S řídí tah vpřed a vzad, A/D zatáčí. Ve vyšší poloze uděláš výkrut klávesami Q/X. Mezerník přeruší tah pro přistání. Na zemi uvolni Shift pro dobití trysek.":
+    "The Roadster has limited energy. Hold Shift for thrust and takeoff. Use W/S for forward and reverse thrust and A/D to steer. Once high enough, press Q/X to roll. Space cuts thrust for landing. Release Shift on the ground to recharge the jets.",
   "F zapne nebo vypne svítilnu při chůzi.":
     "F turns the flashlight on or off while on foot.",
   "Mapový podklad © OpenStreetMap contributors, ODbL. Polohy korun podle ortofota: datový podklad © IPR Praha, 2024, CC BY 4.0. Měsíc: NASA SVS / LROC / Arizona State University. Model autobusu: Innerscene, CC0.":

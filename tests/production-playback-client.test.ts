@@ -98,3 +98,68 @@ test("an explicit visibility or generation reset excludes a probe from the previ
   assert.equal(summary.rttSamples, 0);
   assert.equal(summary.hitch100, 0);
 });
+
+test("pairs the longest unrounded interval with the preceding render, including across take", () => {
+  for (const takeFirst of [true, false]) {
+    const playback = new ProductionPlayback(buildId, () => true);
+    playback.frame(0, true);
+    playback.finishFrame(0, 5, 65, 66, 0, 9);
+    playback.frame(500.1, true);
+    playback.finishFrame(500.1, 502.9, 520.4, 524.25, 18, 20);
+    playTo(playback, 1_000.9, 15_000);
+    const finish = () => playback.finishFrame(15_000, 15_003, 15_015, 15_019, 22, 22);
+    if (!takeFirst) finish();
+    const first = playback.take(15_025);
+    if (takeFirst) finish();
+    assert.ok(first);
+    assert.equal(first.maxFrameMs, 500);
+    assert.deepEqual(first.maxFramePhases, {
+      beforeRenderMs: 2, renderMs: 18, afterRenderMs: 4, pipelineCacheMisses: 2,
+    });
+    assert.deepEqual(readPlaybackSummary(first), first);
+    playTo(playback, 15_100, 30_025);
+    const next = playback.take(30_025);
+    assert.equal(next?.maxFrameMs, 100);
+    assert.deepEqual(next?.maxFramePhases, {
+      beforeRenderMs: 3, renderMs: 12, afterRenderMs: 4, pipelineCacheMisses: 0,
+    });
+    assert.equal(first.maxFramePhases?.pipelineCacheMisses, 2, "previous report is detached");
+  }
+});
+
+test("a larger incomplete interval never reuses a stale or reset phase record", () => {
+  for (const reason of ["missing", "stale", "reset", "hidden", "duplicate", "reversed", "late"]) {
+    const playback = new ProductionPlayback(buildId, () => true);
+    playback.frame(0, true);
+    playback.finishFrame(0, 5, 12, 14);
+    playback.frame(120, true);
+    if (reason === "stale") playback.finishFrame(0, 5, 12, 14);
+    if (reason === "reversed") playback.finishFrame(120, 132, 125, 140);
+    if (reason === "late") playback.finishFrame(120, 130, 170, 700);
+    if (["reset", "hidden", "duplicate"].includes(reason)) {
+      playback.finishFrame(120, 125, 132, 134);
+      if (reason === "reset") playback.reset();
+      if (reason === "hidden") playback.frame(120, false);
+      playback.frame(120, true);
+    }
+    playTo(playback, 620, 15_120);
+    const summary = playback.take(15_120);
+    assert.equal(summary?.maxFrameMs, 500, reason);
+    assert.equal(summary?.maxFramePhases, undefined, reason);
+  }
+});
+
+test("unavailable or discontinuous pipeline counters stay unknown, short frames stay unreported", () => {
+  for (const [before, after] of [[], [10, 9], [-1, 0], [1, Infinity], [0, 0.1]]) {
+    const playback = new ProductionPlayback(buildId, () => true);
+    playback.frame(0, true);
+    playback.finishFrame(0, 1, 2, 3, before, after);
+    playTo(playback, 100, 15_000);
+    assert.equal(playback.take(15_000)?.maxFramePhases?.pipelineCacheMisses, null);
+    playback.finishFrame(15_000, 15_001, 15_020, 15_021);
+    playTo(playback, 15_099.9, 30_000);
+    const next = playback.take(30_000);
+    assert.equal(next?.maxFrameMs, 99);
+    assert.equal(next?.maxFramePhases, undefined);
+  }
+});

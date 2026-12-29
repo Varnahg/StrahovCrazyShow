@@ -12,6 +12,7 @@ import { chunkStaticMesh } from "./static-submesh-chunks";
 import { enableStaticOpaqueRanges } from "./static-opaque-ranges";
 import { registerDrapedGround } from "./draped-ground-order";
 import { compactGroundIndices } from "./ground-budget-geometry";
+import { appendStohPlinth } from "./stoh-plinth";
 import {
   createTerrainTiles,
   terrainMeshData,
@@ -76,6 +77,7 @@ export function buildTerrain(context: {
   const data = terrainMeshData(tiles);
   if (context.compactGround)
     data.indices = compactGroundIndices(data.positions, data.normals, data.indices, "terrain");
+  if (import.meta.env?.VITE_STOH_PLINTH === "1") appendStohPlinth(data, context.bounds);
   applyTerrainData(mesh, data);
   mesh.material = authoredSurface(
     context.scene,

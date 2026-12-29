@@ -4,6 +4,13 @@ export const PLAYBACK_MAX_FRAMES = 60_000;
 export const PLAYBACK_MAX_PROBES = 60;
 export const PLAYBACK_BUILD_PATTERN = /^sha256-[a-f0-9]{64}$/;
 
+export type PlaybackFramePhases = {
+  beforeRenderMs: number;
+  renderMs: number;
+  afterRenderMs: number;
+  pipelineCacheMisses: number | null;
+};
+
 export type PlaybackSummary = {
   v: 1;
   windowMs: number;
@@ -11,6 +18,7 @@ export type PlaybackSummary = {
   hitch100: number;
   hitch500: number;
   maxFrameMs: number;
+  maxFramePhases?: PlaybackFramePhases;
   rttSamples: number;
   maxRttMs: number;
   overlapSamples: number;
@@ -22,29 +30,50 @@ export type PlaybackSummary = {
 
 const fields: Record<keyof PlaybackSummary, true> = {
   v: true, windowMs: true, frames: true, hitch100: true, hitch500: true,
-  maxFrameMs: true, rttSamples: true, maxRttMs: true, overlapSamples: true,
+  maxFrameMs: true, maxFramePhases: true, rttSamples: true, maxRttMs: true, overlapSamples: true,
   incompleteCoverageSamples: true,
   timeouts: true, lastServerTick: true, buildId: true,
 };
-const fieldCount = Object.keys(fields).length;
+const phaseFields: Record<keyof PlaybackFramePhases, true> = {
+  beforeRenderMs: true, renderMs: true, afterRenderMs: true, pipelineCacheMisses: true,
+};
+const requiredFieldCount = Object.keys(fields).length - 1; // maxFramePhases is optional
+const phaseFieldCount = Object.keys(phaseFields).length;
+
+function hasFields(value: unknown, allowed: object, requiredCount: number): value is object {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  let count = 0;
+  for (const key in value) {
+    if (!Object.hasOwn(value, key) || !Object.hasOwn(allowed, key)) return false;
+    count++;
+  }
+  return count === requiredCount;
+}
 
 function isCount(value: unknown, min: number, max: number): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) &&
     value >= min && value <= max;
 }
 
+function readFramePhases(value: unknown, interval: number): PlaybackFramePhases | null {
+  if (interval < 100 || !hasFields(value, phaseFields, phaseFieldCount)) return null;
+  const { beforeRenderMs, renderMs, afterRenderMs, pipelineCacheMisses } =
+    value as Partial<Record<keyof PlaybackFramePhases, unknown>>;
+  if (
+    !isCount(beforeRenderMs, 0, interval) || !isCount(renderMs, 0, interval) ||
+    !isCount(afterRenderMs, 0, interval) || beforeRenderMs + renderMs + afterRenderMs > interval ||
+    (pipelineCacheMisses !== null && !isCount(pipelineCacheMisses, 0, Number.MAX_SAFE_INTEGER))
+  ) return null;
+  return { beforeRenderMs, renderMs, afterRenderMs, pipelineCacheMisses };
+}
+
 /** Strict projection of the optional client summary; never forward the probe itself. */
 export function readPlaybackSummary(value: unknown): PlaybackSummary | null {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
-  let count = 0;
-  for (const key in value) {
-    if (!Object.hasOwn(value, key) || !Object.hasOwn(fields, key)) return null;
-    count++;
-  }
-  if (count !== fieldCount) return null;
+  const hasPhases = value != null && Object.hasOwn(value, "maxFramePhases");
+  if (!hasFields(value, fields, requiredFieldCount + Number(hasPhases))) return null;
   const {
     v, windowMs, frames, hitch100, hitch500, maxFrameMs, rttSamples, maxRttMs,
-    overlapSamples, incompleteCoverageSamples, timeouts, lastServerTick, buildId,
+    overlapSamples, incompleteCoverageSamples, timeouts, lastServerTick, buildId, maxFramePhases,
   } = value as Partial<Record<keyof PlaybackSummary, unknown>>;
   if (
     v !== 1 ||
@@ -63,8 +92,14 @@ export function readPlaybackSummary(value: unknown): PlaybackSummary | null {
     (lastServerTick !== null && !isCount(lastServerTick, 0, Number.MAX_SAFE_INTEGER)) ||
     (buildId !== null && (typeof buildId !== "string" || !PLAYBACK_BUILD_PATTERN.test(buildId)))
   ) return null;
-  return {
+  const summary: PlaybackSummary = {
     v, windowMs, frames, hitch100, hitch500, maxFrameMs, rttSamples, maxRttMs,
     overlapSamples, incompleteCoverageSamples, timeouts, lastServerTick, buildId,
   };
+  if (hasPhases) {
+    const phases = readFramePhases(maxFramePhases, maxFrameMs);
+    if (!phases) return null;
+    summary.maxFramePhases = phases;
+  }
+  return summary;
 }

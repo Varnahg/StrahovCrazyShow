@@ -55,6 +55,9 @@ async function inspectPack({
   scene.useRightHandedSystem = true;
   scene.useDelayedTextureLoading = true;
   scene.texturesEnabled = false;
+  // WebGPU při invalidaci vazeb může sáhnout na výchozí materiál.
+  // Patří scéně a musí přežít poslední release balíku beze změny identity.
+  const sceneMaterial = webGPU ? scene.defaultMaterial : undefined;
   try {
     const lease = await acquireCarPack(scene, {
       assetSources: readAssetSources(),
@@ -169,7 +172,8 @@ async function inspectPack({
       lease.release();
       second.release();
       assert.equal(scene.meshes.length, 0);
-      assert.equal(scene.materials.length, 0);
+      assert.equal(scene.materials.length, sceneMaterial ? 1 : 0);
+      if (sceneMaterial) assert(scene.materials[0] === sceneMaterial, "Změnil se výchozí materiál scény");
       assert.equal(
         scene.textures.filter(
           (texture) => texture !== scene.environmentBRDFTexture,
@@ -181,6 +185,7 @@ async function inspectPack({
     scene.dispose();
     engine.dispose();
     PBRBaseMaterial.ForceGLSL = previousForceGLSL;
+    assert.equal(scene.materials.length, 0);
   }
 }
 

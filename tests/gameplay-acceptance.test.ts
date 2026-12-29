@@ -41,6 +41,110 @@ function assess(input: RecordRow[], policy: object = {}) {
   collector.addBatch(batch(input)); return collector.assessment({ completeSession: true });
 }
 
+type Motion = { fromMs: number; toMs: number; previous: unknown; current: unknown; movementMs: number; distance: number };
+function motionRecords(seconds: number) {
+  const input = records({ seconds });
+  for (const { kind, data } of input) if (kind === "frame-window") {
+    // Přesně 1 s bez zaokrouhlování součtu 60 zlomkových intervalů.
+    data.frameMs = Array(80).fill(12.5);
+    data.summary.frames = data.frameMs.length;
+    data.context.vehicle = true;
+  }
+  return input;
+}
+
+function collectMotion(input: RecordRow[]) {
+  const segments: Motion[] = [];
+  const collector = new GameplayAcceptanceCollector({ sourceHash: hash, onMotion: (segment: Motion) => segments.push(segment) });
+  collector.addBatch(batch(input));
+  return { segments, result: collector.assessment({ completeSession: true }) };
+}
+
+test("couvání v autě má stejnou dráhu a dobu jako jízda vpřed, callback dostává přesné vzorky", () => {
+  const input = motionRecords(4);
+  const windows = input.filter(row => row.kind === "frame-window").map(row => row.data);
+  for (const [i, window] of windows.entries()) {
+    window.contextAtMs = [1100, 2300, 3100, 4100][i];
+  }
+  const forward = assess(input);
+  for (const { context } of windows) {
+    context.speed *= -1;
+    context.position.x *= -1;
+  }
+  const { segments, result } = collectMotion(input);
+  assert.deepEqual(result.coverage, forward.coverage);
+  assert.equal(result.coverage.travelMetres, 12);
+  assert.equal(result.coverage.movementSeconds, 2.8);
+  assert.deepEqual(segments.map(s => [s.fromMs, s.toMs, s.movementMs, s.distance]),
+    [[1100, 2300, 1000, 4], [2300, 3100, 800, 4], [3100, 4100, 1000, 4]]);
+  for (const [i, segment] of segments.entries()) {
+    assert.equal(segment.previous, windows[i].context);
+    assert.equal(segment.current, windows[i + 1].context);
+  }
+});
+
+test("pozdní uzavření okna přiřadí i několik korekcí právě mezi příslušné vzorky polohy", () => {
+  const input = motionRecords(6);
+  for (const row of input) if (row.kind === "frame-window") row.data.contextAtMs = row.data.fromMs + 100;
+  const correction = (atMs: number, correctionMetres: number, resync = false) => input.push({
+    seq: 0, atMs, kind: "network-correction", data: { resync, correctionMetres, correctionAvailable: true },
+  });
+  // Okno s polohou z 2100 ms dorazí až v 3001 ms, po první korekci.
+  correction(2250, 0.35);
+  correction(3800, 0.01, true);
+  correction(5100, 0.4);
+  correction(5400, 0.1);
+  input.sort((a, b) => a.atMs - b.atMs).forEach((row, seq) => { row.seq = seq; });
+  const { segments, result } = collectMotion(input);
+  assert.deepEqual(segments.map(s => [s.fromMs, s.toMs]), [[1100, 2100], [5100, 6100]]);
+  assert.equal(result.coverage.travelMetres, 8);
+  assert.equal(result.coverage.movementSeconds, 2);
+  assert.equal(result.network.resyncs, 1);
+  assert.equal(result.network.detailedCorrectionEvents, 4);
+});
+
+test("při couvání dál platí bariéry připojení, epochy, korekce, geometrie i návaznosti", () => {
+  const cases: Record<string, (a: RecordRow["data"], b: RecordRow["data"]) => void> = {
+    epoch: (_, b) => { b.context.network.timeline.inputEpoch++; },
+    resync: (_, b) => { b.context.network.resyncs++; },
+    disconnected: (_, b) => { b.context.connection = "disconnected"; },
+    invalidContext: a => { delete a.context.rendering; },
+    missingAuthorityAge: a => { delete a.context.network.authorityAgeMs; },
+    hidden: (_, b) => { b.visibility = "hidden"; },
+    gap: (_, b) => { b.fromMs += 5; },
+    overlap: (_, b) => { b.fromMs -= 5; },
+    repeatedSample: (a, b) => { b.contextAtMs = a.contextAtMs; },
+    slow: (_, b) => { b.context.speed = -0.24; },
+    stationary: (_, b) => { b.context.position.x = 0; },
+    teleport: (_, b) => { b.context.position.x = -12; },
+    onFoot: (_, b) => { b.context.vehicle = false; },
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    const input = motionRecords(2);
+    for (const row of input) if (row.kind === "frame-window") {
+      row.data.context.speed = -4;
+      row.data.context.position.x *= -1;
+    }
+    change(input[3].data, input[4].data);
+    const { segments, result } = collectMotion(input);
+    assert.equal(segments.length, 0, name);
+    assert.equal(result.coverage.travelMetres, 0, name);
+    assert.equal(result.coverage.movementSeconds, 0, name);
+  }
+  const uncertain = records({ seconds: 2 });
+  uncertain.splice(4, 0, { seq: 4, atMs: 2050, kind: "network-correction", data: { resync: true, correctionAvailable: false } });
+  uncertain.forEach((row, seq) => { row.seq = seq; });
+  const { segments, result } = collectMotion(uncertain);
+  assert.equal(segments.length, 0);
+  assert.ok(result.reasons.some((r: any) => r.code === "invalid-correction"));
+
+  const regressed = motionRecords(3);
+  regressed[4].data.contextAtMs = 1800;
+  const reversedClock = collectMotion(regressed);
+  assert.equal(reversedClock.segments.length, 0);
+  assert.ok(reversedClock.result.reasons.some((r: any) => r.code === "invalid-context"));
+});
+
 test("krátký frame sample má vlastní scope a explicitní tolerance", () => {
   const good = assessFrameSample(Array(600).fill(1000 / 60));
   assert.equal(good.status, "passed"); assert.equal(good.scope, "frame-sample");

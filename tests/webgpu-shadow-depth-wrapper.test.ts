@@ -342,11 +342,11 @@ for (const kind of ["pbr", "standard", "custom"] as const)
       }
     });
 
-// Generated once from unmodified pinned 9.30 with these exact source fixtures.
+// Generated from the unmodified pinned 9.40 ShadowDepthWrapper with these exact source fixtures.
 // The patch must preserve both GLSL injection and explicit custom remapping.
 const glslDigests: Record<Kind, string> = {
-  pbr: "8753dc86e3530a198e2d361ea94228738762afc5f231c58c2636ad451949b077",
-  standard: "0adb4ac1602b7ebfad02c3f0e599d0e9d5c329a2cd0f84438b4155bbcf3b68d2",
+  pbr: "b355ccc4382fbc4e35b9f663679fa97bb8472824a431d57b60c19a9c0c0a35ed",
+  standard: "e5bc790967f6d16241158a437e8a697818a27bcc1c670bcac0e431f8074fe50d",
   custom: "5338b89b7289f959bee2728e0424e7323c053644b92fe46e55825cc278061fe1",
 };
 for (const kind of ["pbr", "standard", "custom"] as const)
@@ -376,7 +376,7 @@ for (const kind of ["pbr", "standard", "custom"] as const)
         // The only permitted change in the pinned source is the addition of
         // instance-local tree wind. Verify both the new output and the original
         // wrapper digest with exactly the pre-instance wind block restored.
-        assert.equal(digest,"035ecf292e2903819f1329e9ec36039558159aaa7dcd45f7c20915425fd2153e");
+        assert.equal(digest,"3c44190b366c2c4ebb9de3b829615a948bf5dae9c46ee33425ae5ffc4547e7cd");
         const start=source.vertexSource.indexOf("      #if defined(INSTANCES) && !defined(THIN_INSTANCES)\n      vec2 treeRoot=");
         const end=source.vertexSource.indexOf("      positionUpdated.xz+=treeOffset*treeWeight;",start);
         assert.ok(start>=0 && end>start);
@@ -408,7 +408,7 @@ for (const language of [ShaderLanguage.GLSL, ShaderLanguage.WGSL])
     }
   });
 
-test("native wrapper retains per-generator cache and releases invalidated effects once", () => {
+test("native wrapper retains per-pass cache and releases each acquired reference once", () => {
   const f = fixture("custom", ShaderLanguage.WGSL, remaps);
   try {
     const generator = {} as ShadowGenerator;
@@ -420,7 +420,7 @@ test("native wrapper retains per-generator cache and releases invalidated effect
       first.effect,
     );
     f.notify({ ...f.original } as Effect);
-    assert.equal(first.disposals, 1);
+    assert.equal(first.disposals, 2, "one release for each of the two draw passes");
     const second = f.generate(["#define SM_FLOAT 1"], generator);
     assert.equal(f.captures.length, 2);
     f.mesh.dispose();
@@ -428,7 +428,7 @@ test("native wrapper retains per-generator cache and releases invalidated effect
     f.wrapper.dispose();
     f.notify({ ...f.original } as Effect);
     assert.equal(f.captures.length, 2);
-    assert.equal(first.disposals, 1);
+    assert.equal(first.disposals, 2, "one release for each of the two draw passes");
     assert.equal(second.disposals, 1);
   } finally {
     f.dispose();

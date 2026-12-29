@@ -1,8 +1,11 @@
 import { AuthoredLightPreparation } from "./authored-light-preparation";
+import type { RaceSession } from "./race/session";
+import { racePortal } from "./race/portal";
 import "./render-shaders";
 import { sessionDiagnostics } from "./session-diagnostics";
 import { authorityDeliveryTiming, type ReceivedAuthority } from "./authority-buffer";
 import { GameplayHitchTiming } from "./gameplay-hitch-timing";
+import { GAMEPLAY_MAX_FPS, limitGameplay } from "./frame-rate-limit";
 import type { ProductionPlayback } from "./production-playback";
 import { DriveRenderProfile } from "./drive-render-profile";
 import { SceneFrameMetrics } from "./scene-frame-metrics";
@@ -19,7 +22,7 @@ import {
   snapshotTimelineDiagnostics,
   type AcceptedAuthorityDiagnostics,
 } from "./game-diagnostics";
-import { NetworkTimeline, type TimelinePresentation } from "./network-timeline";
+import { MAX_AUTHORITY_AGE_MS, NetworkTimeline, type TimelinePresentation } from "./network-timeline";
 import { INPUT_SEND_INTERVAL_MS } from "./network-input-buffer";
 import type { TimelineInput } from "../shared/input-timeline";
 import { SceneTextureDiagnostics } from "./texture-diagnostics";
@@ -96,17 +99,23 @@ import {
   type PresentationRateMeasurement,
 } from "./presentation-rate";
 import { CinematicAtmosphere } from "./cinematic";
-import { clampOrbitPitch, nextCameraPitch } from "./camera-look";
+import { clampOrbitPitch, FirstPersonLook, nextCameraPitch, YAW_RADIANS_PER_UNIT } from "./camera-look";
+import { MouseLookLock } from "./cockpit-look";
 import { SurfacePack } from "./surface-pack";
 import { B6_LAYOUT } from "../shared/b6-interior";
 import { groundHeight, PARKING_SLOTS } from "../shared/terrain";
 import type { B6RealityController } from "./b6-reality";
 import type { CadBuildingsController, CadExteriorLods } from "./cad-buildings";
-import { CAD_BUILDINGS, CAD_DOOR_DEFINITIONS, CAD_DOOR_DEFINITION_HASH, hasCadBuilding, cadLevelHeight } from "../shared/cad-buildings";
+import { ALL_CAD_BUILDINGS, CAD_DOOR_DEFINITIONS, CAD_DOOR_DEFINITION_HASH, hasCadBuilding, cadLevelHeight, cadDoorCandidatesAt } from "../shared/cad-buildings";
 import { CadDoorStateStore, cadDoorPose, CAD_DOOR_INTERACTION_RANGE, type CadDoorSnapshot, type CadDoorState } from "../shared/cad-doors";
 import type { CadDoorTimeline } from "../shared/cad-door-timeline";
+import { changedDoorStates } from "./door-snapshot";
 import { applyArtLighting } from "./art-lighting";
+import { fixedLightTrial, lightLayoutSnapshot } from "./light-layout";
 import { VehicleLighting } from "./vehicle-lighting";
+import { DriverCockpit } from "./vehicle-cockpit";
+import { GameAudio } from "./audio";
+import { driverIndicators, sameJetState } from "./game-signals";
 import { CarFleet } from "./car-fleet";
 import { PlayerFlashlight } from "./flashlight";
 import { localizeText, t } from "./i18n";
@@ -118,6 +127,7 @@ import { getRendererInfo } from "./gpu-diagnostics";
 import { RenderHealth, type RenderHealthSnapshot } from "./render-health";
 import { waitForRenderStartup } from "./render-startup";
 import { WebGpuCompilationProfile } from "./webgpu-compilation-profile";
+import { installPipelineOwners } from "./pipeline-owner";
 import { Scene } from "@babylonjs/core/scene";
 import { Color3, Color4 } from "@babylonjs/core/Maths/math.color";
 import { Vector3, Matrix, Quaternion } from "@babylonjs/core/Maths/math.vector";
@@ -126,7 +136,6 @@ import {
   movementFromKeys,
   vehicleChaseYaw,
   vehicleCameraCanFollow,
-  nextVehicleCameraDistance,
 } from "../shared/controls";
 import { UniversalCamera } from "@babylonjs/core/Cameras/universalCamera";
 import { HemisphericLight } from "@babylonjs/core/Lights/hemisphericLight";
@@ -213,6 +222,7 @@ function vehiclePredictionMatches(
     a.id === b.id &&
     !!a.driverId === !!b.driverId &&
     a.parked === b.parked &&
+    sameJetState(a, b) &&
     a.sleeping === b.sleeping &&
     vectorNear(a.position, b.position, 0.003) &&
     quaternionNear(a.rotation, b.rotation) &&
@@ -229,6 +239,11 @@ function vehiclePredictionMatches(
     a.wheelContact.every((value, i) => value === b.wheelContact[i])
   );
 }
+
+type LightingReadiness = {
+  isReady(): boolean;
+  canWaitForPipeline?(): boolean;
+};
 
 type GraphicsConfiguration = {
   preferences: RenderPreferences;
@@ -248,6 +263,13 @@ export type GameStats = {
   speed: number;
   yaw: number;
   vehicle: boolean;
+  vehicleName?: string;
+  flightAvailable?: boolean;
+  driverView?: boolean;
+  driveSuspended?: boolean;
+  flying?: boolean;
+  jetCharge?: number;
+  jetThrust?: number;
   flashlight: boolean;
   zone: string;
   hint: string;
@@ -347,6 +369,28 @@ type Avatar = AvatarRig & {
 };
 
 export class Game {
+  race?: RaceSession;
+  attachRace(session: RaceSession) {
+    if (!this.network || this.race) return;
+    this.race = session;
+    racePortal(this.scene);
+  }
+  switchRace(active: boolean) {
+    // A respawn requested after join but before its acknowledgement was
+    // deliberately ignored by the server, so no respawn reply can follow.
+    if (active && this.respawnPending) {
+      this.respawnPending = false;
+      delete this.canvas.dataset.recoveryStage;
+    }
+    this.setUiModal(active);
+    this.selectTarget(null);
+    this.suspendDrivePresentation();
+    this.audio?.setSuspended(true);
+    this.hitchTiming?.visibilityChanged();
+    this.productionPlayback?.reset();
+    this.lastNetworkFrameEndMs = undefined;
+    if (active && document.pointerLockElement === this.canvas) document.exitPointerLock();
+  }
   engine: AbstractEngine;
   scene: Scene;
   camera: UniversalCamera;
@@ -355,7 +399,7 @@ export class Game {
   instrumentation: SceneInstrumentation;
   engineInstrumentation: EngineInstrumentation;
   gpu: GpuDiagnostics;
-  adaptive = new AdaptiveQualityController();
+  adaptive = new AdaptiveQualityController({ maxRenderFps: GAMEPLAY_MAX_FPS });
   graphicsApplying = false;
   onGraphicsState?: (state: GraphicsApplicationState) => void;
   private graphicsState: GraphicsApplicationState = { applying: false, phase: null, error: null, restartRequired: false };
@@ -384,6 +428,7 @@ export class Game {
   cadBuildings?: CadBuildingsController;
   cameraArm = 8;
   private readonly localAvatarPresentation = new LocalAvatarPresentation();
+  private readonly audio?: GameAudio;
   sim!: Simulation;
   actor!: Actor;
   localId = "guest";
@@ -416,11 +461,7 @@ export class Game {
   };
   setUiModal(blocked: boolean) {
     this.uiModal = blocked;
-    if (blocked) {
-      this.blur();
-      if (document.pointerLockElement === this.canvas)
-        document.exitPointerLock();
-    }
+    if (blocked) this.blur();
   }
   selectTarget(selection: WorldSelection | null) {
     this.selectedTarget = selection;
@@ -466,17 +507,45 @@ export class Game {
   network = false;
   terrainReview: TerrainReviewPreset | null = null;
   ready = false;
-  firstPerson = false;
   get footFirstPerson() {
-    return this.firstPerson && !this.actor?.vehicle;
+    return !this.actor?.vehicle;
+  }
+  private cockpit?: DriverCockpit;
+  private driverView = false;
+  private driveSuspended = false;
+  private glanceYaw = 0;
+  private glancePitch = 0;
+  private mouseLook?: MouseLookLock;
+
+  toggleCarView() {
+    if (!this.actor.vehicle || this.uiModal || this.terrainReview || this.respawnPending) return;
+    this.alignVehicleCamera(!this.driverView);
   }
   lastCameraInput = 0;
+  private eyeLook?: FirstPersonLook;
   vehicleCameraSnap = false;
-  alignVehicleCamera() {
-    if (document.pointerLockElement === this.canvas) document.exitPointerLock();
-    this.yaw = this.actor.yaw;
-    this.vehicleCameraSnap = true;
-    this.lastCameraInput = -Infinity;
+  alignVehicleCamera(driverView = false) {
+    if (this.pointerPress || this.orbiting) this.cancelDrag();
+    if (this.mouseLook) this.mouseLook.release();
+    else if (this.canvas && globalThis.document?.pointerLockElement === this.canvas) document.exitPointerLock();
+    this.driverView = this.actor.vehicle && driverView;
+    this.glanceYaw = this.glancePitch = 0;
+    this.eyeLook?.reset();
+    if (this.actor.vehicle) {
+      this.yaw = this.actor.yaw;
+      this.pitch = 0.28;
+      this.cameraArm = this.distance;
+      this.lastCameraInput = -Infinity;
+    } else {
+      // The displayed heading includes chassis interpolation, the driver's
+      // glance or the collision-limited chase arm. Retain the previous yaw
+      // if no vehicle view was shown or its direction is nearly vertical.
+      const forward = !this.vehicleCameraSnap && this.camera?.getForwardRay().direction;
+      if (forward && Math.hypot(forward.x, forward.z) > 0.1)
+        this.yaw = Math.atan2(forward.x, forward.z);
+      this.pitch = Math.tan(0.065); // upright, same slight downward gaze as the driver
+    }
+    this.vehicleCameraSnap = this.actor.vehicle;
   }
   quality: RenderQuality = "medium";
   keys = new Set<string>();
@@ -674,7 +743,10 @@ export class Game {
     );
     if (path && bus) {
       const [x, z] = path.points[Math.min(1, path.points.length - 1)];
-      this.actor.setVehicle(false);
+      if (this.actor.vehicle) {
+        this.actor.setVehicle(false);
+        this.alignVehicleCamera();
+      }
       const y = groundHeight(x, z) + 1;
       this.actor.setPosition({ x, y, z });
       this.yaw = Math.atan2(bus.position.x - x, bus.position.z - z);
@@ -692,7 +764,9 @@ export class Game {
   ) {
     this.profile = profile;
     this.engine = preparedEngine;
-    if (preferences) this.adaptive = new AdaptiveQualityController({ preferences: parseRenderPreferences(preferences) });
+    if (preferences) this.adaptive = new AdaptiveQualityController({
+      preferences: parseRenderPreferences(preferences), maxRenderFps: GAMEPLAY_MAX_FPS,
+    });
     this.canvas.dataset.renderErrorCount = "0";
     this.renderHealth = new RenderHealth(this.engine, "game", (fault, health) => {
       if (this.disposed) return;
@@ -913,16 +987,18 @@ export class Game {
     window.addEventListener("blur", this.blur);
     document.addEventListener("mousemove", this.mouse);
     document.addEventListener("visibilitychange", this.visibility);
-    document.addEventListener("pointerlockchange", this.pointerChanged);
     document.addEventListener("focusin", this.focusChanged);
+    canvas.addEventListener("mousedown", this.cockpitMouseDown);
     canvas.addEventListener("pointerdown", this.pointerDown);
     canvas.addEventListener("pointermove", this.pointerMove);
     canvas.addEventListener("pointerup", this.pointerUp);
     canvas.addEventListener("pointercancel", this.pointerCancel);
+    canvas.addEventListener("lostpointercapture", this.pointerCancel);
     canvas.addEventListener("contextmenu", this.contextMenu);
     document.addEventListener("mouseup", this.mouseUp);
     canvas.addEventListener("wheel", this.wheel, { passive: false });
     window.addEventListener("resize", this.resize);
+    if (typeof window.AudioContext === "function") this.audio = new GameAudio();
   }
   private handleRendererFailure(message: string) {
     if (this.disposed || this.rendererFailed) return;
@@ -945,6 +1021,7 @@ export class Game {
     attempt("light-preparation", () => this.cancelLightPreparation?.());
     attempt("graphics-application", () => this.graphicsTransition?.dispose());
     attempt("hitch-timing", () => this.hitchTiming?.dispose());
+    attempt("audio", () => this.audio?.dispose());
     attempt("render-loop", () => this.engine.stopRenderLoop());
     attempt("production-mesh-trace", () => this.productionMeshTrace?.dispose());
     attempt("mesh-draw-measurement", () => this.meshDrawProfile?.dispose());
@@ -991,7 +1068,7 @@ export class Game {
   ) {
     this.assertStartupActive();
     const controller = await this.renderHealth.guard(this.trackStartupAsset(
-      load(this.scene, CAD_BUILDINGS, {
+      load(this.scene, ALL_CAD_BUILDINGS, {
         signal: this.startupAbort.signal,
         partitionB6Interior: true,
         compactCad: true,
@@ -1019,7 +1096,6 @@ export class Game {
     const pose = terrainReviewPose(this.terrainReview, (x, z) => this.sim.surfaceHeight(x, z));
     this.actor = this.sim.add("local", pose.position);
     this.actor.yaw = this.yaw = pose.yaw;
-    this.firstPerson = true;
     this.pitch = pose.pitch;
     this.keys.clear();
     this.previousPosition.copyFromFloats(pose.position.x, pose.position.y, pose.position.z);
@@ -1063,6 +1139,7 @@ export class Game {
     this.canvas.dataset.scanStage = "reference-only";
     this.canvas.dataset.bootStage = "static-collisions";
     this.sim = new Simulation();
+    this.sim.roadTraffic.setRemote(this.network);
     this.canvas.dataset.physicsStage = "ready";
     this.canvas.dataset.bootStage = "avatar-and-props";
     this.compilationProfile.setStage("assets");
@@ -1114,7 +1191,7 @@ export class Game {
       ]));
       this.assertStartupActive();
       this.transit = new TransitRenderer(
-        this.scene, (x, z) => this.sim.surfaceHeight(x, z), true,
+        this.scene, (x, z) => this.sim.surfaceHeight(x, z), true, this.sim.roadTraffic,
       );
       const treePilot = resolveTreePilot(window.location, this.network);
       const [interior, vegetation, car] = await this.renderHealth.guard(Promise.allSettled([
@@ -1140,8 +1217,8 @@ export class Game {
           visualFeatures: this.getEffectiveVisualSettings().features,
         })),
         this.trackStartupAsset(loadCar(this.scene, {
-          parkingLod: "budget",
-          playerLod: "far",
+          fleet: true,
+          sourceParking: !this.sim.photogrammetry,
         }).then(
           (value) => {
             if (!this.disposed && !this.rendererFailed) this.canvas.dataset.carStage = "ready";
@@ -1255,7 +1332,11 @@ export class Game {
           timing: this.frameLifecycleProfile.snapshot(),
         });
       const preparation = {
-        ...(await this.renderHealth.guard(this.prepareLighting(preloadRender, { isReady: preparationReady }))),
+        ...(await this.renderHealth.guard(this.prepareLighting(preloadRender, {
+          isReady: preparationReady,
+          canWaitForPipeline: () => renderedShaderCompletions === this.compilationProfile.shaderPreparationCompletions &&
+            shaderPreparation!.isReady() && pipelinePreparation!.canWaitForPipeline(),
+        }))),
         shaderScheduling: shaderPreparation.snapshot(),
         ...(this.lightingReadiness ? {
           readiness: this.lightingReadiness,
@@ -1328,7 +1409,10 @@ export class Game {
     this.compilationProfile.setStage("ready");
     this.ready = true;
     this.applyDoorSnapshot(this.network ? this.doorTimeline?.currentSnapshot() ?? null : this.guestDoors.snapshot());
+    const pipelineOwners = sessionDiagnostics.isRecording && fixedLightTrial && this.engine.isWebGPU &&
+      typeof location !== "undefined" ? installPipelineOwners(this.engine, this.scene, this.compilationProfile, location) : undefined;
     sessionDiagnostics.event("scene-instances", {
+      ...(pipelineOwners ? { pipelineOwners: true } : {}),
       trees: this.vegetation?.stats.treeInstances,
       prototypes: this.vegetation?.stats.uniqueTreeModels,
       blocks: this.worldControllers?.architecture?.metrics.dormitoryInstances ?? null,
@@ -1338,8 +1422,10 @@ export class Game {
     this.installSkyDiagnostics();
     if (sessionDiagnostics.isRecording) {
       this.hitchTiming = new GameplayHitchTiming(this.engine, this.renderHealth.rendererId,
-        data => sessionDiagnostics.event("hitch-engine", data), () => sessionDiagnostics.isRecording);
+        data => sessionDiagnostics.event("hitch-engine", data), () => sessionDiagnostics.isRecording,
+        undefined, this.engine.isWebGPU ? this.compilationProfile : undefined, fixedLightTrial, pipelineOwners);
     }
+    limitGameplay(this.engine);
     this.engine.runRenderLoop(() => this.frame());
   }
   /** Visible controls for reproducible render isolation in a separate local QA
@@ -1641,8 +1727,36 @@ export class Game {
         ),
       );
   }
+  /** Full route samples arrive from the current room only. During startup
+   * the next sample replaces any that arrived before the physics world. */
+  receiveTraffic(data: unknown): boolean {
+    if (!this.network || this.disposed || !this.sim) return false;
+    return this.sim.roadTraffic.receive(data);
+  }
+  private setDriveSuspended(value: boolean) {
+    // The final graphics submission renders a zero-time frame. Only a
+    // subsequent live presentation can restore sound and thrust.
+    value = this.graphicsApplying || value;
+    if (this.driveSuspended === value) return;
+    this.driveSuspended = value;
+    this.carFleet?.setSuspended(value);
+    this.audio?.setSuspended(value);
+  }
+  /** A closed link cannot leave a playing motor or a jet plume frozen at full
+   * thrust. Only a fresh authority can resume presentation after a drop. */
+  suspendDrivePresentation() {
+    if (!this.network || this.disposed) return;
+    this.lastAuthorityAtMs = null;
+    this.blur();
+    this.sim?.roadTraffic?.setRemote(true);
+    this.setDriveSuspended(true);
+  }
   resetRoomCars() {
-    if (this.actor?.vehicle) this.actor.setVehicle(false);
+    this.sim?.roadTraffic?.setRemote(this.network);
+    if (this.actor?.vehicle) {
+      this.actor.setVehicle(false);
+      this.alignVehicleCamera();
+    }
     this.carFleet?.clear(this.sim);
     this.primaryOccupant=null;
     this.carSnapshots.length=0;
@@ -1809,6 +1923,7 @@ export class Game {
     }
     const pendingInputs = this.prediction.inputs.length;
     const localSequence = this.seq;
+    if (modeChanged || packet.resync || acceptance.rebase) this.eyeLook?.reset();
     if (packet.resync || acceptance.rebase) {
       if (explicitRespawn) this.clearPendingMovement();
       else this.resetPredictionHistory(true);
@@ -1831,8 +1946,6 @@ export class Game {
       }
       else this.carFleet.receive([state],packet.time,this.sim);
     }
-    if (modeChanged && packet.state.vehicle && !packet.resync)
-      this.alignVehicleCamera();
     if (!packet.resync) {
       for (const { input, time } of replay) {
         const tick = packet.inputTickBase + input.seq;
@@ -1894,9 +2007,18 @@ export class Game {
     // the old phase; the current-pose fallback is exact for this collapsed pair.
     this.networkPresentation = undefined;
     if (explicitRespawn) this.snapRecoveryPresentation();
+    // An unsolicited hard recovery preserves a manual exterior camera.
+    else if (modeChanged && (!packet.respawn || this.driverView || this.actor.vehicle))
+      this.alignVehicleCamera();
     return true;
   }
   private capturePreviousCarPose() {
+    // On foot Actor.car points at the primary car. Neither interpolation
+    // path consumes this endpoint unless this actor is driving.
+    if (!this.actor.vehicle) {
+      this.previousCarPose = undefined;
+      return;
+    }
     const carPose = (this.actor.car ?? this.sim.car).getVisualPose();
     this.previousCarPose = {
       position: new Vector3(
@@ -1923,12 +2045,19 @@ export class Game {
     this.jumpWasDown = false;
     this.resetPredictionHistory(true);
   }
-  private snapRecoveryPresentation() {
+  private snapLocalPosition() {
     const position = this.actor.position;
     this.visualOffset.setAll(0);
     this.previousPosition.copyFromFloats(position.x, position.y, position.z);
+    this.previousCarPose = undefined;
+  }
+  private snapRecoveryPresentation() {
+    this.eyeLook?.reset();
+    this.snapLocalPosition();
     this.cameraArm = this.distance;
     this.yaw = this.actor.yaw;
+    this.pitch = 0.28;
+    this.driverView = false;
     this.vehicleCameraSnap = true;
     this.avatars.get(this.localId)?.animation.reset();
     this.canvas.dataset.recoveryStage = "restored";
@@ -1936,7 +2065,7 @@ export class Game {
   /** One path for R and the GUI. Ordered transport sees old inputs before the
    * request; no fresh input is predicted or queued until the forced reply. */
   requestRespawn() {
-    if (this.terrainReview) return false;
+    if (this.terrainReview || this.race?.isActive()) return false;
     sessionDiagnostics.event("action", { action: "respawn" });
     if (!this.ready || this.respawnPending) return false;
     this.clearPendingMovement();
@@ -2000,11 +2129,25 @@ export class Game {
   private applyDoorSnapshot(snapshot: CadDoorSnapshot | null) {
     if (!snapshot || !this.sim || !this.cadBuildings) return;
     if (this.doorSnapshot?.worldEpoch === snapshot.worldEpoch && this.doorSnapshot.revision === snapshot.revision) return;
-    this.sim.doorPhysics.applyStates(snapshot.states);
-    this.cadBuildings.setDoorStates(snapshot.states);
+    const changes = this.network && this.doorTimeline && this.doorSnapshot
+      ? changedDoorStates(this.doorSnapshot, snapshot, this.doorStates) : null;
+    const states = changes ?? snapshot.states;
+    try {
+      if (changes) {
+        for (const state of changes) this.sim.doorPhysics.apply(state.id, state.open);
+      } else {
+        this.sim.doorPhysics.applyStates(states);
+      }
+      this.cadBuildings.setDoorStates(states);
+    } catch (error) {
+      // Do not reuse the previous revision after an interrupted application.
+      this.doorSnapshot = null;
+      this.doorStates.clear();
+      throw error;
+    }
     this.doorSnapshot = snapshot;
-    this.doorStates.clear();
-    for (const state of snapshot.states) this.doorStates.set(state.id, state);
+    if (!changes) this.doorStates.clear();
+    for (const state of states) this.doorStates.set(state.id, state);
   }
   private restoreDoorTick(tick: number) {
     const revision = this.doorTimeline?.revisionAt(tick);
@@ -2026,7 +2169,7 @@ export class Game {
     if (!this.ready || this.actor.vehicle || (this.network && (!this.doorTimeline?.initialized || this.doorTimeline.needsResync))) return null;
     const position = this.actor.position, eye = { ...position, y: position.y + .6 };
     let nearest: { id: string; state: CadDoorState } | null = null, range = CAD_DOOR_INTERACTION_RANGE;
-    for (const door of CAD_DOOR_DEFINITIONS) {
+    for (const door of cadDoorCandidatesAt(position)) {
       const state = this.doorStates.get(door.id);
       if (!state) continue;
       const handle = cadDoorPose(door, state.open).handle;
@@ -2140,6 +2283,7 @@ export class Game {
           state = { ...state, restartRequired: true, error: state.error ?? "Renderer vyžaduje nové spuštění." };
         if (this.graphicsApplying !== state.applying) this.productionPlayback?.reset();
         this.graphicsApplying = state.applying;
+        if (state.applying) this.setDriveSuspended(true);
         this.graphicsState = state;
         this.onGraphicsState?.(state);
         sessionDiagnostics.event("visual-settings-transition", { ...state, revision: this.graphicsSettingsRevision,
@@ -2165,6 +2309,11 @@ export class Game {
     let shaders: WebGpuShaderPreparation | undefined;
     let materials: StartupMaterialReadiness | undefined;
     let renderedCompletions = this.compilationProfile.shaderPreparationCompletions;
+    // Keep the original route as the control until a live transition has
+    // verified both the pause distribution and the end-to-end deadline.
+    const paced = this.engine.isWebGPU && this.localPreparationDiagnostics &&
+      new URLSearchParams(window.location.search).getAll("qualitySteps").join(",") === "1";
+    let waits = 0;
     const retryTargets = () => { for (const renderer of this.scene.objectRenderers) renderer.resetRefreshCounter(); };
     const draw = () => {
       signal.throwIfAborted();
@@ -2200,14 +2349,30 @@ export class Game {
     };
     this.graphicsPreparationPreferences = config.preferences;
     try {
-      pipelines = new WebGpuPipelinePreparation(this.engine, { signal, diagnostics: this.localPreparationDiagnostics, retryIncompleteFrame: retryTargets });
+      // Only a live settings change shares the loop with simulation and input.
+      // Limit outstanding work before constructing another native descriptor.
+      // The next covered draw revisits misses using the current scene state.
+      pipelines = new WebGpuPipelinePreparation(this.engine, {
+        signal, diagnostics: this.localPreparationDiagnostics, retryIncompleteFrame: retryTargets,
+        maxEntries: paced ? 2 : undefined,
+      });
       shaders = new WebGpuShaderPreparation(this.engine, { signal, enabled: false,
         onError: error => { if (!signal.aborted && !this.disposed) this.renderHealth.report("shader", error); } });
       materials = new StartupMaterialReadiness(this.scene, { signal });
       this.engine.runRenderLoop(render);
       await apply(config.effective);
       this.engine.stopRenderLoop(render);
-      const readiness = { isReady: () => shaders!.isReady() && pipelines!.isReady() };
+      const readiness = {
+        isReady: () => shaders!.isReady() && pipelines!.isReady(),
+        // A newly completed shader must get a draw even if the old pipelines
+        // are still pending. The scheduler retains its deadline and retry.
+        canWaitForPipeline: paced ? () => {
+          if (renderedCompletions !== this.compilationProfile.shaderPreparationCompletions ||
+              !shaders!.isReady() || !pipelines!.canWaitForPipeline()) return false;
+          waits++;
+          return true;
+        } : undefined,
+      };
       const renderLighting = () => {
         try { render(); }
         catch (error) {
@@ -2230,6 +2395,15 @@ export class Game {
         });
       } else result = await this.prepareLightingVariants(renderLighting, readiness, { timeoutMs: Math.min(60_000, remaining()), signal });
       signal.throwIfAborted();
+      if (this.engine.isWebGPU && this.localPreparationDiagnostics && sessionDiagnostics.isRecording) {
+        const stats = pipelines.snapshot();
+        sessionDiagnostics.event("graphics-lighting-progress", {
+          restoring, paced, active: stats?.active ?? false, inert: stats?.inert ?? null,
+          waits, maxEntries: paced ? 2 : 64,
+          capacitySkips: stats?.skips.capacity ?? null, completeDraws: stats?.renders.complete ?? null,
+          incompleteDraws: stats?.renders.incomplete ?? null, status: result.status,
+        });
+      }
       if (result.status !== "complete") throw new Error("Příprava grafiky: " + result.status);
       const renderCurrent = () => {
         const view = this.updateFramePresentation(0);
@@ -2318,6 +2492,7 @@ export class Game {
   interact() {
     if (!this.ready || this.terrainReview) return;
     const p = this.actor.position;
+    if (this.race?.isActive() || (!this.actor.vehicle && this.race?.tryJoin(p, this.sim.surfaceHeight(p.x, p.z)))) return;
     sessionDiagnostics.event("action", {
       action: "interact",
       vehicle: this.actor.vehicle,
@@ -2325,7 +2500,11 @@ export class Game {
     });
     // Driving takes priority over a collectible beside the road.
     if (this.actor.vehicle) {
-      if (!vehicleExitAllowed(this.actor.speed)) {
+      if (this.actor.car?.flying) {
+        this.notice("Mezerník · přistát");
+        return;
+      }
+      if (!vehicleExitAllowed(this.actor.car?.exitSpeed ?? this.actor.speed)) {
         this.notice("Nejdřív zastav auto: S brzdí, mezerník je ruční brzda.");
         return;
       }
@@ -2340,6 +2519,8 @@ export class Game {
       }
       this.actor.setVehicle(false);
       this.actor.setPosition(exit);
+      this.snapLocalPosition();
+      this.alignVehicleCamera();
       return;
     }
     if (this.interactDoor()) return;
@@ -2370,7 +2551,7 @@ export class Game {
     const nearbyCar = this.sim.nearestCar(p);
     if (nearbyCar) {
       this.actor.setVehicle(true, nearbyCar.id);
-      this.previousCarPose = undefined;
+      this.snapLocalPosition();
       this.alignVehicleCamera();
     } else if (
       this.soloDelivery === 0 &&
@@ -2413,25 +2594,22 @@ export class Game {
     if (!this.disposed && !this.rendererFailed) this.engine.resize();
   };
   private clearHeldInput() {
+    this.eyeLook?.reset();
+    this.mouseLook?.release();
+    this.glanceYaw = this.glancePitch = 0;
     this.lastNetworkFrameEndMs = undefined;
     this.keys.clear();
-    this.orbiting = false;
-    this.pointerPress = undefined;
-    this.canvas.style.cursor = "";
+    if (this.pointerPress || this.orbiting) this.cancelDrag();
   }
   blur = () => this.clearHeldInput();
   visibility = () => {
     this.blur();
+    this.hitchTiming?.visibilityChanged();
     this.productionPlayback?.reset();
-    if (!document.hidden && this.network) {
+    if (!document.hidden && this.network && !this.race?.isActive()) {
       const inputEpoch = this.networkTimeline.snapshot().inputEpoch;
       if (inputEpoch !== null) this.onAction?.("resync", { inputEpoch });
     }
-  };
-  pointerChanged = () => {
-    this.canvas.dataset.pointerMode =
-      document.pointerLockElement === this.canvas ? "locked" : "free";
-    if (document.pointerLockElement !== this.canvas) this.blur();
   };
   focusChanged = (e: FocusEvent) => {
     if (
@@ -2442,14 +2620,13 @@ export class Game {
       this.blur();
   };
   keyDown = (e: KeyboardEvent) => {
+    if (this.race?.isActive()) return;
     if (textEntryTarget(e.target) || e.defaultPrevented) return;
     if (this.uiModal && (e.target as Element | null)?.closest?.("[data-player-chat]")) return;
     if (!this.ready) return;
     if (!e.repeat && ["KeyM", "KeyJ", "KeyG", "Escape"].includes(e.code)) {
       e.preventDefault();
       this.blur();
-      if (document.pointerLockElement === this.canvas)
-        document.exitPointerLock();
       if (e.code === "Escape") {
         if (this.uiModal)
           window.dispatchEvent(new CustomEvent("close-world-ui"));
@@ -2486,44 +2663,50 @@ export class Game {
     this.keys.add(e.code);
     if (!e.repeat) {
       if (e.code === "KeyE") this.interact();
-      if (e.code === "KeyV") {
-        if (this.actor.vehicle) {
-          this.distance = nextVehicleCameraDistance(this.distance);
-          this.lastCameraInput = performance.now();
-        } else {
-          this.firstPerson = !this.firstPerson;
-          if (this.firstPerson) this.lock();
-          else if (document.pointerLockElement === this.canvas)
-            document.exitPointerLock();
-        }
-      }
+      if (e.code === "KeyV" && this.actor.vehicle) this.toggleCarView();
       if (e.code === "KeyR") this.requestRespawn();
       if (e.code === "KeyF") this.toggleFlashlight();
     }
   };
   keyUp = (e: KeyboardEvent) => this.keys.delete(e.code);
   lock = () => {
-    if (this.terrainReview) return;
+    if (!this.ready || this.terrainReview || this.uiModal || this.respawnPending ||
+        (!this.footFirstPerson && !this.driverView)) return;
     this.canvas.focus();
-    if (!this.footFirstPerson || this.uiModal) return;
-    const unavailable = () => {
-      if (this.disposed || !this.footFirstPerson) return;
-      this.canvas.dataset.pointerMode = "drag-fallback";
-      this.notice(
-        "Prohlížeč nepovolil zachycení myši. Rozhlížej se tažením pravého tlačítka.",
-      );
-    };
-    try {
-      if (!this.canvas.requestPointerLock) unavailable();
-      else this.canvas.requestPointerLock()?.catch(unavailable);
-    } catch {
-      unavailable();
+    this.mouseLook ??= new MouseLookLock(
+      this.canvas,
+      () => this.notice("Prohlížeč nepovolil zachycení myši. Rozhlížej se tažením pravého tlačítka."),
+      this.blur,
+    );
+    this.mouseLook.acquire();
+  };
+  // Only pointerdown may acquire. Edge can emit a compatibility mousedown
+  // after pointerdown has just released the lock on the same click.
+  cockpitMouseDown = (e: MouseEvent) => {
+    if (e.button !== 0 || !this.ready || !this.actor.vehicle || !this.driverView ||
+        this.terrainReview || this.uiModal || this.respawnPending) return;
+    if (e.type === "mousedown" &&
+        (!this.mouseLook?.wanted || document.pointerLockElement !== this.canvas)) return;
+    e.preventDefault();
+    this.cancelDrag();
+    if (this.mouseLook?.wanted) {
+      this.mouseLook.release();
+      this.glanceYaw = this.glancePitch = 0;
+    } else {
+      this.lock();
     }
   };
   contextMenu = (e: MouseEvent) => e.preventDefault();
   pointerDown = (e: PointerEvent) => {
-    if (!this.ready || this.terrainReview || this.uiModal || (e.button !== 0 && e.button !== 2))
+    if (!this.ready || this.terrainReview || this.uiModal || this.respawnPending ||
+        e.isPrimary === false || (e.button !== 0 && e.button !== 2))
       return;
+    const mouse = e.pointerType === "mouse";
+    if (this.actor.vehicle && this.driverView) {
+      if (mouse && e.button === 0) return this.cockpitMouseDown(e);
+      if (!mouse) e.preventDefault(); // suppress compatibility mousedown for touch/pen
+      if (this.mouseLook?.wanted) return;
+    }
     this.canvas.focus();
     this.pointerPress = {
       id: e.pointerId,
@@ -2539,30 +2722,37 @@ export class Game {
       this.orbiting = true;
       this.canvas.style.cursor = "grabbing";
       this.canvas.setPointerCapture(e.pointerId);
-    } else if (e.button === 0 && this.footFirstPerson) this.lock();
+    } else if (mouse && this.footFirstPerson) this.lock();
   };
   pointerUp = (e: PointerEvent) => {
     const press = this.pointerPress;
+    if (press?.id !== e.pointerId) return;
     if (
-      press?.id === e.pointerId &&
       press.button === 0 &&
       !press.moved &&
-      !this.footFirstPerson &&
       !this.uiModal
-    )
-      this.pickAt(e.clientX, e.clientY);
-    if (this.canvas.hasPointerCapture(e.pointerId))
-      this.canvas.releasePointerCapture(e.pointerId);
-    this.pointerCancel();
+    ) {
+      if (document.pointerLockElement === this.canvas) {
+        const rect = this.canvas.getBoundingClientRect();
+        this.pickAt(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      } else this.pickAt(e.clientX, e.clientY);
+    }
+    this.cancelDrag();
   };
-  pointerCancel = () => {
+  private cancelDrag() {
+    const id = this.pointerPress?.id;
+    if (id !== undefined && this.canvas.hasPointerCapture(id))
+      this.canvas.releasePointerCapture(id);
     this.orbiting = false;
     this.pointerPress = undefined;
-    this.canvas.style.cursor = "";
+    if (this.canvas) this.canvas.style.cursor = "";
+  }
+  pointerCancel = (e: PointerEvent) => {
+    if (e.pointerId === this.pointerPress?.id) this.cancelDrag();
   };
   mouseUp = (e: MouseEvent) => {
     if (e.button === 2 || e.button === this.pointerPress?.button)
-      this.pointerCancel();
+      this.cancelDrag();
   };
   pickAt(clientX: number, clientY: number) {
     const rect = this.canvas.getBoundingClientRect(),
@@ -2627,10 +2817,12 @@ export class Game {
     );
   }
   pointerMove = (e: PointerEvent) => {
+    if (this.pointerPress && this.pointerPress.id !== e.pointerId) return;
     if (document.pointerLockElement !== this.canvas) this.moveCamera(e);
   };
   mouse = (e: MouseEvent) => {
-    if (document.pointerLockElement === this.canvas) this.moveCamera(e);
+    if (document.pointerLockElement === this.canvas && this.mouseLook?.wanted !== false)
+      this.moveCamera(e);
   };
   moveCamera = (e: MouseEvent) => {
     if (this.terrainReview) return;
@@ -2664,12 +2856,21 @@ export class Game {
       (document.pointerLockElement === this.canvas || this.orbiting)
     ) {
       this.lastCameraInput = performance.now();
-      this.yaw -= deltaX * 0.003;
+      if (this.footFirstPerson && this.ready && !this.graphicsApplying && !this.respawnPending &&
+          document.pointerLockElement === this.canvas) {
+        (this.eyeLook ??= new FirstPersonLook()).begin(this.yaw, this.pitch);
+      }
+      if (this.actor.vehicle && this.driverView) {
+        this.glanceYaw = Math.max(-1.22, Math.min(1.22, this.glanceYaw - deltaX * YAW_RADIANS_PER_UNIT));
+        this.glancePitch = Math.max(-0.3, Math.min(0.55, this.glancePitch + deltaY * 0.002));
+        return;
+      }
+      this.yaw -= deltaX * YAW_RADIANS_PER_UNIT;
       this.pitch = nextCameraPitch(this.pitch, deltaY, this.footFirstPerson);
     }
   };
   wheel = (e: WheelEvent) => {
-    if (this.uiModal || this.terrainReview) return;
+    if (this.uiModal || this.terrainReview || !this.actor.vehicle || this.driverView) return;
     e.preventDefault();
     this.lastCameraInput = performance.now();
     this.distance = Math.max(3, Math.min(15, this.distance + e.deltaY * 0.006));
@@ -2746,72 +2947,61 @@ export class Game {
     );
   }
 
-  /** Unchanged collision solve; local visibility consumes its final pose. */
+  /** The cockpit follows the same interpolated root used by both local vehicle paths. */
   private updateCameraFollow(
     renderPosition: Vector3,
     eyeHeight: number,
     dt: number,
   ) {
-    // A first-person sky look stores a steep slope. Restore the original orbit
-    // range before V/vehicle transitions can reuse it as a camera-height offset.
-    if (!this.footFirstPerson) this.pitch = clampOrbitPitch(this.pitch);
-    const target = new Vector3(
-      renderPosition.x,
-      renderPosition.y + (this.actor.vehicle ? 0.7 : 0.6),
-      renderPosition.z,
-    );
-    let desired =
-      this.firstPerson && !this.actor.vehicle
-        ? new Vector3(
-            renderPosition.x,
-            renderPosition.y - 0.8 + eyeHeight,
-            renderPosition.z,
-          )
-        : target.add(
-            new Vector3(
-              -Math.sin(this.yaw) * this.distance,
-              2 + this.pitch * 4,
-              -Math.cos(this.yaw) * this.distance,
-            ),
-          );
-    if (!this.firstPerson || this.actor.vehicle) {
-      const delta = desired.subtract(target).normalize(),
-        length = this.sim.cameraDistance(target, desired, this.actor);
-      this.cameraArm =
-        length < this.cameraArm
-          ? length
-          : this.cameraArm +
-            (length - this.cameraArm) * (1 - Math.exp(-dt * 5));
-      desired = target.add(delta.scale(this.cameraArm));
+    if (this.cockpit && (!this.actor.vehicle || !this.driverView)) {
+      this.cockpit.hide(this.camera);
+      // Babylon can rotate up once more while leaving quaternion mode.
+      // A stale tilted up vector would bank even an ordinary horizontal turn.
+      if (this.camera.upVector.y !== 1) this.camera.upVector.set(0, 1, 0);
     }
-    if (this.firstPerson && !this.actor.vehicle)
+    if (!this.actor.vehicle) {
+      this.driverView = false;
+      const { yaw, pitch } = this.eyeLook?.consume(this.yaw, this.pitch, dt) ?? this;
+      this.camera.position.set(renderPosition.x, renderPosition.y - 0.8 + eyeHeight, renderPosition.z);
+      const target = new Vector3(renderPosition.x + Math.sin(yaw), this.camera.position.y - pitch, renderPosition.z + Math.cos(yaw));
+      // At exact east/west Babylon's setTarget would move the eyes by 1 mm.
+      if (target.z === renderPosition.z) target.z += Number.EPSILON * Math.max(1, Math.abs(target.z));
+      this.camera.setTarget(target);
+      return;
+    }
+    this.eyeLook?.reset();
+    if (this.driverView) {
+      const car = this.actor.car;
+      const root = this.carFleet?.rootFor(car.id) ?? this.car;
+      if (!this.cockpit || this.cockpit.vehicle !== root) {
+        this.cockpit?.dispose(this.camera);
+        this.cockpit = new DriverCockpit(root, car.model);
+      }
+      if (!this.orbiting && !this.mouseLook?.wanted && performance.now() - this.lastCameraInput > 850) {
+        const decay = Math.exp(-dt * 5);
+        this.glanceYaw *= decay;
+        this.glancePitch *= decay;
+      }
+      this.cockpit.update(this.camera, car, this.glanceYaw, this.glancePitch, this.driveSuspended);
+      this.vehicleCameraSnap = false;
+      return;
+    }
+    this.pitch = clampOrbitPitch(this.pitch);
+    const target = new Vector3(renderPosition.x, renderPosition.y + 0.7, renderPosition.z);
+    const offset = new Vector3(-Math.sin(this.yaw) * this.distance, 2 + this.pitch * 4, -Math.cos(this.yaw) * this.distance);
+    const length = this.sim.cameraDistance(target, target.add(offset), this.actor);
+    this.cameraArm = length < this.cameraArm ? length :
+      this.cameraArm + (length - this.cameraArm) * (1 - Math.exp(-dt * 5));
+    const desired = target.add(offset.normalize().scale(this.cameraArm));
+    if (this.vehicleCameraSnap) {
       this.camera.position.copyFrom(desired);
-    else {
-      if (this.vehicleCameraSnap) {
-        this.camera.position.copyFrom(desired);
-        this.vehicleCameraSnap = false;
-      } else
-        this.camera.position = Vector3.Lerp(
-          this.camera.position,
-          desired,
-          1 - Math.exp(-dt * 12),
-        );
-      const safe = this.sim.cameraDistance(
-          target,
-          this.camera.position,
-          this.actor,
-        ),
-        delta = this.camera.position.subtract(target);
-      if (safe < delta.length() - 0.005)
-        this.camera.position = target.add(delta.normalize().scale(safe));
-    }
-    this.camera.setTarget(
-      this.firstPerson && !this.actor.vehicle
-        ? this.camera.position.add(
-            new Vector3(Math.sin(this.yaw), -this.pitch, Math.cos(this.yaw)),
-          )
-        : target,
-    );
+      this.vehicleCameraSnap = false;
+    } else Vector3.LerpToRef(this.camera.position, desired, 1 - Math.exp(-dt * 12), this.camera.position);
+    const safe = this.sim.cameraDistance(target, this.camera.position, this.actor);
+    const delta = this.camera.position.subtract(target);
+    if (safe < delta.length() - 0.005)
+      this.camera.position.copyFrom(target.add(delta.normalize().scale(safe)));
+    this.camera.setTarget(target);
   }
 
   private canServiceNetworkGap() {
@@ -2856,6 +3046,9 @@ export class Game {
       const input = canonicalInput({
         ...movementFromKeys(forward, side, this.yaw, this.actor.vehicle),
         yaw: this.yaw,
+        roll: inputAllowed && this.actor.vehicle
+          ? this.keys.has("KeyQ") ? -1 : this.keys.has("KeyX") ? 1 : undefined
+          : undefined,
         jump: this.actor.vehicle ? jumpDown : jumpDown && !this.jumpWasDown,
         seq,
         run: inputAllowed && (this.keys.has("ShiftLeft") || this.keys.has("ShiftRight")),
@@ -3018,6 +3211,7 @@ export class Game {
     const position = this.actor.position;
     const stage = this.canvas.dataset.networkStage;
     const rendering = this.renderingSnapshot;
+    const driven = this.actor.vehicle ? this.actor.car : undefined;
     return {
       mode: this.network ? "multiplayer" : "guest",
       connection: !this.network ? "offline" : stage === "connected"
@@ -3026,6 +3220,8 @@ export class Game {
       zone: zoneAt(position),
       speed: this.actor.speed,
       vehicle: this.actor.vehicle,
+      drive: driven ? { model: driven.model?.name, ...driverIndicators(driven, this.driverView),
+        suspended: this.driveSuspended } : undefined,
       rendering: {
         mode: rendering.mode,
         quality: rendering.quality,
@@ -3041,6 +3237,9 @@ export class Game {
       renderResolution: { width: this.engine.getRenderWidth(), height: this.engine.getRenderHeight() },
       renderedScene: this.graphicsApplying ? undefined :
         this.sceneFrameMetrics?.snapshot(this.feedbackFrameId, this.feedbackRenderCompletedAtMs),
+      lightLayout: this.graphicsApplying ? undefined :
+        lightLayoutSnapshot(this.scene, this.sun, this.vehicleLighting?.light, this.b6Reality?.interiorLightEnabled),
+      pipelineLag: fixedLightTrial ? this.hitchTiming?.pipelineLag() : undefined,
       cadInteriorVisibility: this.cadBuildings?.visibility.map(stats => ({ ...stats })),
       sceneObjectBudget: this.sceneObjectBudget ? { ...this.sceneObjectBudget.stats } : undefined,
       treeGeometry: this.vegetation ? {
@@ -3086,6 +3285,7 @@ export class Game {
     time: number,
     instant = this.timeOverride ?? Date.now(),
     flashlightOn = this.flashlightOn,
+    zone?: string,
   ) {
     if (this.environmentProfile)
       this.profiledPreviousExposure = this.scene.imageProcessingConfiguration.exposure;
@@ -3101,15 +3301,17 @@ export class Game {
     this.environmentProfile?.mark("skyWeather");
     const beamRoot = (this.actor.vehicle && this.actor.car &&
       this.carFleet?.rootFor(this.actor.car.id)) || this.car;
+    const interiorLight = this.b6Reality?.interiorLightEnabled ?? false;
+    const extraPracticalLightSlots =
+      Number(interiorLight) +
+      Number(flashlightOn && !!self && !this.actor.vehicle);
     const lighting = applyArtLighting(this, {
       sun,
       moon,
       atmosphere: this.skyWeather.atmosphere,
       headlightRequested: beamRoot.isEnabled(),
-      driveStreetSlot: this.driveStreetSlot && !this.engine.isWebGPU && this.actor.vehicle && zoneAt(pos) === "outside",
-      extraPracticalLightSlots:
-        Number(this.b6Reality?.interiorLightEnabled ?? false) +
-        Number(flashlightOn && !!self && !this.actor.vehicle),
+      driveStreetSlot: this.driveStreetSlot && !this.engine.isWebGPU && this.actor.vehicle && (zone ??= zoneAt(pos)) === "outside",
+      extraPracticalLightSlots,
       weather,
       player: pos,
       dt,
@@ -3118,11 +3320,12 @@ export class Game {
     this.environmentProfile?.mark("artLighting");
     this.updateCarLighting?.(lighting.night);
     this.environmentProfile?.mark("carLighting");
-    this.vehicleLighting?.update(
+    const standby = this.vehicleLighting?.update(
       beamRoot,
       lighting.night,
       beamRoot.isEnabled(),
       this.quality,
+      !interiorLight,
     );
     this.environmentProfile?.mark("vehicleLighting");
     this.flashlight?.update(
@@ -3131,6 +3334,7 @@ export class Game {
       flashlightOn && !this.actor.vehicle,
       cameraLight,
       this.quality,
+      standby,
     );
     this.environmentProfile?.mark("flashlight");
     this.vegetation?.update({
@@ -3151,7 +3355,7 @@ export class Game {
     });
     this.environmentProfile?.mark("transit");
     this.precipitation?.update({dt,weather,wind,position:pos,quality:this.quality,
-      illumination:lighting.surfaceIllumination,outside:zoneAt(pos)==="outside"});
+      illumination:lighting.surfaceIllumination,outside:(zone ?? zoneAt(pos))==="outside"});
     this.environmentProfile?.mark("precipitation");
     this.surfacePack?.update(dt, this.quality, weather?.rain ?? 0);
     this.environmentProfile?.mark("surfaces");
@@ -3175,7 +3379,7 @@ export class Game {
     }
     return lighting;
   }
-  private prepareLighting(render: () => void, pipelines?: Pick<WebGpuPipelinePreparation, "isReady">) {
+  private prepareLighting(render: () => void, pipelines?: LightingReadiness) {
     if (!this.engine.isWebGPU) return this.prepareLightingVariants(render, pipelines, { timeoutMs: 60_000 });
     const startupMsPerQuality = 120_000;
     // Manual modes prepare only their selected state, including Ultra's 50%.
@@ -3235,7 +3439,7 @@ export class Game {
   }
   private prepareLightingVariants(
     render: () => void,
-    pipelines?: Pick<WebGpuPipelinePreparation, "isReady">,
+    pipelines?: LightingReadiness,
     options?: { timeoutMs: number; restoreQuality?: () => void; signal?: AbortSignal },
   ) {
     // Local diagnostics, including multiplayer. Reuse actual results; no extra mesh,
@@ -3246,6 +3450,12 @@ export class Game {
       waits: { mesh: 0, precipitation: 0, pipeline: 0, health: 0, effects: 0 },
     } : undefined;
     this.lightingReadiness = readiness;
+    let pipelineBlocked = false;
+    const pipelineReady = () => {
+      const ready = pipelines?.isReady() ?? true;
+      pipelineBlocked = !ready;
+      return ready;
+    };
     const gate = (name: "mesh" | "precipitation" | "pipeline" | "health" | "effects", ready: boolean, mesh?: unknown) => {
       if (!ready && readiness) {
         readiness.lastGate = name; readiness.waits[name]++;
@@ -3277,7 +3487,11 @@ export class Game {
     const vehicleStreetLightLimit = !this.engine.isWebGPU ? undefined :
       this.quality === "low" ? 1 : mediumDrive ? 2 : undefined;
     const streetLightLimit = () => this.quality === "low" ? 1 : 2;
-    const authoredPreparation = vehicleStreetLightLimit ? new AuthoredLightPreparation(this.scene) : undefined;
+    // Only the final initial quality is restored here. Never enlarge the view
+    // during an in-game quality change or an authored terrain inspection.
+    const warmSpawn = this.preparingRenderQuality && !!options?.restoreQuality &&
+      !options.signal && !this.terrainReview && AuthoredLightPreparation.supportsSpawn(this.scene);
+    const authoredPreparation = vehicleStreetLightLimit || warmSpawn ? new AuthoredLightPreparation(this.scene) : undefined;
     let stopAuthoredPreparation: (() => void) | undefined;
     const restoreAuthoredPreparation = () => {
       const stop = stopAuthoredPreparation;
@@ -3353,7 +3567,7 @@ export class Game {
           bodyHeight: self?.bodyHeight ?? 1.8,
           bodyWidthScale: self ? self.measurements.legSpacing / 0.105 : 1,
           nearPlane: this.camera.minZ,
-          firstPerson: this.firstPerson,
+          firstPerson: this.footFirstPerson,
           vehicle: this.actor.vehicle,
         });
         if (self)
@@ -3445,6 +3659,8 @@ export class Game {
           stage.endsWith("-on"),
           isNight || isDay ? Number(stage.split("-")[1]) : undefined,
         );
+        if (warmSpawn && stage === "current-off")
+          stopAuthoredPreparation = authoredPreparation!.beginSpawn(this.actor.position);
       },
       restore,
       // The first progress draw establishes the actual active list, including
@@ -3455,7 +3671,11 @@ export class Game {
       },
       beforeChecks: () => this.scene.incrementRenderId(),
       check: (mesh) => gate("mesh", this.isMeshReadyForCamera(mesh), mesh),
+      canWaitForPipeline: this.engine.isWebGPU && pipelines?.canWaitForPipeline
+        ? () => pipelineBlocked && pipelines.canWaitForPipeline!()
+        : undefined,
       effectsReady: () => {
+        pipelineBlocked = false;
         // Reached only after the entire mesh batch passed. An earlier mesh or
         // pipeline wait must not masquerade as the currently blocking gate.
         if (readiness) readiness.lastGate = readiness.mesh = readiness.material = null;
@@ -3471,7 +3691,7 @@ export class Game {
           !this.pendingVisualLoad &&
           (this.getEffectiveVisualSettings().features.trees === "far-only" || (this.vegetation?.stats.pendingTreeLoads ?? 0) === 0) &&
           gate("precipitation", this.precipitation?.prepare() ?? true) &&
-          gate("pipeline", pipelines?.isReady() ?? true) &&
+          gate("pipeline", pipelineReady()) &&
           gate("health", health.pendingPreparationOperations === 0) &&
           gate("effects", arePreparationEffectsReady(this.engine))
         );
@@ -3542,11 +3762,14 @@ export class Game {
       this.localPlayer.emote = "";
       this.localEmoteUntil = 0;
     }
+    // The local avatar, weather and HUD all refer to this simulation pose.
+    // Sample again on the next frame, even when the actor reuses the vector.
+    const zone = zoneAt(pos);
     Object.assign(this.localPlayer, pos, {
       yaw: this.actor.yaw,
       speed: this.actor.speed,
       vehicle: this.actor.vehicle,
-      zone: zoneAt(pos),
+      zone,
     });
     const self = this.avatars.get(this.localId);
     if (this.actor.vehicle && this.flashlightOn) {
@@ -3555,6 +3778,8 @@ export class Game {
     }
     if (self) Object.assign(self.target, this.localPlayer);
     const worldEnded = performance.now();
+    this.setDriveSuspended(this.network && (this.lastAuthorityAtMs === null ||
+      worldEnded - this.lastAuthorityAtMs > MAX_AUTHORITY_AGE_MS));
     const time = worldEnded / 1000;
     this.visualOffset.scaleInPlace(Math.exp(-dt * 18));
     const renderPosition = this.interpolateLocalPosition(pos);
@@ -3702,7 +3927,7 @@ export class Game {
       bodyHeight: self?.bodyHeight ?? 1.8,
       bodyWidthScale: self ? self.measurements.legSpacing / 0.105 : 1,
       nearPlane: this.camera.minZ,
-      firstPerson: this.firstPerson,
+      firstPerson: this.footFirstPerson,
       vehicle: this.actor.vehicle,
     });
     if (self)
@@ -3720,8 +3945,18 @@ export class Game {
         (m.metadata?.groundY ?? 0) + 1.3 + Math.sin(time * 2 + i) * 0.12;
     });
     this.cadBuildings?.updateVisibility(this.camera.position);
+    // Sample the final pose once per presentation, never during prediction
+    // replay. Audio uses the same camera and moving obstacles as this frame.
+    this.audio?.update(dt, {
+      player: this.localPlayer, renderPosition, grounded: this.actor.grounded,
+      car: this.actor.vehicle ? this.actor.car : undefined,
+      camera: this.camera, cockpit: this.actor.vehicle && this.driverView, keys: this.keys,
+      traffic: this.sim.trafficCache, velocities: this.sim.trafficVelocities,
+      doors: this.doorSnapshot, doorDefinitions: CAD_DOOR_DEFINITIONS,
+      rain: this.effectiveWeather?.rain,
+    });
     const avatarsEnded = performance.now();
-    return { pos, self, time, cameraLight: localView.cameraLight, worldEnded, avatarsEnded };
+    return { pos, zone, self, time, cameraLight: localView.cameraLight, worldEnded, avatarsEnded };
   }
   private renderWithMeshDrawSample(frameStarted: number, priorFrameMs: number, position: Vec3) {
     const sinceLastSample = frameStarted - this.lastMeshDrawAt;
@@ -3777,9 +4012,13 @@ export class Game {
 
   frame() {
     if (!this.ready || this.disposed) return;
+    if (this.race?.isActive()) {
+      if (!document.hidden) this.race.render(this.engine, Math.min(.1, this.engine.getDeltaTime() / 1000), this.audio);
+      return;
+    }
     const frameStarted = performance.now();
-    this.hitchTiming?.gameStart(frameStarted, this.graphicsApplying ? "graphics-applying" : "running");
     const visible = !document.hidden;
+    this.hitchTiming?.gameStart(frameStarted, this.graphicsApplying ? "graphics-applying" : "running", visible);
     this.productionPlayback?.frame(frameStarted, visible && !this.graphicsApplying);
     this.onBeforeInputFrame?.(frameStarted);
     const rawFrameMs = this.engine.getDeltaTime(),
@@ -3812,7 +4051,7 @@ export class Game {
     );
     if (
       vehicleCameraCanFollow({
-        driving: this.actor.vehicle,
+        driving: this.actor.vehicle && !this.driverView,
         speed: this.actor.speed,
         nowMs: frameStarted,
         lastLookMs: this.lastCameraInput,
@@ -3832,9 +4071,16 @@ export class Game {
       this.finishDiagnosticCallback(frameStarted);
       return;
     }
-    const { pos, self, time, cameraLight, worldEnded, avatarsEnded } = this.updateFramePresentation(dt);
-    this.updateRenderEnvironment(pos, self, cameraLight, dt, time);
+    const { pos, zone, self, time, cameraLight, worldEnded, avatarsEnded } = this.updateFramePresentation(dt);
+    this.updateRenderEnvironment(pos, self, cameraLight, dt, time, undefined, undefined, zone);
     const environmentEnded = performance.now();
+    // Babylon's cache constructor inherits the cumulative NumCacheMiss counter.
+    // Read it across this synchronous phase without importing WebGPU on WebGL.
+    const pipelineCounter = this.productionPlayback && this.engine.isWebGPU
+      ? (this.engine as unknown as { _cacheRenderPipeline?: { constructor: { NumCacheMiss?: number } } })
+        ._cacheRenderPipeline?.constructor
+      : undefined;
+    const missesBefore = pipelineCounter?.NumCacheMiss;
     this.benchmark?.profile.beginFrame();
     const sceneFrameMetrics = this.sceneFrameMetrics;
     sceneFrameMetrics?.startColorFrame();
@@ -3873,6 +4119,7 @@ export class Game {
     this.feedbackFrameId++;
     this.feedbackRenderCompletedAtMs = performance.now();
     const engineWork = this.benchmark?.profile.endFrame();
+    const missesAfter = pipelineCounter?.NumCacheMiss;
     const renderEnded = performance.now();
     for (const [id, a] of this.avatars) {
       if (id === this.localId) continue;
@@ -4055,11 +4302,13 @@ export class Game {
     }
     if (performance.now() - this.lastStats > 200) {
       this.lastStats = performance.now();
+      const driven = this.actor.vehicle ? this.actor.car : undefined;
+      const nearby = this.actor.vehicle ? undefined : this.sim.nearestCar?.(pos);
       let hint = this.actor.vehicle
-        ? vehicleExitAllowed(this.actor.speed)
+        ? driven?.flying ? "Mezerník · přistát" : vehicleExitAllowed(driven?.exitSpeed ?? this.actor.speed)
           ? "E · vystoupit"
           : "Nejdřív zastav auto."
-        : this.sim.nearestCar?.(pos)
+        : nearby
           ? "E · nastoupit do auta"
           : "";
       if (
@@ -4091,8 +4340,11 @@ export class Game {
         speed: this.actor.speed,
         yaw: this.actor.yaw,
         vehicle: this.actor.vehicle,
+        vehicleName: (driven ?? nearby)?.model?.name,
+        ...driverIndicators(driven, this.driverView),
+        driveSuspended: this.driveSuspended,
         flashlight: this.flashlightOn,
-        zone: zoneAt(pos),
+        zone,
         hint: localizeText(hint),
         rendering: this.renderingSnapshot,
         gpu: this.gpu,
@@ -4100,10 +4352,14 @@ export class Game {
         gpuFrameMs: this.lastGpuFrameMs ?? null,
       });
     }
-    this.finishDiagnosticCallback(frameStarted);
+    this.finishDiagnosticCallback(frameStarted, environmentEnded, renderEnded, missesBefore, missesAfter);
   }
-  private finishDiagnosticCallback(frameStarted: number) {
+  private finishDiagnosticCallback(
+    frameStarted: number, renderStarted?: number, renderEnded?: number, missesBefore?: number, missesAfter?: number,
+  ) {
     const endedAt = performance.now();
+    if (renderStarted !== undefined && renderEnded !== undefined && !this.disposed)
+      this.productionPlayback?.finishFrame(frameStarted, renderStarted, renderEnded, endedAt, missesBefore, missesAfter);
     if (this.network) this.lastNetworkFrameEndMs =
       this.canServiceNetworkGap() && !document.hidden && document.hasFocus() ? endedAt : undefined;
     this.hitchTiming?.gameEnd(endedAt);
@@ -4118,7 +4374,10 @@ export class Game {
   }
   dispose() {
     if (this.disposed) return;
+    this.race?.close();
+    this.race = undefined;
     this.hitchTiming?.dispose();
+    this.audio?.dispose();
     this.feedbackCapture?.dispose();
     this.graphicsTransition?.dispose();
     this.disposed = true;
@@ -4136,17 +4395,19 @@ export class Game {
     window.removeEventListener("blur", this.blur);
     document.removeEventListener("mousemove", this.mouse);
     document.removeEventListener("visibilitychange", this.visibility);
-    document.removeEventListener("pointerlockchange", this.pointerChanged);
     document.removeEventListener("focusin", this.focusChanged);
+    this.canvas.removeEventListener("mousedown", this.cockpitMouseDown);
     this.canvas.removeEventListener("pointerdown", this.pointerDown);
     this.canvas.removeEventListener("pointermove", this.pointerMove);
     this.canvas.removeEventListener("pointerup", this.pointerUp);
     this.canvas.removeEventListener("pointercancel", this.pointerCancel);
+    this.canvas.removeEventListener("lostpointercapture", this.pointerCancel);
     this.canvas.removeEventListener("contextmenu", this.contextMenu);
     document.removeEventListener("mouseup", this.mouseUp);
     this.canvas.removeEventListener("wheel", this.wheel);
     window.removeEventListener("resize", this.resize);
-    if (document.pointerLockElement === this.canvas) document.exitPointerLock();
+    if (this.mouseLook || this.pointerPress || this.orbiting) this.blur();
+    else if (document.pointerLockElement === this.canvas) document.exitPointerLock();
     this.engine.stopRenderLoop();
     this.productionMeshTrace?.dispose();
     this.meshDrawProfile?.dispose();
@@ -4180,6 +4441,8 @@ export class Game {
     this.skyWeather.dispose();
     this.vegetation?.dispose();
     this.carFleet?.clear();
+    this.cockpit?.dispose(this.camera);
+    this.cockpit = undefined;
     this.disposeCarAssets?.();
     this.vehicleLighting?.dispose();
     this.flashlight?.dispose();

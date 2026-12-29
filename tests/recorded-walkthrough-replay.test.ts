@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { resolve, relative, isAbsolute } from "node:path";
 import { Script } from "node:vm";
+import { Vector3 } from "@babylonjs/core/Maths/math.vector";
 import ts from "typescript";
 import { zoneAt } from "../shared/world";
 import { AdaptiveQualityController } from "../client/adaptive-quality";
@@ -174,11 +175,13 @@ test("actual replay frame freezes adaptation and renders recorded scales without
   const readSource = (path: string) => ts.createSourceFile(path, readFileSync(new URL(path, import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const browser = readSource("./replay/browser-entry.ts"), gameSource = readSource("../client/game.ts");
   let wrapper: ts.FunctionExpression | undefined;
+  let cameraWrapper: ts.FunctionExpression | undefined;
   const visit = (node: ts.Node) => {
+    if (ts.isBinaryExpression(node) && node.left.getText(browser) === "prototype.updateCameraFollow" && ts.isFunctionExpression(node.right)) cameraWrapper = node.right;
     if (ts.isBinaryExpression(node) && node.left.getText(browser) === "prototype.frame" && ts.isFunctionExpression(node.right)) wrapper = node.right;
     ts.forEachChild(node, visit);
   };
-  visit(browser); assert.ok(wrapper);
+  visit(browser); assert.ok(wrapper); assert.ok(cameraWrapper);
   const gameClass = gameSource.statements.find((node): node is ts.ClassDeclaration => ts.isClassDeclaration(node) && node.name?.text === "Game")!;
   const methods = gameClass.members.filter(ts.isMethodDeclaration);
   const method = (name: string) => { const found = methods.find(node => node.name.getText(gameSource) === name); assert.ok(found?.body); return found; };
@@ -189,6 +192,22 @@ test("actual replay frame freezes adaptation and renders recorded scales without
   const graphicsGate = frame.body!.statements.find(node => ts.isIfStatement(node) && node.expression.getText(gameSource) === "this.graphicsApplying");
   assert.ok(frameVisibility); assert.ok(adaptiveStep); assert.ok(graphicsGate);
   const compile = (text: string) => new Script(ts.transpileModule(text, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText);
+  const eye = Vector3.Zero(), target = Vector3.Zero();
+  const host = { camera: { position: eye, fov: 0, setTarget: (v: Vector3) => target.copyFrom(v) } };
+  const pose = state(4, Math.PI / 2);
+  pose.camera.pitch = 0.25;
+  const follow = compile("(" + cameraWrapper.getText(browser) + ")").runInNewContext({
+    active: host, latest: { state: pose }, published: false, Vector3,
+    originalCamera() { eye.setAll(-1); target.setAll(-1); },
+  });
+  for (const vehicle of [true, false]) for (const firstPerson of [false, true]) {
+    pose.vehicle = vehicle;
+    pose.camera.firstPerson = firstPerson;
+    follow.call(host);
+    assert.deepEqual(eye.asArray(), [4, 2, 3]);
+    assert.equal(host.camera.fov, 0.85);
+    assert.deepEqual(target.asArray(), vehicle ? [4, 1.7, 0] : firstPerson ? [5, 1.75, 3] : [4, 1.6, 0]);
+  }
   const QualityMethods = compile("class ReplayQualityFixture {" + ["setQuality", "applyAdaptiveQuality", "applyRenderQuality"].map(name => method(name).getText(gameSource)).join("\n") + "} ReplayQualityFixture;")
     .runInNewContext(quality);
   let now = 1000, renderedFrames = 0, scaling = 1, interactiveApplies = 0;
@@ -231,6 +250,7 @@ test("actual replay frame freezes adaptation and renders recorded scales without
     now += 10000;
     const before = renderedFrames;
     replayFrame.call(game);
+    assert.equal("firstPerson" in game, false, "recorded view must not become a live preference");
     assert.equal(renderedFrames, before + 1);
     assert.equal(game.adaptive.state.mode, detail);
     assert.equal(game.quality, detail);

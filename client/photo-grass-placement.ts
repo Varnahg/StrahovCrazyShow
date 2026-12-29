@@ -20,9 +20,21 @@ export type PhotoGrassTile = {
   minimumY: number;
   maximumY: number;
 };
+
+/** Trial on a separate local client only. No public defaults or saved state. */
+export function grassCellsRequested(url: Pick<Location, "hostname" | "search"> | undefined) {
+  if (!url || !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return false;
+  const values = new URLSearchParams(url.search).getAll("grassCells");
+  return values.length === 1 && values[0] === "1";
+}
+
 /** All locations remain within the existing source-backed grass classification.
  * The 78mm macrogeometry already uses metres; old point.size scaling is forbidden. */
-export function createPhotoGrassPlacement(cacheLimit: 128 | 256 | 1536 = 128, coverAt: typeof sampleGroundCover = sampleGroundCover) {
+export function createPhotoGrassPlacement(
+  cacheLimit: 128 | 256 | 1536 = 128,
+  coverAt: typeof sampleGroundCover = sampleGroundCover,
+  useCells = grassCellsRequested(globalThis.location),
+) {
   const classifier = placementClassifier(BUILDINGS, MAP.paths);
   const grassAreas = LANDCOVER.areas.filter(grassSurface),
     grassBounds = grassAreas.map((area) => polygonBounds(area.points));
@@ -37,12 +49,12 @@ export function createPhotoGrassPlacement(cacheLimit: 128 | 256 | 1536 = 128, co
     position = Vector3.Zero();
   const cache = new Map<string, PhotoGrassTile>();
   const cover: GroundCoverSample = { variation: 0, grassDensity: 0, wear: 0, flowerDensity: 0 };
-  const footprintAllowed = (x: number, z: number) =>
-    classifier.grass(x, z) &&
-    classifier.grass(x - 0.08, z - 0.08) &&
-    classifier.grass(x - 0.08, z + 0.08) &&
-    classifier.grass(x + 0.08, z - 0.08) &&
-    classifier.grass(x + 0.08, z + 0.08);
+  const footprintAllowed = (x: number, z: number, grass = classifier.grass) =>
+    grass(x, z) &&
+    grass(x - 0.08, z - 0.08) &&
+    grass(x - 0.08, z + 0.08) &&
+    grass(x + 0.08, z - 0.08) &&
+    grass(x + 0.08, z + 0.08);
   function* prepareTile(
     tileX: number,
     tileZ: number,
@@ -50,6 +62,7 @@ export function createPhotoGrassPlacement(cacheLimit: 128 | 256 | 1536 = 128, co
     const id = tileX + ":" + tileZ,
       cached = cache.get(id);
     if (cached) return cached;
+    const grass = useCells ? classifier.grassForTile(tileX, tileZ) : classifier.grass;
     const seed = Math.imul(tileX, 73856093) ^ Math.imul(tileZ, 19349663),
       points: { x: number; z: number; key: number; seed: number }[] = [];
     for (let i = 0; i < 169; i++) {
@@ -59,7 +72,7 @@ export function createPhotoGrassPlacement(cacheLimit: 128 | 256 | 1536 = 128, co
           tileZ +
           (Math.floor(i / 13) + 0.15 + 0.7 * sampleHash(itemSeed + 1)) / 13;
       coverAt(x, z, cover);
-      if (sampleHash(itemSeed + 5) < cover.grassDensity && footprintAllowed(x, z))
+      if (sampleHash(itemSeed + 5) < cover.grassDensity && footprintAllowed(x, z, grass))
         points.push({ x, z, key: sampleHash(itemSeed + 2), seed: itemSeed });
       if ((i + 1) % 16 === 0) yield;
     }
@@ -125,7 +138,7 @@ export function createPhotoGrassPlacement(cacheLimit: 128 | 256 | 1536 = 128, co
         throw Error("Grass tile preparation ended without a tile");
       return step.value;
     },
-    classify: footprintAllowed,
+    classify: (x: number, z: number) => footprintAllowed(x, z),
     get cacheSize() {
       return cache.size;
     },

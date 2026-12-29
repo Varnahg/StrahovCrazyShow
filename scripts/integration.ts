@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { Client, type Room } from "@colyseus/sdk";
+import { DoorConnection } from "../client/door-connection";
+import { CAD_BUILDINGS, CAD_DOOR_DEFINITIONS, CAD_DOOR_DEFINITION_HASH } from "../shared/cad-buildings";
+import type { CadDoorSnapshot } from "../shared/cad-doors";
+import { DORM_COPIES_ENABLED } from "../shared/dorm-mode";
+import { DORM_PLACEMENTS } from "../shared/dorm-placements";
 import { DEFAULT_PROFILE } from "../shared/types";
 import { PROTOCOL_VERSION } from "../shared/netcode";
 import { MotionDecoder } from "../shared/motion-codec";
+import { validTrafficPacket } from "../shared/traffic/controller";
 import { SPAWN, CAR_SPAWN } from "../shared/world";
 import { ScriptTimelineClient, type ScriptAuthority } from "./timeline-client";
 const endpoint = process.env.STRAHOV_TEST_URL || "http://127.0.0.1:2567";
@@ -44,9 +51,14 @@ process.on("exit", (code) => {
     );
 });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const doorFailures: Error[] = [];
+function checkDoors() {
+  if (doorFailures.length) throw doorFailures[0];
+}
 const until = async (check: () => boolean, label: string) => {
   evidence.lastStage = label;
   for (let i = 0; i < 100; i++) {
+    checkDoors();
     if (check()) {
       evidence.checks.push(label);
       return;
@@ -96,7 +108,7 @@ assert.equal(allowedAiPreflight.status, 204);
 assert.equal(allowedAiPreflight.headers.get("access-control-allow-origin"), endpoint);
 assert.equal(allowedAiPreflight.headers.get("access-control-allow-methods"), "POST");
 evidence.checks.push("isolated AI stays disabled without inherited credentials; its namespace does not expose wildcard CORS");
-for (const path of ["/api/players", "/api/chat", "/api/community-events"])
+for (const path of ["/api/players", "/api/chat", "/api/community-events", "/api/doors"])
   assert.equal((await fetch(endpoint + path)).status, 403);
 evidence.checks.push(
   "guest session and private HTTP endpoints return403; public health contains no presence",
@@ -124,6 +136,100 @@ await assert.rejects(
   "no token must be rejected",
 );
 const rooms: Room[] = [];
+const templateHash = CAD_BUILDINGS.find(b => b.id === "b06")!.model.doorDefinitionHash;
+assert.ok(templateHash, "missing native door catalogue");
+assert.equal(CAD_DOOR_DEFINITIONS.length, DORM_COPIES_ENABLED ? 4275 : 475);
+assert.equal(CAD_DOOR_DEFINITION_HASH, DORM_COPIES_ENABLED
+  ? createHash("sha256").update(JSON.stringify([templateHash, DORM_PLACEMENTS])).digest("hex")
+  : templateHash);
+
+// Each SDK session owns a production door history. Latch callback failures:
+// a later good snapshot cannot repair the evidence for an earlier authority.
+function observeDoors(room: Room, onAuthority?: (packet: ScriptAuthority) => void) {
+  let active = true, welcomed = false;
+  let pending: CadDoorSnapshot | undefined, published: CadDoorSnapshot | null = null;
+  const state = {
+    initial: undefined as CadDoorSnapshot | undefined,
+    authority: undefined as ScriptAuthority | undefined,
+    recoveryEpoch: -1,
+  };
+  const failure = (message: string) => { doorFailures.push(new Error(message)); };
+  const doors = new DoorConnection({
+    definitions: CAD_DOOR_DEFINITIONS, definitionHash: CAD_DOOR_DEFINITION_HASH,
+    isCurrent: () => active,
+    onTimeline(timeline) { published = timeline?.currentSnapshot() ?? null; },
+    requestResync: () => failure("door history unexpectedly needs recovery"),
+    onNotice: () => failure("incompatible door catalogue or epoch"),
+  });
+  function watch<T>(name: string, handler: (data: T) => void) {
+    room.onMessage<T>(name, data => {
+      try { handler(data); }
+      catch (error) { doorFailures.push(error instanceof Error ? error : new Error(String(error))); }
+    });
+  }
+  watch("doorSnapshot", raw => {
+    assert.ok(!pending, "two snapshots without intervening authority");
+    const previous = published;
+    assert.ok(doors.receiveSnapshot(raw), "rejected or stale door snapshot");
+    assert.ok(published, "snapshot not published");
+    assert.equal(published.worldEpoch, room.roomId, "snapshot for another room");
+    assert.equal(published.states.length, CAD_DOOR_DEFINITIONS.length);
+    if (previous?.revision === published.revision)
+      assert.equal(published.states, previous.states, "unchanged published states were replaced");
+    if (!state.initial) {
+      assert.equal(published.revision, 0, "fresh isolated world must start closed");
+      assert.ok(published.states.every(s => !s.open));
+      state.initial = published;
+    }
+    pending = published;
+  });
+  watch("doorDelta", raw => {
+    assert.ok(state.authority && !pending, "door delta before snapshot authority");
+    assert.ok(doors.receiveDelta(raw), "unusable door transition");
+  });
+  watch("welcome", () => {
+    assert.ok(!welcomed && pending && !state.authority, "expected snapshot before welcome");
+    welcomed = true;
+  });
+  watch<ScriptAuthority>("authoritative", packet => {
+    assert.ok(welcomed && state.initial, "expected snapshot and welcome before first authority");
+    assert.equal(packet.doorWorldEpoch, room.roomId);
+    assert.ok(Number.isSafeInteger(packet.doorRevision), "missing door revision");
+    const match = doors.timeline!.snapshotAt(packet.tick, packet.doorRevision);
+    assert.ok(match, "authority lacks a matching prior door state");
+    assert.equal(packet.resyncReason === "join", !state.authority, "join must be the first authority");
+    if (packet.resync) {
+      assert.ok(pending, "recovery authority without fresh door snapshot");
+      assert.equal(pending.tick, packet.tick);
+      assert.equal(pending.revision, packet.doorRevision);
+      if (packet.resyncReason === "client-request") {
+        assert.ok(state.authority && packet.inputEpoch > state.authority.inputEpoch);
+        assert.equal(match.states, pending.states);
+        state.recoveryEpoch = packet.inputEpoch;
+      }
+      pending = undefined;
+    } else assert.ok(!pending && state.authority, "missing resync flag after a full snapshot");
+    state.authority = packet;
+    onAuthority?.(packet);
+  });
+  room.onError(code => failure("SDK error " + code));
+  room.onLeave(() => {
+    if (pending) failure("door snapshot left without authority");
+    active = false;
+    doors.dispose();
+  });
+  return state;
+}
+
+function observeTraffic(room: Room) {
+  let latest = -1;
+  room.onMessage("traffic", (wire: unknown) => {
+    assert.ok(validTrafficPacket(wire), "invalid road traffic sample");
+    assert.ok(wire[0] > latest, "out-of-order road traffic sample");
+    latest = wire[0];
+  });
+  return () => latest >= 0;
+}
 let inputs: ScriptTimelineClient | undefined;
 let captureState: () => unknown = () => ({ producer: inputs?.snapshot() });
 try {
@@ -132,6 +238,7 @@ try {
     protocol: PROTOCOL_VERSION,
   });
   rooms.push(a);
+  const receivedTrafficA = observeTraffic(a);
   const stateA: any = {
     players: [],
     messages: [],
@@ -156,7 +263,7 @@ try {
   inputs = new ScriptTimelineClient({
     send: (batch) => a.send("inputs", batch),
   });
-  a.onMessage("authoritative", (packet: ScriptAuthority) => {
+  const doorsA = observeDoors(a, packet => {
     stateA.authority = packet;
     inputs!.acceptAuthority(packet);
   });
@@ -172,6 +279,7 @@ try {
     protocol: PROTOCOL_VERSION,
   });
   rooms.push(b);
+  const receivedTrafficB = observeTraffic(b);
   const stateB: any = {
     messages: [],
     social: {},
@@ -180,7 +288,7 @@ try {
     motion: [],
     carState: null,
   };
-  b.onMessage("welcome", () => {});
+  const doorsB = observeDoors(b);
   b.onMessage("presence", (p: any) => (stateB.players = p));
   const motionB = new MotionDecoder();
   b.onMessage("motion", (wire: unknown) => {
@@ -189,7 +297,6 @@ try {
     stateB.motion = packet.rows;
     stateB.carState = packet.car;
   });
-  b.onMessage("authoritative", () => {});
   b.onMessage("social", (d: any) => (stateB.social = d));
   b.onMessage("chat", (m: any) => stateB.messages.push(m));
   b.onMessage("notice", (n: any) => stateB.notices.push(n));
@@ -206,6 +313,10 @@ try {
     producer: inputs?.snapshot(),
   });
   await until(() => stateA.players.length === 2, "presence of both clients");
+  await until(() => !!doorsA.authority && !!doorsB.authority, "both clients received doors before welcome and authority");
+  assert.equal(doorsA.initial!.worldEpoch, doorsB.initial!.worldEpoch);
+  assert.notEqual(doorsA.initial!.states, doorsB.initial!.states);
+  assert.deepEqual(doorsA.initial!.states, doorsB.initial!.states);
   assert.deepEqual(await (await fetch(endpoint + "/api/presence")).json(), { online: 2 });
   const self = () => stateA.motion.find((row: any) => row[0] === sessionA.id);
   const record = (name: string) => {
@@ -478,6 +589,11 @@ try {
   const own = stateA.events.find((e: any) => e.title === "Vlastní setkání");
   b.send("cancelEvent", { id: own.id });
   await until(() => stateB.notices.length > 0, "ownership rejection");
+  assert.ok(receivedTrafficA() && receivedTrafficB(), "both players receive live road traffic");
+  const observerEpoch = doorsB.authority!.inputEpoch;
+  b.send("doorResync", { inputEpoch: observerEpoch });
+  await until(() => doorsB.recoveryEpoch > observerEpoch, "observer receives full door recovery before new authority");
+  assert.equal(doorsA.recoveryEpoch, -1, "observer recovery leaked to driver");
   await a.leave();
   rooms.splice(rooms.indexOf(a), 1);
   await until(() => stateB.players.length === 1, "public count follows disconnection");
@@ -490,7 +606,15 @@ try {
     protocol: PROTOCOL_VERSION,
   });
   rooms.push(rejoined);
-  rejoined.onMessage("*", () => {});
+  const resumedDoors = observeDoors(rejoined);
+  rejoined.onMessage("*", type => {
+    if (!["presence", "social", "events", "activity", "car", "motion", "traffic"].includes(String(type)))
+      doorFailures.push(new Error("unexpected message after resume: " + type));
+  });
+  await until(() => !!resumedDoors.authority, "fresh door history after resume");
+  assert.equal(resumedDoors.initial!.worldEpoch, doorsB.initial!.worldEpoch);
+  assert.notEqual(resumedDoors.initial!.states, doorsA.initial!.states);
+  assert.deepEqual(resumedDoors.initial!.states, doorsB.initial!.states);
   await until(() => stateB.players.length === 2, "public count follows resume");
   assert.deepEqual(await (await fetch(endpoint + "/api/presence")).json(), { online: 2 });
   evidence.checks.push("public aggregate follows join, leave and resume without exposing identities");
@@ -500,6 +624,9 @@ try {
   evidence.checks.push(
     "singleton, event ownership, session resume and public weather verified",
   );
+  checkDoors();
+  evidence.checks.push(`Verified ${CAD_DOOR_DEFINITIONS.length} doors for two clients, observer resync and resume`);
+  console.log(evidence.checks.at(-1));
   evidence.completed = true;
   console.log(
     "PASS: singleton world, guest boundary, two clients, walking, physical car W/A/D/brake/reverse/exit/re-entry on native DMR and authored assets, global/DM chat, consent, explicit blocking rejection, event ownership, session resume and weather endpoint.",
@@ -517,4 +644,5 @@ try {
 } finally {
   inputs?.dispose();
   for (const r of rooms) await r.leave();
+  if (evidence.completed) checkDoors();
 }

@@ -73,12 +73,13 @@ export function installFixtureDoorHistory(game: Game, inputTickBase = 0) {
     lastDoorResync: -Infinity,
     cadBuildings: {
       setDoorStates(states: readonly CadDoorState[]) {
-        assert.equal(states.length, CAD_DOOR_DEFINITIONS.length);
+        const complete = states.length === CAD_DOOR_DEFINITIONS.length;
+        if (complete) rendered.clear();
+        else assert.equal(rendered.size, CAD_DOOR_DEFINITIONS.length);
         assert.equal(
           new Set(states.map((state) => state.id)).size,
           states.length,
         );
-        rendered.clear();
         for (const state of states) {
           assert.equal(
             game.sim.doorPhysics.isOpen(state.id),
@@ -86,6 +87,10 @@ export function installFixtureDoorHistory(game: Game, inputTickBase = 0) {
             "renderer receives the exact state already applied to shared physics",
           );
           rendered.set(state.id, { ...state });
+        }
+        assert.equal(rendered.size, CAD_DOOR_DEFINITIONS.length);
+        for (const { id } of CAD_DOOR_DEFINITIONS) {
+          assert.equal(rendered.get(id)?.open, game.sim.doorPhysics.isOpen(id));
         }
       },
     },

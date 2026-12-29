@@ -211,7 +211,10 @@ test("standalone and instancing are forwarded once; readiness failures keep thei
     f.mesh.lightSources.splice(0, f.mesh.lightSources.length, f.hemi, f.point);
     let calls = 0;
     f.material.isReadyForSubMesh = function (_mesh, _sub, instances) {
-      calls++; assert.equal(this, f.material); assert.equal(instances, true); return true;
+      calls++; assert.equal(this, f.material); assert.equal(instances, true);
+      // A standalone shadow in 9.40 readies its own render-pass slot.
+      f.material.onEffectCreatedObservable.notifyObservers({effect:f.original, subMesh:f.subMesh});
+      return true;
     };
     assert.equal(f.wrapper.standalone, true);
     assert.equal(f.ready(true), true);

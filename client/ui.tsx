@@ -1,4 +1,8 @@
 import { HudIcon } from "./hud-icons";
+import { RacePanel } from "./race/panel";
+import "./race/race.css";
+import { RaceSession } from "./race/session";
+import type { RaceEvent } from "../shared/race/contract";
 import { WelcomeScreen } from "./welcome-screen";
 import { readAccount, saveAccountProfile, type AccountStatus } from "./account";
 import { GraphicsSettingsPanel, GraphicsSettingsDialog, GraphicsApplyingOverlay, graphicsModeLabel } from "./graphics-settings";
@@ -34,6 +38,8 @@ import { WorldDock } from "./world-dock";
 import { PlayerChat, readChatPreferences, usePlayerChat, type ChatMode } from "./player-chat";
 import "./player-chat.css";
 import { HudWeather } from "./hud-status";
+import { DrivingHud, FootContext, hudFrame, signedKmh, jetState } from "./hud-driving";
+import { HudSettingsPanel, hudAttributes, useHudSettings } from "./hud-settings";
 import {
   LIGHTING_PREVIEWS,
   isLightingPreviewMode,
@@ -71,7 +77,7 @@ import { Journal } from "./journal";
 import { entryForPlace } from "../shared/journal";
 import { EmoteMenu } from "./emote-menu";
 import { EMOTES, type WorldSelection } from "./interaction";
-import { useState, useEffect, useRef, useMemo, useCallback } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback, useReducer, useSyncExternalStore } from "react";
 import { Client, type Room } from "@colyseus/sdk";
 import type { DriveWireSocket } from "./drive-wire-socket";
 import {
@@ -96,7 +102,7 @@ import {
 import { sanitizeProfile } from "../shared/profile";
 import { projectLocalBenchmark } from "../shared/local-benchmark";
 import { PLACES, HUNT_POINTS } from "../shared/world";
-import type { Game, GameStats, Benchmark } from "./game";
+import type { Game, Benchmark } from "./game";
 import {
   createRenderPreferences,
   parseRenderPreferences,
@@ -360,10 +366,12 @@ export function App() {
     [team, setTeam] = useState("lime"),
     [answerSent, setAnswerSent] = useState(-1),
     [now, setNow] = useState(Date.now()),
-    [stats, setStats] = useState<GameStats | null>(null),
     [weather, setWeather] = useState<Weather | null>(null),
     [toast, setToast] = useState(""),
     [connected, setConnected] = useState(false);
+  const [stats, setStats] = useReducer(hudFrame, null);
+  const [hud, updateHud] = useHudSettings();
+  const overlay = useMemo(() => hudAttributes(hud), [hud]);
   const [renderPreferences, setRenderPreferences] = useState<RenderPreferences>(readRenderPreferences);
   const renderPreferencesRef = useRef(renderPreferences);
   renderPreferencesRef.current = renderPreferences;
@@ -372,7 +380,6 @@ export function App() {
   graphicsStateRef.current = graphicsState;
   const [graphicsOpen, setGraphicsOpen] = useState(false);
   const graphicsApplyOwner = useRef<Game | null>(null);
-  const cadLocation = /^b0?([16]):([pn])(\d{2})$/.exec(stats?.zone ?? "");
   useEffect(() => {
     try {
       localStorage.setItem(
@@ -430,6 +437,7 @@ export function App() {
   }, []);
   const cancelGraphicsApply = useCallback(() => graphicsApplyOwner.current?.cancelGraphicsApply(), []);
   const openFeedback = useCallback(() => {
+    if (game.current?.race?.isActive()) return;
     // Only one modal focus owner may remain active behind the native dialog.
     setGraphicsOpen(false);
     setJournalOpen(false);
@@ -545,6 +553,30 @@ export function App() {
     mapClose,
   );
   const notice = (message: string) => setToast(message);
+  const [race] = useState(() => new RaceSession(
+    message => {
+      if (!connectedRef.current || modeRef.current !== "multi" || !room.current) return false;
+      room.current.send("race", message);
+      return true;
+    },
+    active => {
+      if (active) {
+        setFeedbackOpen(false);
+        setPanel("");
+        setEmotesOpen(false);
+        setJournalOpen(false);
+        setShowForm(false);
+      }
+      game.current?.switchRace(active);
+      inputBuffer.current?.reset("prediction-reset");
+      authorityBufferRef.current?.reset();
+      bootstrapAuthorityRef.current = null;
+      setWorldSelection(null);
+      if (!active) canvas.current?.focus({ preventScroll: true });
+    },
+    notice,
+  ));
+  const racing = useSyncExternalStore(race.subscribe, race.isActive);
   const resetConnectionDiagnostics = () => {
     networkProbeRef.current?.reset();
     game.current?.networkTimeline.resetRttSelection();
@@ -701,12 +733,13 @@ export function App() {
     }
     let active = true;
     const timer = setInterval(() => {
-      if (!active || !connectedRef.current || game.current?.respawnPending) return;
+      if (!active || !connectedRef.current || game.current?.respawnPending || game.current?.race?.isActive()) return;
       if (room.current && modeRef.current === "multi" && game.current?.network && game.current.ready)
         game.current.serviceNetworkDuringFrameGap(performance.now());
       inputBuffer.current?.flush("timer");
     }, 1000 / 30);
     const probeTimer = setInterval(() => {
+      if (game.current?.race?.isActive()) return;
       const result = networkProbeRef.current?.poll({
         enabled:
           !!room.current?.connection?.isOpen && connectedRef.current && modeRef.current === "multi",
@@ -770,7 +803,7 @@ export function App() {
       window.removeEventListener("close-world-ui", close);
     };
   }, []);
-  chatOtherUiOpen.current = graphicsState.applying || feedbackOpen || journalOpen || emotesOpen || showForm || !!panel;
+  chatOtherUiOpen.current = racing || graphicsState.applying || feedbackOpen || journalOpen || emotesOpen || showForm || !!panel;
   const changeChatMode = useCallback((next: ChatMode) => {
     if (next === "expanded" && chatModeRef.current !== "expanded")
       chatBeforeExpand.current = chatModeRef.current;
@@ -785,7 +818,7 @@ export function App() {
       setChatMode("idle");
     }
     game.current?.setUiModal(chatOtherUiOpen.current || chatModeRef.current !== "idle");
-  }, [feedbackOpen, journalOpen, emotesOpen, showForm, panel, ready, graphicsState.applying, chatMode]);
+  }, [feedbackOpen, journalOpen, emotesOpen, showForm, panel, ready, graphicsState.applying, chatMode, racing]);
   useEffect(() => {
     const keyboard = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 ||
@@ -907,6 +940,7 @@ export function App() {
           inputBuffer.current?.reset("renderer-failure");
         };
         g.network = mode === "multi";
+        if (g.network) g.attachRace?.(race);
         if (import.meta.env.PROD && g.network)
           g.productionPlayback = new ProductionPlayback(CLIENT_BUILD_ID, () =>
             game.current === g && connectedRef.current && !!room.current && modeRef.current === "multi",
@@ -915,6 +949,7 @@ export function App() {
         syncNetworkStage(g);
         g.timeOverride = seasonPreviewRef.current.instant;
         g.setLocalId(idRef.current);
+        setStats(null);
         g.onStats = setStats;
         g.onGraphicsState = (value) => { if (!cancelled && game.current === g) setGraphicsState(value); };
         g.onBenchmark = (value) => {
@@ -1064,6 +1099,8 @@ export function App() {
     const callbacks = currentRoomCallbacks(r, () => room.current === r);
     let link: "connected" | "dropped" | "restoring" = "connected";
     callbacks.onDrop((code) => {
+      game.current?.race?.close();
+      game.current?.suspendDrivePresentation?.();
       link = "dropped";
       connectedRef.current = false;
       setConnected(false);
@@ -1146,6 +1183,14 @@ export function App() {
       setPlayers(data);
       game.current?.updatePlayers(data);
     });
+    callbacks.onMessage("race", (data: RaceEvent) => {
+      // When everyone races the main world's sequence number can stand
+      // still. Its fresh return keyframe may repeat the last sequence.
+      if (data.type === "left" && game.current?.race?.snapshot()?.frame.heat === data.heat)
+        motionDecoder.reset();
+      game.current?.race?.receive(data);
+    });
+    callbacks.onMessage("traffic", (data: unknown) => game.current?.receiveTraffic(data));
     callbacks.onMessage("motion", (wire: unknown) => {
       const receivedAtMs = wireTraceRef.current ? performance.timeOrigin + performance.now() : 0;
       const packet = motionDecoder.decode(wire);
@@ -1249,6 +1294,8 @@ export function App() {
       },
     );
     callbacks.onLeave((code) => {
+      game.current?.race?.close();
+      game.current?.suspendDrivePresentation?.();
       sessionDiagnostics.event("network-disconnected", { code });
       room.current = null;
       wireTraceRef.current?.dispose();
@@ -1615,7 +1662,8 @@ export function App() {
       </>
     );
   return (
-    <main className="game-shell" data-chat-mode={chatMode}>
+    <main className="game-shell" data-chat-mode={chatMode} data-racing={racing} {...overlay}
+      data-driving={stats?.vehicle ? (stats.driverView ? "cockpit" : "chase") : "foot"}>
       <canvas
         key={rendererGeneration}
         ref={canvas}
@@ -1648,6 +1696,10 @@ export function App() {
           chatReturnClick.current = false;
         }}
       />
+      {ready && mode === "multi" && connected && (
+        <RacePanel session={race} stats={stats} showEntry={!chatOtherUiOpen.current && chatMode === "idle"}
+          join={() => game.current?.interact()} english={feedbackLocale !== "cs"} />
+      )}
       {!ready && (
         <LoadingScreen key={rendererGeneration} stage={startupStage} locale={feedbackLocale}
           error={error ? localizeNotice(error) : undefined} onLeave={leave} onFeedback={openFeedback}
@@ -1758,31 +1810,15 @@ export function App() {
         </div>
       </header>
       <div className="scene-labels" data-label-layer aria-hidden="true" />
-      <div className="location-pill">
-        <span>↗</span>
-        <div>
-          <strong>
-            {cadLocation
-              ? t(cadLocation[2] === "p"
-                  ? "Blok {block} · {level}. podzemní podlaží"
-                  : "Blok {block} · {level}. nadzemní podlaží", {
-                    block: cadLocation[1], level: Number(cadLocation[3]),
-                  })
-              : stats?.zone.startsWith("b6")
-              ? t("Blok 6 · {level}. úroveň", {
-                  level: stats.zone.split(":")[1],
-                })
-              : t("Mezi bloky")}
-          </strong>
-          <small>
-            {stats?.vehicle
-              ? (stats.speed < -0.2 ? t("Zpátečka · ") : t("Za volantem · ")) +
-                Math.round(Math.abs(stats.speed) * 3.6) +
-                " km/h"
-              : t("Všechno je kousek pěšky")}
-          </small>
-        </div>
-      </div>
+      {stats?.vehicle && ready && !stats.driveSuspended && (mode === "guest" || connected) && (
+        <DrivingHud kmh={signedKmh(stats.speed)} name={stats.vehicleName}
+          jet={stats.flightAvailable ? jetState(stats, !!stats.charging) : undefined}
+          charge={stats.flightAvailable ? stats.jetCharge : undefined}
+          cockpit={stats.driverView} showDetails={hud.details} />
+      )}
+      {ready && hud.details && stats && !stats.vehicle && (
+        <FootContext zone={stats.zone} car={stats.vehicleName} />
+      )}
       {mode === "multi" && !connected && (
         <button className="reconnect primary" onClick={reconnect}>
           {t("Obnovit spojení")}
@@ -1824,33 +1860,35 @@ export function App() {
         <button type="button" className="chat-map-toggle" onClick={() => togglePanel("map")} aria-label={t("Mapa")}>
           <HudIcon name="map" />{t("Mapa")}
         </button>
-        <div className="minimap-frame">
-        <MapView
-          self={stats || undefined}
-          players={
-            mode === "multi" ? players.filter((p) => p.id !== selfId) : []
-          }
-          selected={selectedPlace}
-          waypoint={mapWaypoint}
-          planRoute={ready ? game.current?.planMapRoute : undefined}
-          onClearDestination={clearMapDestination}
-          onPlace={(id) => chooseMapPlace(id, true)}
-          onPlayer={(id) => game.current?.selectTarget({ kind: "player", id })}
-        />
-        <span
-          className="minimap-attribution"
-          title={t(
-            "Mapa © OpenStreetMap · ODbL. Prostorová předloha © IPR Praha · CC BY · 2023",
-          )}
-        >
-          © OSM / IPR
-        </span>
-        </div>
+        {hud.minimap && (
+          <div className="minimap-frame">
+            <MapView
+              self={stats || undefined}
+              players={
+                mode === "multi" ? players.filter((p) => p.id !== selfId) : []
+              }
+              selected={selectedPlace}
+              waypoint={mapWaypoint}
+              planRoute={ready ? game.current?.planMapRoute : undefined}
+              onClearDestination={clearMapDestination}
+              onPlace={(id) => chooseMapPlace(id, true)}
+              onPlayer={(id) => game.current?.selectTarget({ kind: "player", id })}
+            />
+            <span
+              className="minimap-attribution"
+              title={t(
+                "Mapa © OpenStreetMap · ODbL. Prostorová předloha © IPR Praha · CC BY · 2023",
+              )}
+            >
+              © OSM / IPR
+            </span>
+          </div>
+        )}
       </div>
       <div
         className="controls world-keybar"
         title={t(
-          "Levé kliknutí vybere cíl. Tažení levým nebo pravým tlačítkem otáčí kameru, kolečko přibližuje. Esc zavře nabídku nebo uvolní myš.",
+          "Pěšky vybíráš cíl levým tlačítkem. V autě přepíná V kameru. V kabině levým kliknutím zapneš nebo vypneš rozhlížení, Esc uvolní kurzor.",
         )}
       >
         <button
@@ -1879,7 +1917,7 @@ export function App() {
             {t("Rychlá gesta (G)")}
           </span>
         </button>{" "}
-        <span className="fps">{stats?.fps || "—"} FPS</span>
+        {hud.details && <span className="fps">{stats?.fps || "—"} FPS</span>}
       </div>
       <button
         className="hud-flashlight"
@@ -1893,7 +1931,13 @@ export function App() {
         <kbd>F</kbd>
       </button>
       {stats?.hint && (
-        <div className="interaction">{localizeNotice(stats.hint)}</div>
+        <div className="interaction" role="status">
+          <span>{localizeNotice(stats.hint)}</span>
+          {hud.details && stats.vehicle && <span className="drive-help">
+            {stats.driverView ? t("Klik · rozhlížení / návrat") : t("V · kokpit")}
+            {stats.flightAvailable && !stats.driverView && !stats.flying && t(" · Shift · trysky")}
+          </span>}
+        </div>
       )}
       {toast && (
         <div className="toast" role="status">
@@ -2747,6 +2791,7 @@ export function App() {
             {panel === "settings" && (
               <>
                 <LanguagePicker />
+                <HudSettingsPanel settings={hud} onChange={updateHud} />
                 {mode === "multi" && <fieldset className="player-chat-settings">
                   <legend>{t("Chat")}</legend>
                   <label>{t("Náhled chatu")}
@@ -3077,12 +3122,22 @@ export function App() {
                 <h3>{t("Ovládání")}</h3>
                 <p className="small muted">
                   {t(
-                    "W / S vpřed a vzad · A / D chůze doleva a doprava podle kamery, v autě zatáčení · tažení levým nebo pravým tlačítkem otáčí kameru · krátké levé kliknutí vybere postavu nebo značku · kolečko přiblíží pohled · Shift běh · mezerník skok / ruční brzda · E interakce · V pohled · R návrat · M mapa · J deník · G gesta (1–4) · Esc zavře nabídku nebo zruší výběr. V první osobě klikni do hry pro rozhlížení, Esc uvolní kurzor.",
+                    "W / S pohyb · A / D doleva a doprava · Shift běh · mezerník skok · E interakce · R návrat · M mapa · J deník · G gesta (1–4) · Esc zavře nabídku nebo uvolní kurzor. Pěšky se díváš z první osoby. Kliknutím zachytíš myš, dalším kliknutím vybereš cíl uprostřed obrazu. Rozhlížet se dá i tažením pravým tlačítkem.",
                   )}
                 </p>
                 <p className="small muted">
                   {t(
-                    "V autě W přidává plyn, S nejdřív brzdí a po zastavení couvá. A/D zatáčí volantem nezávisle na pohledu myši. Mezerník brzdí zadní kola. E vystoupí až po zastavení na bezpečném místě. Tažením myši se rozhlédneš; při stání zůstane pohled natočený, za jízdy se po chvíli vrátí. V přepíná tři vzdálenosti vnější kamery auta.",
+                    "V autě W přidává plyn, S brzdí a po zastavení couvá. A/D zatáčí, mezerník přibrzdí zadní kola pro smyk. Po zastavení vystoupíš klávesou E.",
+                  )}
+                </p>
+                <p className="small muted">
+                  {t(
+                    "Klávesou V přepínáš kabinu a vnější pohled. V kabině klikni levým tlačítkem a rozhlížej se myší bez držení. Dalším kliknutím nebo Esc se podíváš dopředu a uvolníš kurzor. Vně auta měníš vzdálenost kolečkem.",
+                  )}
+                </p>
+                <p className="small muted">
+                  {t(
+                    "Roadster má omezenou zásobu energie. Drž Shift pro tah a vzlet, W/S řídí tah vpřed a vzad, A/D zatáčí. Ve vyšší poloze uděláš výkrut klávesami Q/X. Mezerník přeruší tah pro přistání. Na zemi uvolni Shift pro dobití trysek.",
                   )}
                 </p>
                 <p className="small muted">

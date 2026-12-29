@@ -258,6 +258,8 @@ prototype.updateCameraFollow = function (this: Game, ...args: any[]) {
       camera = state.camera;
     this.camera.position.set(camera.x, camera.y, camera.z);
     this.camera.fov = camera.fov;
+    // Legacy firstPerson describes the recorded target only. Driving always
+    // used the exterior target, regardless of the stored walking preference.
     this.camera.setTarget(
       camera.firstPerson && !state.vehicle
         ? new Vector3(
@@ -312,7 +314,6 @@ prototype.frame = function (this: Game) {
       this.pitch = state.camera.pitch;
       (this as any).lastCameraInput = now;
       this.distance = state.camera.distance;
-      this.firstPerson = state.camera.firstPerson;
       if (this.flashlightOn !== state.flashlight && !state.vehicle)
         this.toggleFlashlight();
       lastState = state;

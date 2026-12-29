@@ -141,6 +141,17 @@ test("an explicitly masked key skips only the duplicate cloud attenuation and pr
   assert.equal(campusShadowResponse("sun", -0.8, 1, 1, 0, true).enabled, true);
 });
 
+test("frame priority suppresses only the lunar shadow across cloud edges", () => {
+  for (const intensity of [0, .0005, .002, .025, 1]) {
+    const args = [-.8, intensity, .6, 0, true] as const;
+    for (const source of ["sun", "none"] as const)
+      assert.deepEqual(campusShadowResponse(source,...args,true), campusShadowResponse(source,...args));
+    assert.deepEqual(campusShadowResponse("moon",...args,true),
+      {enabled:false,strength:0,darkness:1});
+  }
+  assert(campusShadowResponse("moon",-.8,.025,.6,0,true,false).enabled);
+});
+
 test("cloud-mask crossings toggle and refresh the existing shadow map immediately for sun and moon", (t) => {
   const { scene, light, atmosphere, input, filter } = fixture(t);
   const caster = MeshBuilder.CreateBox(

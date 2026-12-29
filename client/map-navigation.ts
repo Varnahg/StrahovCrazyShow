@@ -10,7 +10,8 @@ import {
   isClosedStadiumInterior,
   STADIUM_CLOSED_BOUNDARY,
 } from "../shared/landmark-reality";
-import { CAD_B6_ENTRY } from "../shared/cad-buildings";
+import { CAD_B6_ENTRY, DORM_COPIES } from "../shared/cad-buildings";
+import { cadLocalToWorld, cadWorldToLocal } from "../shared/cad-building-geometry";
 import type { MapPoint } from "./minimap-math";
 import type { NavigationClearance } from "./navigation-physics";
 
@@ -67,13 +68,18 @@ const point = (p: StreetPoint): MapPoint => ({ x: p[0], z: p[1] });
 const copyPoint = (p: MapPoint): MapPoint => ({ x: p.x, z: p.z });
 // The shared entry is already in world coordinates. Stop on the source grade
 // just before its measured first stair front, not at the old schematic route.
-const b6Approach = (() => {
+const dormApproaches = (() => {
   const { start, end } = CAD_B6_ENTRY;
   const length = distance(start, end);
-  return {
+  const b6 = {
     x: start.x - (0.6 * (end.x - start.x)) / length,
     z: start.z - (0.6 * (end.z - start.z)) / length,
   };
+  const local = cadWorldToLocal({ ...b6, y: start.y }, CAD_B6_ENTRY.building.placement);
+  const copies = new Map<string, MapPoint>();
+  for (const asset of DORM_COPIES)
+    copies.set(asset.osmId, cadLocalToWorld(local, asset.placement));
+  return { b6, copies };
 })();
 const outsideStadiumBounds = (p: MapPoint) =>
   p.x < stadiumBounds.minX ||
@@ -174,7 +180,9 @@ export function resolveNavigationTarget(target: NavigationTarget) {
     target.id === "club6" ||
     building?.name.endsWith("blok 6")
   )
-    return { point: copyPoint(b6Approach), toEntrance: true };
+    return { point: copyPoint(dormApproaches.b6), toEntrance: true };
+  const approach = building && dormApproaches.copies.get(building.id);
+  if (approach) return { point: copyPoint(approach), toEntrance: true };
   const entrance =
     building && COMMON_DORM_ENTRANCES.find((e) => e.buildingId === building.id);
   if (entrance)

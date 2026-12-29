@@ -3,6 +3,7 @@ import { VertexData } from "@babylonjs/core/Meshes/mesh.vertexData";
 import type { Geometry } from "@babylonjs/core/Meshes/geometry";
 import { Material } from "@babylonjs/core/Materials/material";
 import { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial";
+import { AvatarMaterial } from "./initial-avatar-material";
 import { Texture } from "@babylonjs/core/Materials/Textures/texture";
 import { BoundingInfo } from "@babylonjs/core/Culling/boundingInfo";
 import { Vector3 } from "@babylonjs/core/Maths/math.vector";
@@ -79,9 +80,7 @@ function materialFor(
     maps = { normal, ao };
     cache.textures.set(family, maps);
   }
-  const material = new PBRMaterial("CC0 student garment " + key, scene);
-  // Configure this new material before sharing it with the cache or meshes.
-  material.atomicMaterialsUpdate(() => {
+  const material = new AvatarMaterial("CC0 student garment " + key, scene, (material) => {
     material.albedoColor = Color3.FromHexString(color).toLinearSpace();
     material.metallic = 0;
     material.roughness = part === "trousers" ? 0.94 : 0.88;

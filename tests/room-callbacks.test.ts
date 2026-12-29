@@ -472,6 +472,14 @@ function fixture() {
     network: true,
     canvas: { dataset: {} },
     localPlayer: { id: "self" },
+    race: {
+      isActive: () => false,
+      receive(event: unknown) {
+        effects.push("race.receive");
+        state.raceEvent = event;
+      },
+      close() {},
+    },
     networkTimeline: {
       setRtt: (value: number, measuredAt?: number) => {
         state.rttMs = value;
@@ -486,6 +494,7 @@ function fixture() {
     "setUiModal",
     "resetDiagnosticContext",
     "updatePlayers",
+    "receiveTraffic",
     "syncMotion",
     "reconcile",
     "setFound",
@@ -738,6 +747,8 @@ function payloads(id = "self") {
     doorResult: {...doorIdentity,status:"rejected",reason:"occupied",requestId:1,revision:1},
     welcome: { id, players: [player], events: [], activity: { hunt: [] }, playerChatVersion: 1 },
     presence: [player],
+    race: { type: "error", reason: "fixture" },
+    traffic: { tick: 23, vehicles: [] },
     motion: new MotionEncoder().encode({
       time: 1000,
       tick: 1,
@@ -786,6 +797,14 @@ test("every current room UI subscription still applies its message", () => {
   for (const [type, data] of Object.entries(payloads())) {
     ui.effects.length = 0;
     room.message(type, data);
+    if (type === "race") {
+      assert.deepEqual(ui.effects, ["race.receive"]);
+      assert.equal(ui.state.raceEvent, data);
+    }
+    if (type === "traffic") {
+      assert.deepEqual(ui.effects, ["game.receiveTraffic"]);
+      assert.equal(ui.state["game.receiveTraffic"][0], data);
+    }
     if (type === "networkProbe")
       assert.equal(
         ui.networkProbeRef.current.snapshot().predictionRoundTripMs,
@@ -932,6 +951,28 @@ test("replaced room cannot alter the current session, emit notices/rewards, or r
   assert.equal(ui.state.messages.at(-1).text, "new session");
   newRoom.error();
   assert.equal(ui.state.notice, "socket error");
+});
+
+test("only a current drop or leave suspends driving before room state is cleared", () => {
+  const ui = fixture(), old = new FakeRoom(), current = new FakeRoom();
+  const suspended: boolean[] = [];
+  ui.game.suspendDrivePresentation = () => {
+    assert.equal(ui.room.current, current);
+    suspended.push(ui.connectedRef.current);
+  };
+  ui.bind(old);
+  ui.bind(current);
+  old.dropCallbacks.forEach(cb => cb(1006));
+  old.close();
+  assert.deepEqual(suspended, []);
+  current.dropCallbacks.forEach(cb => cb(1006));
+  assert.deepEqual(suspended, [true]);
+  current.reconnectCallbacks.forEach(cb => cb());
+  assert.deepEqual(suspended, [true]);
+  current.message("authoritative", payloads().authoritative);
+  current.close();
+  current.close();
+  assert.deepEqual(suspended, [true, true]);
 });
 
 test("current onLeave disconnects once and ignores subsequent retained messages and errors", () => {

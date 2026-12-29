@@ -4,22 +4,39 @@ import type { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
 import type { Texture } from "@babylonjs/core/Materials/Textures/texture";
 import type { Scene } from "@babylonjs/core/scene";
-import { CAD_BUILDINGS } from "../shared/cad-buildings";
-import { cadLocalToWorld } from "../shared/cad-building-geometry";
+import { CAD_B6_ENTRY, DORM_COPIES } from "../shared/cad-buildings";
+import { cadLocalToWorld, type CadPlacement } from "../shared/cad-building-geometry";
 import { entryForFacade } from "../shared/landmark-reality";
 import type { Building } from "../shared/types";
 import type { Batch, RealityEdge } from "./architecture-reality";
 import { blockSixTemplate, dormitoryWalls, type Elevation, type WallSpan } from "./block-six-template";
-import { attachWorldAssetNode } from "./world-asset-identity";
+import { attachWorldAssetNode, disposeEmptyWorldAssetRoots, getWorldAssetRoot } from "./world-asset-identity";
 
 type MakeTexture = (scene: Scene, name: string, width: number, height: number,
   paint: (ctx: CanvasRenderingContext2D) => void) => Texture | null;
 type Point = [number, number, number];
+type MakeBatch = (name: string, material: StandardMaterial) => Batch;
+type NumberedBuilding = { osmId: string; placement: CadPlacement };
 const width = 2048, height = 1024, pixels = 22, storeysHeight = 18;
 const blocks = [2, 3, 4, 5, 6, 7, 8, 9, 10];
 const signX = (block: number) => 12 + blocks.indexOf(block) * 112;
+const facadeSigns = { width, height, top: 852 };
+const cadSigns = { width: 1024, height: 256, top: 56 };
 const uv = (x0: number, y0: number, x1: number, y1: number) =>
   [x0 / width, 1 - y0 / height, x1 / width, 1 - y1 / height];
+
+function paintNumbers(ctx: CanvasRenderingContext2D, top: number) {
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (const block of blocks) {
+    const x = signX(block);
+    ctx.fillStyle = block === 4 || block === 7 ? "#175992" : "#70766e";
+    ctx.fillRect(x - 6, top, 108, 144);
+    ctx.fillStyle = "#f1f2e9";
+    ctx.font = block === 10 ? "bold 78px Arial" : "bold 104px Arial";
+    ctx.fillText(String(block), x + 48, top + 75);
+  }
+}
 
 /** One scene-owned pair of maps. Both levels use the same CAD coordinates,
  * bronze frames, muted service heads and illustrative night mask. */
@@ -85,17 +102,7 @@ function createAtlas(scene: Scene, texture: MakeTexture) {
         }
       });
     }
-    if (night) return;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    for (const block of blocks) {
-      const x = signX(block);
-      ctx.fillStyle = block === 4 || block === 7 ? "#175992" : "#70766e";
-      ctx.fillRect(x - 6, 852, 108, 144);
-      ctx.fillStyle = "#f1f2e9";
-      ctx.font = block === 10 ? "bold 78px Arial" : "bold 104px Arial";
-      ctx.fillText(String(block), x + 48, 927);
-    }
+    if (!night) paintNumbers(ctx, facadeSigns.top);
   };
   const material = new StandardMaterial("reality B6 exterior atlas", scene);
   material.diffuseTexture = texture(scene, "B6 shared facades", width, height, paint(false));
@@ -160,17 +167,57 @@ function drawWall(target: Batch, wall: WallSpan, atlas: Atlas, base: number, nea
 }
 
 function addNumber(target: Batch, edge: Pick<RealityEdge, "a" | "tx" | "tz" | "nx" | "nz">,
-  block: number, u: number, y: number) {
+  block: number, u: number, y: number, signs = facadeSigns) {
   const point = (d: number, h: number): Point =>
     [edge.a[0] + edge.tx * d + edge.nx * 0.025, h, edge.a[1] + edge.tz * d + edge.nz * 0.025];
-  const x = signX(block);
+  const x = signX(block), { width, height, top } = signs;
   // Looking at the building, the OSM tangent points to the viewer's left.
   target.quad(point(u - 0.6, y), point(u + 0.6, y), point(u + 0.6, y + 1.6), point(u - 0.6, y + 1.6),
-    [edge.nx, 0, edge.nz], uv(x + 96, 988, x, 860));
+    [edge.nx, 0, edge.nz], [(x + 96) / width, 1 - (top + 136) / height, x / width, 1 - (top + 8) / height]);
+}
+
+// b06:n04:wall:plaster, directly above the main entrance. Attach to the
+// building's world root, outside the swappable near/far CAD containers.
+function cadNumber(scene: Scene, root: TransformNode, asset: NumberedBuilding, block: number,
+  createBatch: MakeBatch, material: StandardMaterial, signs: typeof facadeSigns) {
+  const sign = createBatch("reality " + asset.osmId + " wall number " + block, material);
+  const a = cadLocalToWorld({ x: 13.77, y: 0, z: 21.943 }, asset.placement);
+  const b = cadLocalToWorld({ x: 8.243, y: 0, z: 22.621 }, asset.placement);
+  const length = Math.hypot(b.x - a.x, b.z - a.z);
+  const tx = (b.x - a.x) / length, tz = (b.z - a.z) / length;
+  addNumber(sign, { a: [a.x, a.z], tx, tz, nx: tz, nz: -tx }, block, length / 2, a.y + 9.8, signs);
+  const mesh = sign.mesh(scene)!;
+  mesh.metadata = { sourcePack: "architecture-reality", templateBlock: 6, block, wallNumber: block, lod: "both" };
+  return attachWorldAssetNode(mesh, root);
+}
+
+export function createCadDormNumbers(scene: Scene, originalRoot: TransformNode, texture: MakeTexture,
+  createBatch: MakeBatch) {
+  const material = new StandardMaterial("reality CAD dormitory numbers", scene);
+  material.diffuseTexture = texture(scene, "CAD dormitory numbers", cadSigns.width, cadSigns.height, ctx => {
+    ctx.fillStyle = "#9fa199";
+    ctx.fillRect(0, 0, cadSigns.width, cadSigns.height);
+    paintNumbers(ctx, cadSigns.top);
+  });
+  const roots: TransformNode[] = [];
+  const meshes = [cadNumber(scene, originalRoot, CAD_B6_ENTRY.building, 6, createBatch, material, cadSigns)];
+  for (const asset of DORM_COPIES) {
+    const root = getWorldAssetRoot(scene, asset.identity, asset.placement.translation);
+    roots.push(root);
+    meshes.push(cadNumber(scene, root, asset, asset.block, createBatch, material, cadSigns));
+  }
+  return {
+    triangles: meshes.reduce((sum, mesh) => sum + mesh.getTotalIndices() / 3, 0),
+    dispose() {
+      for (const mesh of meshes) mesh.dispose();
+      material.dispose(false, true);
+      disposeEmptyWorldAssetRoots(roots);
+    },
+  };
 }
 
 export function createDormitoryInstances(scene: Scene, texture: MakeTexture,
-  createBatch: (name: string, material: StandardMaterial) => Batch) {
+  createBatch: MakeBatch) {
   let atlas: Atlas | undefined;
   const sources = new Map<string, Mesh>();
   const metrics = { templateBlock: 6, source: "shared/data/cad-buildings/b06.json",
@@ -178,20 +225,9 @@ export function createDormitoryInstances(scene: Scene, texture: MakeTexture,
   return {
     metrics,
     numberOriginal(root: TransformNode) {
-      // b06:n04:wall:plaster, north reception face of the actual CAD model.
-      // The game turns off floating place labels. Keep this plaque fixed to
-      // the original wall above the entrance for either of its render LODs.
-      const b6 = CAD_BUILDINGS.find(asset => asset.id === "b06")!;
-      const a = cadLocalToWorld({ x: 13.77, y: 0, z: 21.943 }, b6.placement);
-      const b = cadLocalToWorld({ x: 8.243, y: 0, z: 22.621 }, b6.placement);
-      const length = Math.hypot(b.x - a.x, b.z - a.z);
-      const tx = (b.x - a.x) / length, tz = (b.z - a.z) / length;
+      const b6 = CAD_B6_ENTRY.building;
       const maps = atlas ??= createAtlas(scene, texture);
-      const sign = createBatch("reality " + b6.osmId + " wall number 6", maps.material);
-      addNumber(sign, { a: [a.x, a.z], tx, tz, nx: tz, nz: -tx }, 6, length / 2, a.y + 9.8);
-      const mesh = sign.mesh(scene)!;
-      mesh.metadata = { sourcePack: "architecture-reality", templateBlock: 6, block: 6, wallNumber: 6, lod: "both" };
-      return attachWorldAssetNode(mesh, root);
+      return cadNumber(scene, root, b6, 6, createBatch, maps.material, facadeSigns);
     },
     build(block: number | null | undefined, building: Building, edges: RealityEdge[], base: number, root: TransformNode,
       batch: (material: StandardMaterial, far: boolean) => Batch) {

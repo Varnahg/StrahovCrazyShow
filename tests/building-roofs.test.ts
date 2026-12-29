@@ -6,6 +6,7 @@ import { Scene } from "@babylonjs/core/scene";
 import { VertexBuffer } from "@babylonjs/core/Buffers/buffer";
 import { Vector3 } from "@babylonjs/core/Maths/math.vector";
 import { Simulation, initPhysics } from "../shared/simulation";
+import { rotateVehicleVector } from "../shared/vehicle";
 import { buildingRoofGeometry } from "../shared/building-roofs";
 import { BUILDINGS, buildingArchitecture } from "../shared/world";
 import { buildingBaseHeight, drapeTriangles } from "../shared/terrain";
@@ -16,13 +17,42 @@ import {
 } from "../shared/landmark-reality";
 import { buildCampusExteriorPlan } from "../shared/campus-exterior";
 import { buildArchitectureReality } from "../client/architecture-reality";
-import { CAD_BUILDINGS } from "../shared/cad-buildings";
+import { CAD_BUILDINGS, cadLevelHeight } from "../shared/cad-buildings";
 import { cadWorldToLocal, cadSurfaceHeightAtXZ } from "../shared/cad-building-geometry";
+import { DORM_COPIES_ENABLED } from "../shared/dorm-mode";
+import { DORM_PLACEMENTS } from "../shared/dorm-placements";
 await initPhysics();
 const building = BUILDINGS.find((b) => b.id === "53921692")!;
 const baseY = buildingBaseHeight(building.points);
 const roof = buildingRoofGeometry(building, baseY)!;
 const incident = { x: 154.1723175048828, z: -125.22493743896484 };
+
+function chassisTop({ collider }: Simulation["car"]) {
+  assert.equal(collider.shapeType(), RAPIER.ShapeType.Cuboid);
+  const half = collider.halfExtents();
+  assert.ok(half);
+  const q = collider.rotation();
+  // The highest corner combines the upward projections of all three
+  // half-axes. The chassis can pitch or roll on impact.
+  return collider.translation().y
+    + Math.abs(rotateVehicleVector(q, { x: half.x, y: 0, z: 0 }).y)
+    + Math.abs(rotateVehicleVector(q, { x: 0, y: half.y, z: 0 }).y)
+    + Math.abs(rotateVehicleVector(q, { x: 0, y: 0, z: half.z }).y);
+}
+
+function maximumChassisTop(sim: Simulation, steps: number) {
+  const { car } = sim;
+  assert.ok(
+    Math.abs(chassisTop(car) - car.position.y - car.model.height) < 1e-5,
+    "upright chassis must reach the selected model's full height",
+  );
+  let maximum = -Infinity;
+  for (let i = 0; i < steps; i++) {
+    sim.tick(0);
+    maximum = Math.max(maximum, chassisTop(car));
+  }
+  return maximum;
+}
 
 test("three roofs on steep ground clear the full terrain footprint and use the same collider elevation", () => {
   const sim = new Simulation();
@@ -109,11 +139,7 @@ test("actual B1 and market roofs stop the chassis from above and below without f
           { x: 0, y: direction < 0 ? -8 : 25, z: 0 },
           true,
         );
-        let maximumTop = -Infinity;
-        for (let i = 0; i < 60; i++) {
-          sim.tick(0);
-          maximumTop = Math.max(maximumTop, sim.car.position.y + 1.56);
-        }
+        const maximumTop = maximumChassisTop(sim, 60);
         if (direction < 0)
           assert.ok(
             sim.car.position.y > surfaceY - 0.1,
@@ -122,7 +148,7 @@ test("actual B1 and market roofs stop the chassis from above and below without f
         else
           assert.ok(
             maximumTop < surfaceY + 0.08,
-            `${point.id} penetrated underside`,
+            `${point.id} underside penetration ${maximumTop - surfaceY}m`,
           );
       }
     }
@@ -194,7 +220,7 @@ test("OSM53921692 previously missed roof ray and car now collide at the exact re
     sim.car.body.setLinvel({ x: 0, y: -8, z: 0 }, true);
     for (let i = 0; i < 90; i++) sim.tick(0);
     assert.ok(
-      sim.car.position.y + 1.56 < roof.y,
+      chassisTop(sim.car) < roof.y,
       "removing only the previously missing roof reproduces the fall-through",
     );
     console.log("OSM53921692 roof reproduction", {
@@ -220,14 +246,10 @@ test("shared roof remains two-sided for the chassis and blocks an oblique upward
       sim.car.reset({ ...incident, y: roof.y - 2 }, 0);
       sim.car.unpark("under-roof");
       sim.car.body.setLinvel({ x: horizontal, y: vertical, z: 0 }, true);
-      let maxY = -Infinity;
-      for (let i = 0; i < 25; i++) {
-        sim.tick(0);
-        maxY = Math.max(maxY, sim.car.position.y + 1.56);
-      }
+      const maxY = maximumChassisTop(sim, 25);
       assert.ok(
         maxY < roof.y + 0.08,
-        `underside penetration ${maxY - roof.y}m`,
+        `underside penetration ${maxY - roof.y}m at (${horizontal}, ${vertical}) m/s`,
       );
     } finally {
       sim.dispose();
@@ -277,10 +299,24 @@ test("roof rays follow the real slanted outline and its small recesses, with no 
         }
       }
     }
+    // Each CAD copy must have its own physical slab instead of an OSM cap.
+    const copies = DORM_COPIES_ENABLED ? DORM_PLACEMENTS : [];
+    for (const { id, placement } of copies) {
+      const { x, z } = placement.translation;
+      const y = cadLevelHeight(id, "n07");
+      assert.ok(y !== undefined, `${id} CAD roof level`);
+      const hit = sim.world.castRay(
+        new RAPIER.Ray({ x, y: y + 0.5, z }, { x: 0, y: -1, z: 0 }),
+        1,
+        true,
+      );
+      assert.ok(hit && Math.abs(hit.timeOfImpact - 0.5) < 1e-5, `${id} CAD roof ray`);
+    }
     for (const b of BUILDINGS) {
       assert.equal(
         sim.buildingRoofColliders.has(b.id),
-        !!buildingRoofGeometry(b, buildingBaseHeight(b.points))?.indices.length,
+        !copies.some(copy => copy.osmId === b.id) &&
+          !!buildingRoofGeometry(b, buildingBaseHeight(b.points))?.indices.length,
         b.id,
       );
     }

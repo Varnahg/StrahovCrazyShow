@@ -30,13 +30,14 @@ async function owner(scene: Scene, kind: Kind, legacy = false) {
 const coreDefines = (defines: string) => defines.split("\n").filter(line => !/MATERIALPLUGIN_|STRAHOV_TREE_(WIND|SEASON|DIRECT_TRANSLUCENCY_TINT)/.test(line)).join("\n");
 
 for (const first of ["wind", "season"] as const) {
-  test(`default identity reproduces actual wrong Effect reuse (${first} first)`, async () => {
+  test(`Babylon 9.40 separates distinct uniform layouts even with the legacy plugin identity (${first} first)`, async () => {
     const engine = new ProcessingEngine(), scene = new Scene(engine); new FreeCamera("fixed", new Vector3(0, 1, -3), scene);
     try {
       const a = await owner(scene, first, true), b = await owner(scene, first === "wind" ? "season" : "wind", true);
-      assert.equal(a.defines, b.defines); assert.equal(a.effect, b.effect);
-      assert.equal(b.effect.vertexSourceCode.includes("treeGust"), first === "wind");
-      assert.equal(b.effect.fragmentSourceCode.includes("treeWarm"), first === "season");
+      assert.match(a.defines, /^#define MATERIALPLUGIN_UNIFORMLAYOUT /m);
+      assert.notEqual(a.defines, b.defines); assert.notEqual(a.effect, b.effect);
+      assert.equal(b.effect.vertexSourceCode.includes("treeGust"), first === "season");
+      assert.equal(b.effect.fragmentSourceCode.includes("treeWarm"), first === "wind");
     } finally { scene.dispose(); engine.dispose(); }
   });
   test(`production identity separates every tree combination and shares equal owners (${first} first)`, async () => {

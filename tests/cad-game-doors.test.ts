@@ -5,6 +5,7 @@ import ts from "typescript";
 import RAPIER from "@dimforge/rapier3d-compat";
 import { Vector3, Quaternion } from "@babylonjs/core/Maths/math.vector";
 import { readGameSource } from "./helpers/game-source";
+import { changedDoorStates } from "../client/door-snapshot";
 import {
   Actor,
   initPhysics,
@@ -199,8 +200,10 @@ function fixture(network = false) {
     Vector3,
     Quaternion,
     CAD_DOOR_DEFINITIONS: [door],
+    cadDoorCandidatesAt: () => [door],
     CAD_DOOR_DEFINITION_HASH: identity.definitionHash,
     CadDoorStateStore,
+    changedDoorStates,
     cadDoorPose,
     CAD_DOOR_INTERACTION_RANGE,
     FIXED_DT,

@@ -3,6 +3,8 @@ import { DefaultRenderingPipeline } from "@babylonjs/core/PostProcesses/RenderPi
 // loop can start before asynchronous model loading has completed.
 import "@babylonjs/core/PostProcesses/RenderPipeline/postProcessRenderPipelineManagerSceneComponent";
 import { ShadowGenerator } from "@babylonjs/core/Lights/Shadows/shadowGenerator";
+import { keepDayBeam, solarReceiverTrial } from "./light-layout";
+import { SolarReceiver } from "./solar-receiver";
 import { ShadowDepthWrapper } from "@babylonjs/core/Materials/shadowDepthWrapper";
 import { ImageProcessingConfiguration } from "@babylonjs/core/Materials/imageProcessingConfiguration";
 import { RawCubeTexture } from "@babylonjs/core/Materials/Textures/rawCubeTexture";
@@ -36,6 +38,9 @@ import {
 } from "./cinematic-art";
 import { installStaticSubmeshShadowCull } from "./static-submesh-shadows";
 import { SkyReflectionSampler } from "./sky-reflection";
+import { framePriority } from "./frame-priority";
+import { installPreviewGrade, previewGradeRequested } from "./gfx-grade";
+import { ShadowCandidates, shadowPlacementRevision } from "./shadow-candidates";
 export { skyReflectionData } from "./sky-reflection";
 
 const clamp = (value: number) =>
@@ -58,8 +63,12 @@ export function campusShadowResponse(
   cloud: number,
   rain = 0,
   cloudOcclusionApplied = false,
+  framePriorityView = false,
 ) {
   const lunar = source === "moon";
+  // Keep the directional light itself. Toggling a lunar shadow map as a
+  // cloud clears changes the shader variant of every visible receiver.
+  if (lunar && framePriorityView) return { enabled: false, strength: 0, darkness: 1 };
   const elevation = smooth(0.006, 0.065, -directionY);
   const direct = smooth(lunar ? 0.001 : 0.008, lunar ? 0.012 : 0.16, intensity);
   // The live key already contains the visible cloud-mask transmission. Other
@@ -895,8 +904,11 @@ export class CinematicAtmosphere {
   private addedMaterial: Observer<Material>;
   private removedMaterial: Observer<Material>;
   private shadowMap?: RenderTargetTexture;
+  private readonly solarReceiver = solarReceiverTrial ? new SolarReceiver() : undefined;
   private shadowPlanes = Frustum.GetPlanes(Matrix.Identity());
   private visibleCasters: AbstractMesh[] = [];
+  private rollingCasters?: ShadowCandidates;
+  private lastShadowPlacement = 0;
   private shadowsEnabled = false;
   private shadowSource: CelestialShadowSource = "none";
   private shadowFocus: ShadowFocus = {
@@ -992,6 +1004,7 @@ export class CinematicAtmosphere {
     this.shadowsRequested = features.shadows;
     this.postProcessesRequested = features.postProcesses;
     if (!features.shadows) {
+      this.solarReceiver?.resume();
       this.shadowsEnabled = false;
       this.sun.shadowEnabled = false;
       this.visibleCasters.length = 0;
@@ -1194,7 +1207,10 @@ export class CinematicAtmosphere {
       size = budget.shadowMapSize;
     if (this.shadowsRequested) {
       const shadow = this.ensureShadow(size);
-      if (shadow.mapSize !== size) shadow.mapSize = size;
+      if (shadow.mapSize !== size) {
+        this.solarReceiver?.resume();
+        shadow.mapSize = size;
+      }
       this.bindShadowMap();
       this.stats.shadowMapSize = size;
       shadow.filteringQuality = quality === "high"
@@ -1226,6 +1242,11 @@ export class CinematicAtmosphere {
         if (extractors.length !== 1)
           throw new Error("Expected one owned Babylon 9.30 bloom extractor before preparation.");
         installCampusBloomExtraction(extractors[0]);
+        if (engine.isWebGPU && previewGradeRequested(globalThis.location)) {
+          const merges = engine.postProcesses.filter(post =>
+            !existingPostProcesses.has(post) && post.getEffectName() === "bloomMerge");
+          if (merges.length === 1) installPreviewGrade(merges[0]);
+        }
         // Compile/attach the final chain once, rather than rebuilding for each
         // option above. Retain automatic updates after this initial transaction.
         this.pipeline.prepare();
@@ -1345,17 +1366,33 @@ export class CinematicAtmosphere {
       input.cloud,
       input.rain,
       input.cloudOcclusionApplied,
+      source === "moon" && framePriority(this.scene) && this.scene.activeCamera === this.camera,
     );
-    if (this.shadowsRequested) this.shadow?.setDarkness(response.darkness);
     const shadows = this.shadowsRequested && response.enabled && this.sun.isEnabled();
+    // Keep PCF declarations across unshadowed phases without enabling actual
+    // lunar shadows. A real solar pass always uses today's complete selection.
+    let standby = false;
+    if (this.solarReceiver) {
+      const target = !shadows && this.shadowsRequested && this.scene.shadowsEnabled &&
+        this.sun.isEnabled() && this.scene.activeCamera === this.camera && framePriority(this.scene) &&
+        keepDayBeam(this.scene) && !this.scene.getEngine().snapshotRendering && this.shadow?.usePercentageCloserFiltering
+        ? this.shadow.getShadowMap() : null;
+      if (target) {
+        const complete = this.solarReceiver.needsCandidates(target, this.scene.meshes.length, input.player.x, input.player.z);
+        if (complete) this.selectCasters(input);
+        this.solarReceiver.updateReceivers(this.scene, complete);
+        standby = this.solarReceiver.pause(target);
+      } else this.solarReceiver.resume();
+    }
+    if (this.shadowsRequested) this.shadow?.setDarkness(standby ? 1 : response.darkness);
     const shadowsStarted =
       shadows && (!this.shadowsEnabled || this.shadowSource !== source);
     this.shadowsEnabled = shadows;
     this.shadowSource = shadows ? source : "none";
     this.stats.shadowSource = this.shadowSource;
     this.stats.shadowStrength = shadows ? response.strength : 0;
-    this.stats.shadowDarkness = this.shadowsRequested ? response.darkness : 1;
-    this.sun.shadowEnabled = shadows;
+    this.stats.shadowDarkness = this.shadowsRequested && !standby ? response.darkness : 1;
+    this.sun.shadowEnabled = shadows || standby;
     if (shadows && this.shadow) {
       const { focus, direction } = writeSnappedShadowFocus(
         input.player,
@@ -1383,11 +1420,28 @@ export class CinematicAtmosphere {
       this.stats.bloomThreshold = bloom.threshold;
       this.stats.bloomWeight = bloom.weight;
     } else this.stats.bloomThreshold = this.stats.bloomWeight = 0;
+    const staged = shadows && framePriority(this.scene) && this.scene.activeCamera === this.camera;
+    const placement = shadows ? shadowPlacementRevision(this.scene) : this.lastShadowPlacement;
+    const refresh = qualityChanged || shadowsStarted || placement !== this.lastShadowPlacement;
+    this.lastShadowPlacement = placement;
+    const map = staged ? this.shadow?.getShadowMap() : null;
+    if (map) {
+      const rolling = this.rollingCasters ??= new ShadowCandidates();
+      this.stats.selectionMeshVisits += rolling.update(map, this.scene.meshes, input, dt,
+        refresh || this.timer > 0.4, casterKind);
+      this.stats.shadowCandidates = map.renderList?.length ?? 0;
+    } else if (this.rollingCasters) {
+      this.rollingCasters.reset();
+      this.rollingCasters = undefined;
+      this.timer = 1;
+    }
     this.timer += dt;
-    if (this.timer > 0.4 || qualityChanged || shadowsStarted) {
+    if (this.timer > 0.4 || refresh) {
       this.timer = 0;
       this.configureGlass();
-      if (shadows) this.selectCasters(input);
+      if (!map) {
+        if (shadows) this.selectCasters(input);
+      }
     }
     this.environmentTimer += dt;
     const top = this.scene.clearColor;
@@ -1419,6 +1473,8 @@ export class CinematicAtmosphere {
     if (this.disposed) return;
     this.disposed = true;
     this.cancelDiagnosticCapture?.();
+    this.solarReceiver?.dispose();
+    this.rollingCasters?.reset();
     this.scene.onNewMaterialAddedObservable.remove(this.addedMaterial);
     this.scene.onMaterialRemovedObservable.remove(this.removedMaterial);
     this.pendingGlass.clear();

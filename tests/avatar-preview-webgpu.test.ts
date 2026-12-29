@@ -21,7 +21,7 @@ function pinnedEndFrame(onFlush: () => void, onSubmit: () => void) {
   const state = {
     _endCurrentRenderPass: noop, _debugPopBeforeEndOfEncoder: noop,
     _debugPushAfterStartOfEncoder: noop, _snapshotRendering: { endFrame: noop },
-    _uploadEncoder: encoder(), _renderEncoder: encoder(), _commandBuffers: [],
+    _uploadEncoder: encoder(), _renderEncoder: encoder(), _commandBuffers: [], _submissionCount: 0, _notifySubmitted() {},
     _device: { queue: { submit: onSubmit }, createCommandEncoder: encoder },
     _uploadEncoderDescriptor: {}, _renderEncoderDescriptor: {},
     _debugMarkersEncoderGroups: [], _debugMarkersPassGroups: [],

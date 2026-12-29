@@ -5,7 +5,8 @@ import { createHash } from "node:crypto";
 import { CAD_B6_ENTRY } from "../shared/cad-buildings";
 import { COMMON_DORM_ENTRANCES } from "../shared/landmark-reality";
 import { findCampusWalkRoute } from "../shared/campus-routes";
-import { TRANSIT_FEED } from "../shared/transit";
+import TRANSIT_FEED from "../shared/data/transit.json";
+import { copyPassengerEntrances } from "../shared/transit-entrances";
 import { BUILDINGS } from "../shared/world";
 import {B6_ENTRY_PAVING,type StreetPoint} from "../shared/streets";
 
@@ -50,6 +51,12 @@ const files = [
   "shared/terrain-entities.ts",
   "shared/quaternion.ts",
   "shared/data/transit.json",
+  "shared/dorm-placements.ts",
+  "shared/dorm-mode.ts",
+  "shared/dorm-access.ts",
+  "shared/data/campus-coverage.json",
+  "shared/cad-doors.ts",
+  "shared/transit-entrances.ts",
   "scripts/rebuild-campus-transit-navigation.ts",
 ];
 const hashes = Object.fromEntries(
@@ -62,107 +69,74 @@ const hashes = Object.fromEntries(
     ]),
   ),
 );
-const entries = [
-  ...COMMON_DORM_ENTRANCES.map((e) => ({ ...e })),
-  {
-    block: 6,
-    buildingId: "53929071",
-    x: CAD_B6_ENTRY.x,
-    z: CAD_B6_ENTRY.z,
-    nx: CAD_B6_ENTRY.nx,
-    nz: CAD_B6_ENTRY.nz,
-    baseY: CAD_B6_ENTRY.baseY,
-    rise: CAD_B6_ENTRY.rise,
-    steps: CAD_B6_ENTRY.steps,
-  },
-];
-const destinations = entries.map((e) => ({
-  buildingId: e.buildingId,
-  name: BUILDINGS.find((b) => b.id === e.buildingId)?.name ?? `Blok ${e.block}`,
-  threshold: [e.x + e.nx * 0.52, e.z + e.nz * 0.52].map(
-    (v) => Math.round(v * 1000) / 1000,
-  ),
-  entranceConfidence:
-    e.block === 6
-      ? "CAD2005-native-entry-IPR2023-rigid-placement"
-      : "north-OSM-projection-official-photo-typology",
-  source: "https://www.openstreetmap.org/way/" + e.buildingId,
-}));
-const journeys: {
-  stopId: string;
-  buildingId: string;
-  points: StreetPoint[];
-  length: number;
-  sourceWayIds: string[];
-  startConnector: number;
-  endConnector: number;
-  interpretedConnectorId?: string;
-}[] = [];
-const skipped: unknown[] = [];
-for (const [stopId, stop] of Object.entries(TRANSIT_FEED.stops).filter(
-  ([, s]) => s.name === "Koleje Strahov",
-)) {
-  for (const e of entries) {
-    // The photo-informed B6 paving is separate from OSM node topology. Route
-    // to its exact mapped anchor, then follow its canonical diagonal points;
-    // an ordinary endpoint link would cut the last six metres over the lawn.
-    const entryPaving=e.block===6?B6_ENTRY_PAVING.points.map(p=>[p[0],p[1]]as StreetPoint):undefined;
-    const approach: StreetPoint = entryPaving?.[0]??[e.x + e.nx * 4.45, e.z + e.nz * 4.45];
-    const route = findCampusWalkRoute([stop.x, stop.z], approach, 10);
-    if (!route) {
-      skipped.push({
-        stopId,
-        buildingId: e.buildingId,
-        reason:
-          "No connected public pedestrian route with endpoint connectors <=10m",
+
+function bake(copies: boolean) {
+  const placed = copies ? copyPassengerEntrances() : [];
+  const entries = [
+    // Keep destination order stable: the passenger's seeded choice indexes this array.
+    ...COMMON_DORM_ENTRANCES.map(mapped => {
+      const copy = placed.find(p => p.buildingId === mapped.buildingId);
+      if (copies && !copy) throw Error("Missing CAD entrance for " + mapped.buildingId);
+      return copy ? {...copy, native:copy} : {...mapped, native:undefined};
+    }),
+    {block:6, buildingId:"53929071", x:CAD_B6_ENTRY.x, z:CAD_B6_ENTRY.z,
+      nx:CAD_B6_ENTRY.nx, nz:CAD_B6_ENTRY.nz, native:CAD_B6_ENTRY},
+  ];
+  if (new Set(entries.map(e=>e.buildingId)).size !== 9) throw Error("Expected nine distinct destinations");
+  const destinations = entries.map(e => {
+    // At 0.52 m from the copied B5 door the passenger would already be
+    // inside the OSM footprint. 0.90 m remains on the upper landing.
+    const inset = copies && e.block !== 6 ? 0.90 : 0.52;
+    return {
+      buildingId:e.buildingId,
+      name:BUILDINGS.find(b=>b.id===e.buildingId)?.name ?? `Blok ${e.block}`,
+      threshold:[e.x+e.nx*inset,e.z+e.nz*inset].map(n=>Math.round(n*1000)/1000),
+      entranceConfidence:e.block===6 ? "CAD2005-native-entry-IPR2023-rigid-placement"
+        : copies ? "CAD2005-B6-replica-OSM-rigid-placement" : "north-OSM-projection-official-photo-typology",
+      source:"https://www.openstreetmap.org/way/" + e.buildingId,
+    };
+  });
+  const journeys = [];
+  for (const [stopId,stop] of Object.entries(TRANSIT_FEED.stops)) {
+    if (stop.name !== "Koleje Strahov") continue;
+    for (const [i,e] of entries.entries()) {
+      // Only B6 has this photo-informed connector. Copies approach their own
+      // lower landing via the public pedestrian graph.
+      const paving = e.block===6 ? B6_ENTRY_PAVING.points.map(p=>[p[0],p[1]] as StreetPoint) : undefined;
+      const approach: StreetPoint = paving?.[0] ?? ("approach" in e ? e.approach
+        : [e.x+e.nx*4.45,e.z+e.nz*4.45]);
+      const route = findCampusWalkRoute([stop.x,stop.z],approach,10);
+      if (!route) throw Error(`No public pedestrian approach for ${stopId} / B${e.block} in copies=${copies}`);
+      const points: StreetPoint[] = route.points.map(p=>[...p]);
+      const append = (point: StreetPoint) => {
+        const last = points.at(-1)!;
+        if (Math.hypot(last[0]-point[0],last[1]-point[1])>0.001) points.push(point);
+      };
+      for (const point of paving?.slice(1) ?? []) append(point);
+      if (e.native) {
+        append([e.native.start.x,e.native.start.z]);
+        append([e.native.end.x,e.native.end.z]);
+        append([e.x+e.nx*1.1,e.z+e.nz*1.1]);
+      }
+      append(destinations[i].threshold as StreetPoint);
+      const length = points.slice(1).reduce((sum,p,j)=>
+        sum+Math.hypot(p[0]-points[j][0],p[1]-points[j][1]),0);
+      journeys.push({
+        stopId,buildingId:e.buildingId,points,length,
+        sourceWayIds:[...new Set(route.segments.flatMap(s=>s.featureId ? [s.featureId] : []))],
+        startConnector:route.startConnector,endConnector:route.endConnector,
+        ...(paving ? {interpretedConnectorId:B6_ENTRY_PAVING.id} : {}),
       });
-      continue;
     }
-    const points: StreetPoint[] = route.points.map((p) => [...p]);
-    for(const point of entryPaving?.slice(1)??[])
-      if(Math.hypot(points.at(-1)![0]-point[0],points.at(-1)![1]-point[1])>.001)points.push(point);
-    if (e.block === 6) {
-      for (const point of [CAD_B6_ENTRY.start, CAD_B6_ENTRY.end,
-        {x: e.x + e.nx * 1.1, z: e.z + e.nz * 1.1}]) points.push([point.x, point.z]);
-    }
-    const end = destinations.find((d) => d.buildingId === e.buildingId)!
-      .threshold as StreetPoint;
-    if (
-      Math.hypot(points.at(-1)![0] - end[0], points.at(-1)![1] - end[1]) > 0.001
-    )
-      points.push(end);
-    const length = points
-      .slice(1)
-      .reduce(
-        (sum, p, i) =>
-          sum + Math.hypot(p[0] - points[i][0], p[1] - points[i][1]),
-        0,
-      );
-    journeys.push({
-      stopId,
-      buildingId: e.buildingId,
-      points,
-      length,
-      sourceWayIds: [
-        ...new Set(
-          route.segments.flatMap((s) => (s.featureId ? [s.featureId] : [])),
-        ),
-      ],
-      startConnector: route.startConnector,
-      endConnector: route.endConnector,
-      ...(entryPaving?{interpretedConnectorId:B6_ENTRY_PAVING.id}:{}),
-    });
   }
+  if (journeys.length !== 18) throw Error("Expected both stop approaches to every destination");
+  return {destinations,journeys};
 }
-if (journeys.length < 12)
-  throw new Error(
-    "Too few connected passenger journeys: " +
-      JSON.stringify({ journeys: journeys.length, skipped }),
-  );
+
+const legacy = bake(false), replicas = bake(true);
 const data = {
   schemaVersion: 2,
-  source:
-    "OpenStreetMap walking way topology, source-informed native B6 entry paving, official B6 plan/panorama and ELSA entry typology",
+  source: "OpenStreetMap walking way topology, source-informed native B6 entry paving, official B6 plan/panorama and ELSA entry typology",
   license: "ODbL-1.0",
   referenceAttribution:"© OpenStreetMap contributors · ODbL; datový podklad © IPR Praha · CC BY; © ČÚZK, upraveno · CC BY4.0. Metric native-entry adaptation is an interpretation, not a survey.",
   mapSha256: hashes["shared/data/map.json"],
@@ -170,25 +144,14 @@ const data = {
   sourceHashesScope:
     "Current pedestrian graph, destination entrances, terrain and court-height support, and passenger height sampling; not a complete game snapshot or proof of every transient obstruction.",
   clearance: 0.5,
-  destinations,
-  journeys,
+  ...legacy,
   limitations:
     "North-facing doors; B6 follows native CAD stair fronts and measured model placement. Metric entrance dimensions are interpreted, not surveyed. Passengers stop on the landing; no full interior navigation.",
-  skipped,
+  skipped: [],
+  dormCopies: {
+    ...replicas,
+    limitations:"B2–B5 and B7–B10 use rigid copies of B6 on their own mapped sites. Passengers stop on the upper landing. These are game placements, not surveyed entrances.",
+  },
 };
 await writeFile(output, JSON.stringify(data) + "\n");
-console.log(
-  JSON.stringify({
-    output,
-    destinations: destinations.length,
-    journeys: journeys.length,
-    skipped,
-    lengths: journeys.map((j) => ({
-      stop: j.stopId,
-      block: j.buildingId,
-      metres: Math.round(j.length),
-      startConnector: j.startConnector,
-      endConnector: j.endConnector,
-    })),
-  }),
-);
+console.log(JSON.stringify({output, original:legacy.journeys.length, copies:replicas.journeys.length}));

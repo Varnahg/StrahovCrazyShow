@@ -176,11 +176,29 @@ export function createCadInteriorVisibility(
     for (const entry of entries) entry.mesh.dispose(false, false);
     throw error;
   }
+  const layout = partitionB6Interior && site.id === "b06" ? { spatial } : {};
+  const controller = visibilityController(site, placement, zones, managed, entries, layout, budget);
+  return {
+    ...controller,
+    // Výřezy u portálů i dělené indexy už byly připraveny na původním GLB.
+    // Zopakovat splitEntryMesh nad sdílenou geometrií by změnilo pořadí dvakrát.
+    replica(resolve: (mesh: AbstractMesh) => Mesh, ranges: CadGeometryBudget) {
+      return visibilityController(site, placement, zones,
+        managed.map(item => ({ ...item, mesh: resolve(item.mesh) })),
+        entries.map(item => ({ ...item, mesh: resolve(item.mesh) })), layout, ranges);
+    },
+  };
+}
+
+function visibilityController(site: CadBuildingSite, placement: CadPlacement, zones: readonly CadEntryZone[],
+  managed: ManagedMesh[], entries: EntryMesh[], layout: { spatial?: {chunkedMeshes: number; ranges: number} },
+  budget?: CadGeometryBudget) {
   const open = new Set<string>();
+  const portals = new Set(zones.map(zone => zone.id));
   const stats = { buildingId: site.id, inside: false, portals: zones.length,
     interiorMeshes: managed.length, interiorTriangles: managed.reduce((sum, m) => sum + m.triangles, 0),
     enabledMeshes: 0, enabledPotentialTriangles: 0, entryMeshes: entries.length,
-    ...(partitionB6Interior && site.id === "b06" ? { spatial } : {}),
+    ...layout,
   };
   let disposed = false, dirty = true;
   let currentFloor: string | undefined;
@@ -205,21 +223,21 @@ export function createCadInteriorVisibility(
   apply(false);
   return {
     stats,
-    update(camera: CadPoint3) {
+    update(camera: CadPoint3, pose = placement) {
       if (disposed) return;
-      const space = cadInteriorAt(site, cadWorldToLocal(camera, placement));
+      const space = cadInteriorAt(site, cadWorldToLocal(camera, pose));
       if (budget && currentFloor !== space?.floor) {
         currentFloor = space?.floor;
         dirty = true;
       }
       apply(!!space);
+      return space;
     },
     setDoorStates(states: readonly Pick<CadDoorState, "id" | "open">[]) {
       if (disposed) return;
-      for (const zone of zones) {
-        const state = states.find(item => item.id === zone.id);
-        if (!state || open.has(zone.id) === state.open) continue;
-        if (state.open) open.add(zone.id); else open.delete(zone.id);
+      for (const state of states) {
+        if (!portals.has(state.id) || open.has(state.id) === state.open) continue;
+        if (state.open) open.add(state.id); else open.delete(state.id);
         dirty = true;
       }
       apply(stats.inside);

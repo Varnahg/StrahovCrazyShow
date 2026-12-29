@@ -30,7 +30,7 @@ const prerequisites = [
   "docs/home-ai/20261028/suz/retrieval-cases.json",
   ".agents/skills/bmad-build/step-02-plan.md",
   ".agents/skills/bmad-build/spec-template.md",
-  "patches/@babylonjs__core@9.30.0.patch",
+  "patches/@babylonjs__core@9.40.0.patch",
   "patches/nested/additional.patch",
 ];
 const reference = "public/models/photogrammetry/tile.bin";
@@ -72,7 +72,7 @@ async function fixture(t: TestContext): Promise<Fixture> {
     "package.json": Buffer.from('{"type":"module"}\n'),
     "pnpm-lock.yaml": Buffer.from("lockfileVersion: '9.0'\n"),
     "pnpm-workspace.yaml": Buffer.from(
-      "patchedDependencies:\n  '@babylonjs/core@9.30.0': patches/@babylonjs__core@9.30.0.patch\n",
+      "patchedDependencies:\n  '@babylonjs/core@9.40.0': patches/@babylonjs__core@9.40.0.patch\n",
     ),
     "tsconfig.json": Buffer.from("{}\n"),
     "vite.config.ts": Buffer.from("export default {};\n"),

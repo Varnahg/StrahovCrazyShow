@@ -19,6 +19,7 @@ import type { PointLight } from "@babylonjs/core/Lights/pointLight";
 import type { Mesh } from "@babylonjs/core/Meshes/mesh";
 import { DriveStreetLightSlot } from "./drive-street-light-slot";
 import { framePriority } from "./frame-priority";
+import { updateLightLayout } from "./light-layout";
 import {
   createSkyFirstMaterialComparator,
   createSkyFirstOpaqueComparator,
@@ -406,9 +407,9 @@ export function applyArtLighting(
     context.sun.direction.set(-input.moon.x, -input.moon.y, -input.moon.z);
     context.sun.intensity = sample.moonlight;
   } else context.sun.intensity = 0;
-  // A zero-intensity celestial key must not consume one of the four material
-  // light slots during a moonless night. Change state only at actual transitions.
-  const keyEnabled = context.sun.intensity > 0;
+  // The fast view has no active street lamps. Only its opt-in fixed layout
+  // can keep the zero-intensity key without displacing a practical source.
+  const keyEnabled = updateLightLayout(context) || context.sun.intensity > 0;
   if (context.sun.isEnabled(false) !== keyEnabled)
     context.sun.setEnabled(keyEnabled);
   context.ambient.diffuse.copyFrom(sample.ambient);
