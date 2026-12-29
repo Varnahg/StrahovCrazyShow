@@ -68,6 +68,12 @@ export class RaceEffects {
     this.smoke.mesh.setEnabled(false);
   }
 
+  dispose(){
+    this.smoke.mesh.dispose();
+    this.soft.dispose(false,true);
+    this.jets.dispose();
+  }
+
   attach(car:RaceCar){
     const shadow=streamingQuads(this.scene,"shadow-"+car.slot,1,this.soft);
     shadow.pos.set([-1.67,.022,-3.04,1.67,.022,-3.04,1.67,.022,3.04,-1.67,.022,3.04]);

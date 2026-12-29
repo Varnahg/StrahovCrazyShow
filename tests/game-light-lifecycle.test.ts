@@ -139,9 +139,11 @@ test("all production render callsites canonicalize actual light slots before dra
   const callers = calls.filter((call) => !loopback || call.pos < loopback.pos || call.end > loopback.end);
   assert.equal(
     callers.length,
-    loopback ? 4 : 3,
-    "cover preload, live graphics preparation and gameplay; new render sites need explicit review",
+    loopback ? 5 : 4,
+    "cover preload, live graphics preparation, the circuit and gameplay; new render sites need explicit review",
   );
+  const race = member("attachRace");
+  assert.equal(callers.filter(call => call.pos >= race.pos && call.end <= race.end).length, 1);
   assert.equal(calls.length - callers.length, loopback ? 2 : 0);
   const checkDraw = (draw: () => void) => {
     // Toggle the first canonical light off/on: Babylon appends it to the end.

@@ -21,8 +21,11 @@ import { keepDayBeam } from "./light-layout";
 type BeamQuality = "low" | "medium" | "high";
 // Standard attenuation has a hard outer cutoff. The narrower torch fades
 // to <2% before that edge. Keep its cone identical on either light.
-const carCone = { angle: 0.8, exponent: 2, range: 32 };
-const torchCone = { angle: 0.72, exponent: 64, range: 24 };
+// At 12 m a 70 cm low beam reaches a level road with N·L ≈ .058. Give
+// the two combined headlights more diffuse output at that grazing angle.
+// Keep the specular response and the borrowed hand torch at their old level.
+const carCone = { angle: 0.8, exponent: 2, range: 32, diffuse: new Color3(4.5, 4.36, 4.05) };
+const torchCone = { angle: 0.72, exponent: 64, range: 24, diffuse: Color3.FromHexString("#fff2d4") };
 const beamIntensity = 1.6;
 const shadowMapSize = (quality: BeamQuality) =>
   quality === "high" ? 512 : quality === "medium" ? 256 : 128;
@@ -90,7 +93,7 @@ export class VehicleLighting {
       cone.exponent,
       scene,
     );
-    this.light.diffuse = Color3.FromHexString("#fff2d4");
+    this.light.diffuse.copyFrom(cone.diffuse);
     this.light.falloffType = Light.FALLOFF_STANDARD;
     this.light.range = cone.range;
     this.light.renderPriority = 10;
@@ -138,6 +141,7 @@ export class VehicleLighting {
     return this.standby && !this.disposed ? this : undefined;
   }
   private setCone(cone: typeof carCone) {
+    this.light.diffuse.copyFrom(cone.diffuse);
     this.light.angle = cone.angle;
     this.light.exponent = cone.exponent;
     this.light.range = cone.range;

@@ -473,6 +473,11 @@ export class TransitRenderer {
       this.poolPrunePending = false;
     }
   }
+  hideForRace(hide: (node: TransformNode) => void) {
+    for (const visual of this.buses.values()) hide(visual.root);
+    for (const visual of this.cars.values()) hide(visual.root);
+    for (const passenger of this.passengers.values()) hide(passenger.rig.root);
+  }
   get counts() {
     return {
       buses: this.buses.size,

@@ -6,33 +6,57 @@ export const HALF_LENGTH = model.length / 2;
 export const HALF_BODY = model.width / 2;
 const DIAMETER_SQ = model.length ** 2 + model.width ** 2;
 const DT = 1 / RACE_HZ;
-const TOP = model.maxForwardSpeed;
-const BOOST_TOP = TOP + 10;
+// Škoda Octavia RS 2.0 TSI DSG, 180 kW, specification 3 July 2020, p. 3.
+// Only the circuit has this governor. Acceleration and nitro are arcade tuning.
+export const TOP = 250 / 3.6;
+export const BOOST_TOP = 300 / 3.6;
 const REVERSE = 9;
-const BOOST_TICKS = Math.round(1.2 * RACE_HZ);
+const LAUNCH = model.engineForce / model.mass;
+const BRAKING = model.brakeForce / model.mass;
+const NITRO_ACCELERATION = 15;
+const CHARGE_PER_STEP = DT / 1.2;
+const RAMP = Math.round(0.15 * RACE_HZ);
 
 export type Car = {
   x: number; z: number; yaw: number; vx: number; vz: number;
-  steer: number; drifting: boolean; charge: number; boostTicks: number;
-  boostHeld: boolean; boostRequested: boolean; contact: boolean;
+  steer: number; drifting: boolean; charge: number; contact: boolean; braking: boolean;
+  boostPower: number; boostHistory: Float64Array; boostIndex: number;
 };
 
 export function createCar(x: number, z: number, yaw: number): Car {
   return {
-    x, z, yaw, vx: 0, vz: 0, steer: 0, drifting: false, charge: 0,
-    boostTicks: 0, boostHeld: false, boostRequested: false, contact: false,
+    x, z, yaw, vx: 0, vz: 0, steer: 0, drifting: false, braking: false, charge: 0,
+    boostPower: 0, boostHistory: new Float64Array(RAMP), boostIndex: 0, contact: false,
   };
 }
 
 export function stopCar(car: Car) {
-  car.vx = car.vz = car.steer = car.boostTicks = 0;
-  car.drifting = car.boostRequested = false;
+  car.vx = car.vz = car.steer = 0;
+  car.braking = false;
+  car.drifting = false;
+  cutBoost(car);
 }
 
-// Keep one edge even when a short press and its release arrive between ticks.
-export function latchShift(car: Car, pressed: boolean) {
-  if (pressed && !car.boostHeld) car.boostRequested = true;
-  car.boostHeld = pressed;
+export function cutBoost(car: Car) {
+  if (!car.boostPower) return;
+  car.boostPower = 0;
+  car.boostHistory.fill(0);
+}
+
+// Each paid fraction contributes to exactly RAMP force samples, even if
+// Shift is pulsed. Release stops payment immediately. Averaging the actual
+// doses also gives an exact zero after the last sample without a timer.
+function meterBoost(car: Car, held: boolean) {
+  const paid = held ? Math.min(car.charge, CHARGE_PER_STEP) : 0;
+  if (!paid && !car.boostPower) return;
+  // Repeated subtraction of 1/72 can leave ~1e-14 after a full tank.
+  const remaining = car.charge - paid;
+  car.charge = remaining < 1e-12 ? 0 : remaining;
+  car.boostHistory[car.boostIndex] = paid / CHARGE_PER_STEP;
+  car.boostIndex = (car.boostIndex + 1) % RAMP;
+  let total = 0;
+  for (let i = 0; i < RAMP; i++) total += car.boostHistory[i];
+  car.boostPower = total / RAMP;
 }
 
 export function signedSpeed(car: Car) {
@@ -54,34 +78,27 @@ export function stepCar(car: Car, input: RaceControl | null) {
   const pace = Math.abs(speed);
   const pedal = input?.throttle ?? 0;
   const handbrake = input?.brake ?? false;
+  car.braking = handbrake || speed * pedal < 0 || (!input && pace > .1);
   const sliding = handbrake && speed > 6;
 
-  // A stale packet is not a Shift release. Require a real up/down transition.
-  if (!input) car.boostTicks = 0;
-  else {
-    latchShift(car, input.boost);
-    if (car.boostRequested && car.charge >= 1 && !car.boostTicks &&
-        speed >= 0 && pedal >= 0 && !handbrake) {
-      car.charge -= 1;
-      car.boostTicks = BOOST_TICKS;
-    }
-  }
-  car.boostRequested = false;
-  if (pedal < 0 || handbrake) car.boostTicks = 0;
-  const turbo = car.boostTicks > 0;
-  if (turbo) car.boostTicks--;
+  if (!input || speed < 0 || pedal < 0 || handbrake) cutBoost(car);
+  else meterBoost(car, input.boost);
 
   // Opposing pedal brakes to a standstill before the reverse gear engages.
   if (!input || speed * pedal < 0) {
-    speed = approach(speed, 0, model.brakeForce / model.mass);
-  } else if (turbo || pedal > 0) {
-    const acceleration = (model.engineForce / model.mass) / (1 + (pace / 21) ** 2);
-    speed = approach(speed, turbo ? BOOST_TOP : TOP, turbo ? acceleration + 10 : acceleration);
+    speed = approach(speed, 0, BRAKING + Math.max(0, pace - model.maxForwardSpeed) * 0.25);
+  } else if (pedal > 0) {
+    // Keep useful drive in the upper gears. Handbrake slip limits traction.
+    // Coast back from excess speed after nitro, without snapping to TOP.
+    const acceleration = LAUNCH * (1 - 0.5 * pace / TOP);
+    const traction = sliding ? Math.min(4, acceleration) : acceleration;
+    speed = approach(speed, TOP, speed > TOP ? 4.5 : traction);
   } else if (pedal < 0) {
     speed = approach(speed, -REVERSE, 4.5);
   } else {
     speed = approach(speed, 0, 1.6 + 0.0025 * speed * speed);
   }
+  if (car.boostPower) speed = Math.min(BOOST_TOP, speed + NITRO_ACCELERATION * car.boostPower * DT);
   if (handbrake) speed = approach(speed, 0, sliding && pedal > 0 ? 5.2 : 10);
 
   // Bicycle steering with a speed-dependent lock. Reduced rear grip lets
@@ -98,6 +115,7 @@ export function stepCar(car: Car, input: RaceControl | null) {
   const fx = Math.sin(car.yaw), fz = Math.cos(car.yaw);
   car.vx = fx * forward - fz * side;
   car.vz = fz * forward + fx * side;
+  limitVelocity(car);
   car.x += car.vx * DT;
   car.z += car.vz * DT;
   const slip = Math.abs(side);
@@ -111,11 +129,11 @@ export function creditDrift(car: Car, newMetres: number) {
 }
 
 function limitVelocity(car: Car) {
-  const magnitude = Math.hypot(car.vx, car.vz);
-  if (magnitude > BOOST_TOP) {
-    car.vx *= BOOST_TOP / magnitude;
-    car.vz *= BOOST_TOP / magnitude;
-  }
+  const squared = car.vx * car.vx + car.vz * car.vz;
+  if (squared <= BOOST_TOP * BOOST_TOP) return;
+  const scale = BOOST_TOP / Math.sqrt(squared);
+  car.vx *= scale;
+  car.vz *= scale;
 }
 
 /** Equal-mass oriented boxes. A separating axis rejects side-by-side cars

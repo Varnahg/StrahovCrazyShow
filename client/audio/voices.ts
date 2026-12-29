@@ -174,19 +174,38 @@ export class Emitter {
     return voice;
   }
 
-  noise(hz: number, q: number, followMotor = false) {
-    const source = this.bus.context.createBufferSource();
-    source.buffer = this.bus.noise;
-    source.loop = true;
+  private band(source: AudioNode, hz: number, q: number, modulation?: AudioNode) {
     const band = this.bus.context.createBiquadFilter();
     band.type = "bandpass";
     band.frequency.value = hz;
     band.Q.value = q;
     source.connect(band);
-    const voice = new Layer(band, band.frequency, this.mix, followMotor ? this.crank : undefined);
+    return new Layer(band, band.frequency, this.mix, modulation);
+  }
+
+  // Two parallel bands, phase-locked to existing sources. No extra
+  // oscillators or looping samples for a driven combustion engine.
+  protected combustionBands() {
+    if (!this.crank) throw new Error("Engine source must precede its filters");
+    const air = this.noiseSource();
+    return {
+      intake: this.band(air, 330, 0.9, this.crank),
+      body: this.band(this.crank, 150, 1.15),
+      air: this.band(air, 1750, 1.65),
+    };
+  }
+
+  private noiseSource() {
+    const source = this.bus.context.createBufferSource();
+    source.buffer = this.bus.noise;
+    source.loop = true;
     source.start(0, source.buffer.duration * this.bus.offset());
     this.sources.push(source);
-    return voice;
+    return source;
+  }
+
+  noise(hz: number, q: number) {
+    return this.band(this.noiseSource(), hz, q);
   }
 
   stop(immediate = false) {

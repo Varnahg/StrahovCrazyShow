@@ -3,7 +3,7 @@ import { ShaderMaterial } from "@babylonjs/core/Materials/shaderMaterial";
 import { Mesh } from "@babylonjs/core/Meshes/mesh";
 import { VertexData } from "@babylonjs/core/Meshes/mesh.vertexData";
 import type { Camera } from "@babylonjs/core/Cameras/camera";
-import type { Scene } from "@babylonjs/core/scene";
+import { Scene } from "@babylonjs/core/scene";
 import earcut from "earcut";
 import { buildingRoofGeometry } from "../shared/building-roofs";
 import { ALL_CAD_BUILDINGS, hasCadBuilding } from "../shared/cad-buildings";
@@ -12,6 +12,8 @@ import { landmarkEdges, STADIUM_EAST_PAVILION, STADIUM_PLAN } from "../shared/la
 import { buildingBaseHeight, groundHeight, TERRAIN } from "../shared/terrain";
 import { BUILDINGS } from "../shared/world";
 import { CLEAR_BLEND, HorizonAtlas, WORLD_EXTENT, clearFragment } from "./clear-horizon";
+import { sightProfile } from "./render-options.mjs";
+import { invalidateTreeDrawRange } from "./tree-draw-cache";
 
 type Point = [number, number];
 export const DISTANT_RANGE = 260;
@@ -23,6 +25,10 @@ const HORIZON_RISE = 0.04 * (DISTANT_RANGE - LONG_FOG_END) / (EXTENDED_RANGE - L
 /** One indexed surface in world metres. UV holds baked orientation shading
  * and relative wall height. The horizon tint follows the actual sky. */
 export function distantGeometry(atlas?: HorizonAtlas) {
+  return buildDistantGeometry(atlas).data;
+}
+
+function buildDistantGeometry(atlas?: HorizonAtlas) {
   const positions: number[] = [], indices: number[] = [], uvs: number[] = [];
   function vertex([x,z]: Point, y: number, shade: number, height: number) {
     positions.push(x,y,z);
@@ -54,6 +60,7 @@ export function distantGeometry(atlas?: HorizonAtlas) {
     }
   }
   let market: (typeof BUILDINGS)[number] | undefined;
+  let passageCount = 0;
   for (const building of BUILDINGS) {
     if (hasCadBuilding(building.id)) continue;
     if (building.id === "7645350") {
@@ -62,7 +69,15 @@ export function distantGeometry(atlas?: HorizonAtlas) {
     }
     const base = buildingBaseHeight(building.points);
     const roof = buildingRoofGeometry(building,base);
-    if (roof) shell(roof.points,roof.y,base,roof.indices);
+    if (!roof) continue;
+    const start = indices.length;
+    shell(roof.points,roof.y,base,roof.indices);
+    if (building.id === "49379059") {
+      // Above covered way 1194949915. Keep the vertex/atlas layout and all
+      // other triangle order intact. A race skips just this short prefix.
+      passageCount = indices.length - start;
+      indices.unshift(...indices.splice(start));
+    }
   }
   // Use the placed structural roof slabs, including stepped wings and
   // rooftop structures. The low B01 entrance covers aren't full buildings.
@@ -126,7 +141,38 @@ export function distantGeometry(atlas?: HorizonAtlas) {
     atlas.trees(data);
     data.uvs2=atlas.uvs;
   }
-  return data;
+  return {data, passageCount};
+}
+
+const passages = new WeakMap<Scene, {layers: Map<Mesh, number>; visits: number}>();
+
+function drawFrom(mesh: Mesh, start: number) {
+  const sub = mesh.subMeshes[0];
+  const count = mesh.getTotalIndices() - start;
+  invalidateTreeDrawRange(mesh, sub, start, count);
+  // A partial submesh no longer inherits the global bounds from its mesh.
+  if (sub.IsGlobal) sub.setBoundingInfo(mesh.getBoundingInfo());
+  sub.indexStart = start;
+  sub.indexCount = count;
+}
+
+/** Match the lifetime of the hidden near building without touching the
+ * shared index buffer or adding a draw or a per-frame camera check. */
+export function hideRacePassage(scene: Scene): () => void {
+  const state = passages.get(scene);
+  if (!state?.layers.size) return () => {};
+  if (!state.visits) {
+    for (const [mesh, count] of state.layers) drawFrom(mesh, count);
+  }
+  state.visits++;
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    if (--state.visits === 0) {
+      for (const mesh of state.layers.keys()) drawFrom(mesh, 0);
+    }
+  };
 }
 
 // Avoid clipping through any triangle that can contribute to the image.
@@ -222,40 +268,25 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
   fragmentOutputs.color = vec4f(mix(uniforms.horizon, tint, fade), 1.0);
 }`;
 
-function sightProfile(url: Location | undefined) {
-  if (!url || !["127.0.0.1","localhost","[::1]"].includes(url.hostname)) return "standard";
-  const query = new URLSearchParams(url.search);
-  const enabled = (key: string) => {
-    const values = query.getAll(key);
-    return values.length === 1 && values[0] === "1";
-  };
-  if (!enabled("longSight")) return "standard";
-  if (enabled("horizonLod") && enabled("clearHorizon") && enabled("speed60"))
-    return enabled("horizonClip") ? "clear-clip" : "clear";
-  return enabled("horizonLod") ? "horizon" : "long";
-}
-
 export function createDistantBuildings(scene: Scene, camera: Camera) {
   // NearView creates this layer for the WebGPU follow camera only. Move both
   // limits together before the shader captures them, keeping the car margin.
   const profile = sightProfile(globalThis.location);
   const horizon = profile === "horizon";
-  const clip = profile === "clear-clip";
+  const weather = profile === "campus";
+  const clip = weather || profile === "clear-clip";
   const clear = clip || profile === "clear";
   if (profile !== "standard") {
     const margin = camera.maxZ - scene.fogEnd;
-    scene.fogStart = horizon ? 64 : 52;
-    scene.fogEnd = LONG_FOG_END;
-    camera.maxZ = scene.fogEnd + margin;
-    if (clear) {
-      // Preserve the near selection and the material/light layout. No
-      // linear fog can affect the real scene within the detail frustum.
-      scene.fogStart = WORLD_EXTENT;
-      scene.fogEnd = WORLD_EXTENT + 1;
-    }
+    camera.maxZ = LONG_FOG_END + margin;
+    scene.fogStart = clear ? WORLD_EXTENT : horizon ? 64 : 52;
+    scene.fogEnd = clear ? WORLD_EXTENT + 1 : LONG_FOG_END;
+    // Like WebGL2, the regular game follows the interpolated weather.
+    // Historical comparisons keep their fixed linear fog ranges.
+    if (weather) scene.fogMode = Scene.FOGMODE_EXP;
   }
   const atlas=clear ? new HorizonAtlas() : undefined;
-  const data=distantGeometry(atlas);
+  const {data, passageCount}=buildDistantGeometry(atlas);
   const mesh = new Mesh("distant campus",scene);
   data.applyToMesh(mesh);
   if (clip) mesh.setVerticesData("shellBound", shellBounds(data), false, 4);
@@ -274,17 +305,24 @@ export function createDistantBuildings(scene: Scene, camera: Camera) {
   const map=atlas?.texture(scene);
   if (map) material.setTexture("campusMap",map);
   mesh.material = material;
-  mesh.applyFog = false;
+  mesh.applyFog = weather;
   mesh.isPickable = false;
   mesh.metadata = { shadowCaster:false, depthCaster:false };
   if (atlas) mesh.metadata.clearHorizon=atlas.stats;
   if (clip) mesh.metadata.horizonClip = true;
   mesh.alwaysSelectAsActiveMesh = true;
   mesh.freezeWorldMatrix();
+  const state = passages.get(scene) ?? {layers: new Map<Mesh, number>(), visits: 0};
+  if (passageCount) {
+    if (state.visits) drawFrom(mesh, passageCount);
+    state.layers.set(mesh, passageCount);
+    passages.set(scene, state);
+  }
   const before = scene.onBeforeCameraRenderObservable.add(active => {
     mesh.isVisible = active === camera && !active.outputRenderTarget && !scene._isInIntermediateRendering();
   });
   mesh.onDisposeObservable.addOnce(() => {
+    state.layers.delete(mesh);
     scene.onBeforeCameraRenderObservable.remove(before);
     material.dispose();
     map?.dispose();

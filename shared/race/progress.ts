@@ -1,6 +1,6 @@
 import { RACE_HZ, type RaceControl, type TrackPoint } from "./contract";
 import {
-  createCar, creditDrift, HALF_BODY, HALF_LENGTH, resolveCars, stepCar, stopCar, type Car,
+  createCar, creditDrift, cutBoost, HALF_BODY, HALF_LENGTH, resolveCars, stepCar, stopCar, type Car,
 } from "./dynamics";
 import { GATES, HALF_WIDTH, TRACK_LENGTH, sampleTrack } from "./track";
 
@@ -105,7 +105,7 @@ function guardRails(run: Run) {
       car.vz = (car.vz - 1.18 * outward * nz) * (1 - friction);
     }
     car.contact = true;
-    car.boostTicks = 0;
+    cutBoost(car);
     s = project(car.x, car.z, s);
   }
   return s;
@@ -165,7 +165,7 @@ export function settleRace(runs: readonly Run[], tick: number, laps: number) {
     const car = run.car;
     const distance = run.distance;
     // No single step, contact, or bad projection may transfer a car onto
-    // another street. At maximum boost a car travels under 0.72 m per tick.
+    // another street. At 300 km/h the maximum travel is 1.39 m per tick.
     if (!Number.isFinite(distance) || Math.abs(distance - run.previousDistance) > 4 ||
         Math.hypot(car.x - run.previousX, car.z - run.previousZ) > 3) {
       car.x = run.previousX;
@@ -184,7 +184,7 @@ export function settleRace(runs: readonly Run[], tick: number, laps: number) {
   }
 }
 
-// Reset never grants a gate, forward metres, a fresh Shift edge or more fuel.
+// Reset never grants a gate, forward metres, stored thrust or more fuel.
 // Search behind the car, with a conservative circumscribed-circle clearance.
 export function recoverRun(run: Run, runs: readonly Run[]) {
   if (run.finishMs !== null) return false;
@@ -194,7 +194,6 @@ export function recoverRun(run: Run, runs: readonly Run[]) {
     if (runs.some(other => other !== run && other.finishMs === null &&
         Math.hypot(other.car.x - car.x, other.car.z - car.z) < 5.5)) continue;
     car.charge = run.car.charge;
-    car.boostHeld = run.car.boostHeld;
     run.car = car;
     run.previousX = car.x;
     run.previousZ = car.z;

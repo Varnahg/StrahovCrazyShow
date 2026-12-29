@@ -3,7 +3,7 @@ import {
   type RaceCommand, type RaceControl, type RaceDriver, type RaceEvent,
   type RaceFrame, type RacePhase, type RaceStyle,
 } from "../../shared/race/contract";
-import { latchShift, signedSpeed, stopCar } from "../../shared/race/dynamics";
+import { signedSpeed, stopCar } from "../../shared/race/dynamics";
 import {
   createRun, drive, lapState, raceDistance, recoverRun, settleRace, type Run,
 } from "../../shared/race/progress";
@@ -29,7 +29,7 @@ type Command = Exclude<RaceCommand, { type: "join" }>;
 const justFinished = (driver: Driver): driver is Driver & { finishMs: number } =>
   driver.finishMs !== null && !driver.place;
 const axis = (value: unknown) => value === 0 || value === 1 || value === -1;
-function valid(payload: unknown, heat: number): payload is Command {
+function valid(payload: unknown, heat: number, lapRevision: number): payload is Command {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
   const p = payload as Record<string, unknown>;
   if (p.heat !== heat) return false;
@@ -41,10 +41,11 @@ function valid(payload: unknown, heat: number): payload is Command {
       return typeof p.color === "number" && Number.isInteger(p.color) && p.color >= 0 &&
         p.color < RACE_COLORS.length && (p.style === "sport" || p.style === "stripe" || p.style === "club");
     case "ready":
-      return typeof p.ready === "boolean";
+      return p.lapRevision === lapRevision && typeof p.ready === "boolean";
     case "laps":
       return typeof p.laps === "number" && Number.isInteger(p.laps) && p.laps >= 1 && p.laps <= RACE_MAX_LAPS;
     case "start":
+      return p.lapRevision === lapRevision;
     case "leave":
     case "reset":
       return true;
@@ -58,7 +59,7 @@ function snapshot(d: Driver, rank: number, laps: number): RaceDriver {
   const { x, z, yaw, vx, vz, steer, drifting, charge } = car;
   return {
     slot, name, color, style, ready, x, z, yaw, vx, vz, steer, drifting, charge,
-    speed: signedSpeed(car), boosting: car.boostTicks > 0, ...lapState(d, laps),
+    speed: signedSpeed(car), braking: car.braking, boosting: car.boostPower > 0, ...lapState(d, laps),
     wrongWay, rank, bestMs, finishMs,
   };
 }
@@ -73,6 +74,7 @@ export class RaceManager {
   private elapsed = 0;
   private deadline = 0;
   private laps = 3;
+  private lapRevision = 1;
   private phase: RacePhase = "lobby";
   private dirty = false;
   private closed = false;
@@ -98,6 +100,7 @@ export class RaceManager {
       this.tick = this.elapsed = 0;
       this.deadline = LOBBY;
       this.laps = 3;
+      this.lapRevision = 1;
       this.lastError = -Infinity;
     }
     let slot = 0;
@@ -114,7 +117,7 @@ export class RaceManager {
 
   handle(id: string, payload: unknown) {
     const d = this.drivers.find(driver => driver.id === id);
-    if (!d || !valid(payload, this.heat)) return;
+    if (!d || !valid(payload, this.heat, this.lapRevision)) return;
     if (payload.type === "leave") {
       this.remove(d, "Odchod ze závodu.");
       return;
@@ -124,7 +127,6 @@ export class RaceManager {
         const { seq, steer, throttle, brake, boost } = payload;
         d.seq = seq;
         d.lastInput = this.tick;
-        latchShift(d.car, boost);
         if (d.input) {
           d.input.steer = steer;
           d.input.throttle = throttle;
@@ -151,6 +153,8 @@ export class RaceManager {
       case "laps":
         if (!host || payload.laps === this.laps) return;
         this.laps = payload.laps;
+        // Other sockets may still have confirmations for the old settings in flight.
+        this.lapRevision++;
         for (const driver of this.drivers) driver.ready = false;
         break;
       case "ready":
@@ -259,6 +263,7 @@ export class RaceManager {
       elapsedMs: milliseconds(this.elapsed), remainingMs: milliseconds(remaining),
       drivers: ordered.map(d => snapshot(d, d.place || ++rank, this.laps)),
     };
+    if (this.phase === "lobby") frame.lapRevision = this.lapRevision;
     // Departed cars leave the live simulation, but their results stand.
     if (this.phase === "results") frame.finishers = this.finishers.map(row => ({ ...row }));
     return frame;

@@ -1,61 +1,81 @@
 import { VEHICLES, type VehicleModel } from "../../shared/vehicle-models";
 import type { AudioFrame, PassingVehicle } from "./frame";
-import { distanceTo, engineRpm, gearAt, type Motion, profileFor, radialPitch, unit } from "./motion";
+import { distanceTo, type Motion, profileFor, radialPitch, unit } from "./motion";
+import { DriveEffects, TyreSurface, type SurfaceAt } from "./drive-effects";
 import { Bus, Emitter, type Layer } from "./voices";
+
+/** Circuit snapshots only carry XZ. A placeholder y=0 must not turn the
+ * elevation of the road into extra distance from the driver's own car. */
+export function driverDistance(frame: AudioFrame) {
+  const eye = frame.camera.position, source = frame.renderPosition ?? frame.player;
+  return frame.race && !frame.renderPosition
+    ? Math.hypot(source.x - eye.x, source.z - eye.z) : distanceTo(eye, source);
+}
 
 export class Driving extends Emitter {
   private readonly profile: ReturnType<typeof profileFor>;
   private readonly engine: Layer;
-  private readonly intake: Layer;
   private readonly rolling = this.noise(620, 0.52);
   private readonly squeal = this.noise(1130, 84);
-  private readonly turbine?: Layer;
-  private gear = 0;
-  private shiftedAt = -Infinity;
+  private readonly jets?: { pressure: Layer; turbine: Layer };
+  private readonly combustion?: { effects: DriveEffects; intake: Layer; body: Layer; air: Layer };
+  private readonly surface = new TyreSurface();
 
-  constructor(bus: Bus, readonly id: string, private readonly model: VehicleModel) {
+  constructor(bus: Bus, readonly id: string, model: VehicleModel, readonly racing: boolean,
+    private readonly surfaceAt: SurfaceAt) {
     super(bus);
     this.profile = profileFor(model);
     this.engine = this.motor(model);
-    this.intake = this.noise(330, 0.9, !!this.profile.cylinders);
-    if (!this.profile.cylinders) this.turbine = this.noise(1600, 4.2);
+    if (this.profile.cylinders) this.combustion = { effects: new DriveEffects(model), ...this.combustionBands() };
+    else this.jets = { pressure: this.noise(330, 0.9), turbine: this.noise(1600, 4.2) };
   }
 
   update(now: number, frame: AudioFrame, motion: Motion) {
     const { car, cockpit, player, grounded, camera, rain = 0 } = frame;
     if (!car) return;
     const source = frame.renderPosition ?? player;
-    const distance = distanceTo(camera.position, source);
-    this.place(now, cockpit ? 0 : motion.pan(camera, source, distance),
-      cockpit ? 0.79 : 1 / (1 + distance * 0.037), cockpit ? 1750 : 9600);
+    const distance = cockpit ? 0 : driverDistance(frame);
+    this.place(now, cockpit ? 0 : motion.pan(camera, source, distance, this.racing && !frame.renderPosition),
+      cockpit ? 0.73 : 1 / (1 + distance * 0.037), cockpit ? 1450 : 9600);
     const pace = Math.abs(player.speed);
     const { load, skid, velocity } = motion;
-    const road = grounded && !car.flying ? unit(Math.hypot(velocity.x, velocity.z) / 26) : 0;
+    const road = grounded && !car.flying ? unit(Math.hypot(velocity.x, velocity.z) / (this.racing ? 62 : 26)) : 0;
+    const surface = this.surface.at(frame, this.surfaceAt, skid, road, now);
     const flutter = Math.sin(now * 16.7) + 0.63 * Math.sin(now * 29.1);
     // Let the rough sliding tread replace part of the rolling layer. Full
     // acceleration, locked rears and a wet road can all occur together.
     const wet = unit(rain);
-    this.rolling.set(now, 425 + road * 485 + 590 * skid,
-      road * (0.27 + 0.11 * wet) * (1 - 0.38 * skid) + 0.18 * skid);
-    this.squeal.set(now, 860 + skid * 370 + 78 * flutter, skid * (1.55 - 0.34 * wet), 0.026);
-    if (this.profile.cylinders) {
-      const gear = gearAt(this.model, player.speed, this.gear);
-      if (this.gear && gear > this.gear && load && now - this.shiftedAt > 0.25) this.shiftedAt = now;
-      this.gear = gear;
-      const pulling = load * unit((now - this.shiftedAt - 0.055) / 0.065);
-      const rpm = engineRpm(this.model, player.speed, pulling, gear);
+    const drift = frame.race?.drifting;
+    const scrub = drift ? 0.25 : 0.18;
+    this.rolling.set(now, (425 + road * 485 + 590 * skid) * surface.rumble,
+      road * (0.27 + 0.11 * wet) * (1 - 0.38 * skid) + scrub * skid * surface.scrape);
+    const locked = drift ? 1.98 : 1.55;
+    this.squeal.set(now, 860 + skid * 370 + 78 * flutter,
+      skid * surface.squeal * (locked - 0.34 * wet), 0.026);
+    if (this.combustion) {
+      const { effects, intake, body, air } = this.combustion;
+      effects.update(now, player.speed, load, frame.race);
+      const { pulling, rpm, pressure, vent } = effects;
       const rev = rpm / this.profile.redline;
       const wobble = 1 + (0.003 + 0.01 * (1 - rev)) * flutter;
-      this.engine.set(now, rpm / 120 * wobble, 0.135 + 0.075 * rev + 0.14 * pulling, 0.042);
-      this.intake.set(now, (154 + (390 + 186 * pulling) * rev) * this.profile.brightness,
-        (0.097 + 0.24 * pulling + 0.06 * rev) * (1 + 0.075 * flutter), 0.027);
-    } else {
+      // Phase-locked exhaust resonance emphasises lower orders in the cabin.
+      const firing = rpm * this.profile.cylinders / 120;
+      const duck = skid * pulling;
+      const engineLevel = (0.119 + 0.056 * rev + 0.088 * pulling) * (1 - 0.12 * duck);
+      this.engine.set(now, rpm / 120 * wobble, engineLevel, 0.042);
+      body.set(now, cockpit ? 85 + 0.55 * firing : 127 + 0.98 * firing,
+        (0.054 + 0.053 * rev + 0.098 * pulling) * (cockpit ? 1.16 : 1) * (1 - 0.26 * duck), 0.03);
+      intake.set(now, (154 + (390 + 186 * pulling) * rev) * this.profile.brightness,
+        (0.09 + 0.22 * pulling + 0.048 * rev + 0.07 * pressure) * (1 + 0.075 * flutter), 0.027);
+      air.set(now, 1060 + 750 * rev + 1680 * pressure + 480 * vent,
+        0.07 * rev * pulling + 0.33 * pressure + 0.44 * vent, vent ? 0.012 : 0.031);
+    } else if (this.jets) {
       // Coasting in the air with a discharged pack must not sound like thrust.
       const torque = unit(car.jetThrust ?? 0);
       const drive = Math.abs(car.jetDrive ?? 0);
       this.engine.set(now, 170 + 24 * pace, road * 0.063 + load * 0.034);
-      this.intake.set(now, 135 + 260 * torque + 17 * flutter, 0.98 * torque * (1 + 0.045 * flutter), 0.029);
-      this.turbine?.set(now, 960 + 1350 * torque + 410 * drive + 65 * flutter, 0.36 * torque, 0.049);
+      this.jets.pressure.set(now, 135 + 260 * torque + 17 * flutter, 0.98 * torque * (1 + 0.045 * flutter), 0.029);
+      this.jets.turbine.set(now, 960 + 1350 * torque + 410 * drive + 65 * flutter, 0.36 * torque, 0.049);
     }
   }
 }
@@ -82,7 +102,7 @@ class Passing extends Emitter {
     const listener = motion.velocity;
     const pitch = radialPitch(listener.x * dx + listener.y * (source.y - eye.y) / distance +
       listener.z * dz, velocity.x * dx + velocity.z * dz);
-    const interior = frame.player.zone !== "outside" || frame.cockpit;
+    const interior = (!frame.race && frame.player.zone !== "outside") || frame.cockpit;
     const attenuation = unit((reach - distance) / 16) / (1 + (distance / 7) ** 1.6);
     this.place(now, motion.pan(frame.camera, source, distance), groupLevel * attenuation * (interior ? 0.36 : 1),
       interior ? 980 : 9500 / (1 + 0.095 * distance));

@@ -2,10 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { RACE_LIMIT, type TrackPoint } from "../shared/race/contract";
 import { GATES, HALF_WIDTH, TRACK, TRACK_LENGTH, sampleTrack } from "../shared/race/track";
-import { BOUNDS, MAP } from "../shared/world";
+import { BOUNDS, BUILDINGS, MAP, TREES } from "../shared/world";
 import { VEHICLES } from "../shared/vehicle-models";
-import { groundHeight, PARKING_SLOTS } from "../shared/terrain";
-import { STREET_FEATURES, STREET_SURFACE_Y, streetSurfaceAt } from "../shared/streets";
+import { buildingBaseHeight, groundHeight, isRealityGroundSurface, PARKING_SLOTS } from "../shared/terrain";
+import { STREET_COLLISIONS, STREET_FEATURES, STREET_SURFACE_Y, streetSurfaceAt } from "../shared/streets";
+import { treeTrunkCollision } from "../shared/vegetation";
+import { CAD_TERRAIN_CUTOUTS, hasCadBuilding } from "../shared/cad-buildings";
+import { buildLandmarkPlan } from "../shared/landmark-reality";
+import { buildOutdoorWorldPlan } from "../shared/outdoor-world";
+import { buildRoadDetailPlan } from "../shared/road-details";
 import { initPhysics, Simulation } from "../shared/simulation";
 
 const step = TRACK_LENGTH / TRACK.length;
@@ -18,17 +23,21 @@ const edge = (p: TrackPoint, d: number) => ({
 });
 
 test("one clockwise loop, equal arc spacing, finite tangent and measured road height", () => {
+  assert.equal(2 * HALF_WIDTH, 8);
   assert(TRACK_LENGTH > 2500 && TRACK_LENGTH < 2530);
   assert(step > 1.99 && step <= 2);
   assert.equal(TRACK[0].s, 0);
   assert(Object.isFrozen(TRACK) && Object.isFrozen(GATES));
-  let length = 0, angle = 0;
+  let length = 0, angle = 0, paved = 0;
   for (const [i,p] of TRACK.entries()) {
     const q = TRACK[(i + 1) % TRACK.length];
     assert(Object.isFrozen(p));
     assert(Object.values(p).every(Number.isFinite));
     near(p.s, i * step);
-    near(p.y, groundHeight(p.x, p.z) + STREET_SURFACE_Y);
+    const surface = streetSurfaceAt(p.x, p.z);
+    if (surface) paved++;
+    const offset = surface ? STREET_SURFACE_Y : isRealityGroundSurface(p.x, p.z) ? .011 : 0;
+    near(p.y, groundHeight(p.x, p.z) + offset);
     const chord = Math.hypot(q.x - p.x, q.z - p.z);
     assert(chord > step * .999 && chord <= step + 1e-9);
     length += chord;
@@ -44,6 +53,7 @@ test("one clockwise loop, equal arc spacing, finite tangent and measured road he
   }
   near(angle, -2 * Math.PI);
   near(length, TRACK_LENGTH, .25);
+  assert(paved >= TRACK.length * .9 && paved < TRACK.length);
 });
 
 test("metres wrap across both sides of the seam and interpolate the short heading arc", () => {
@@ -118,7 +128,9 @@ test("the full road width clears mapped walls; Zátopkova uses the covered entra
   assert.equal(underpass.tags.covered,"yes");
   assert.equal(underpass.tags.maxheight,"3");
   const overhead = new Set<string>();
-  for (const wall of MAP.buildings) {
+  const walls = [...MAP.buildings,
+    ...CAD_TERRAIN_CUTOUTS.flatMap(({id,loops}) => loops.map(points => ({id,points})))];
+  for (const wall of walls) {
     for (let i = 0; i < wall.points.length; i++) {
       const [x,z] = wall.points[i], [u,v] = wall.points[(i + 1) % wall.points.length];
       const dx = u - x, dz = v - z;
@@ -127,7 +139,7 @@ test("the full road width clears mapped walls; Zátopkova uses the covered entra
       for (const p of TRACK) {
         if (p.x < lo || p.x > hi || p.z < top || p.z > bottom) continue;
         const t = Math.max(0, Math.min(1, ((p.x - x) * dx + (p.z - z) * dz) / (dx * dx + dz * dz || 1)));
-        // A 2 m chord between samples 6 m from a wall remains >5.9 m away.
+        // Covers half the wall thickness plus the chord between adjacent samples.
         if (Math.hypot(p.x - x - dx * t, p.z - z - dz * t) >= HALF_WIDTH + .5) continue;
         overhead.add(wall.id);
       }
@@ -136,6 +148,48 @@ test("the full road width clears mapped walls; Zátopkova uses the covered entra
   assert.deepEqual([...overhead], ["49379059"]);
   const gate = MAP.buildings.find(b => b.id === "49379059")!;
   assert.equal((gate as typeof gate & { tags: Record<string,string> }).tags["building:min_level"], "1");
+  const passage = TRACK.filter(p => p.z >= 172 && p.z <= 178 && p.x < -420);
+  assert(passage.length >= 3 && passage.every(p => Math.abs(p.x + 450) < 1));
+});
+
+test("the entire corridor clears trees, lights, the grandstand, sign posts and closed gates", () => {
+  // For a point whose nearest projection lies between two samples, at least
+  // one endpoint is within half the chord along the segment. A clearance
+  // check against this enlarged radius therefore also covers the entire chord.
+  const radius = Math.hypot(HALF_WIDTH, step / 2);
+  const solids = [
+    ...STREET_COLLISIONS,
+    ...buildOutdoorWorldPlan().colliders,
+    ...buildLandmarkPlan({
+      buildings: BUILDINGS.filter(b => !hasCadBuilding(b.id)),
+      baseElevation: b => buildingBaseHeight(b.points),
+    }).boxes,
+    ...buildRoadDetailPlan().signs.map(p => ({
+      ...p, y: groundHeight(p.x, p.z) + 1.375, h: 2.75,
+      // Include the rear offset of the 55 mm pole behind the sign plate.
+      w: .14, d: .14,
+    })),
+  ];
+  for (const solid of solids) {
+    const { x, z, y, w, h, d, yaw = 0 } = solid;
+    const c = Math.cos(yaw), s = Math.sin(yaw), range = radius + Math.hypot(w, d) / 2;
+    for (const p of TRACK) {
+      const dx = p.x - x, dz = p.z - z;
+      if (Math.abs(dx) > range || Math.abs(dz) > range) continue;
+      if (y - h / 2 > p.y + 2 || y + h / 2 < p.y - .4) continue;
+      const du = Math.max(0, Math.abs(c * dx - s * dz) - w / 2);
+      const dv = Math.max(0, Math.abs(s * dx + c * dz) - d / 2);
+      assert(Math.hypot(du, dv) >= radius, `obstacle ${x}/${z} at ${p.s} m`);
+    }
+  }
+  for (const tree of TREES) {
+    const { x, z, radius: trunk } = treeTrunkCollision(tree);
+    const clearance = Math.hypot(HALF_WIDTH + trunk, step / 2);
+    for (const p of TRACK) {
+      if (Math.abs(p.x - x) > clearance || Math.abs(p.z - z) > clearance) continue;
+      assert(Math.hypot(p.x - x, p.z - z) >= clearance, `tree ${tree.osmId} at ${p.s} m`);
+    }
+  }
 });
 
 test("the central court entry and a 2 m ring fit a pedestrian in the baseline world", async t => {

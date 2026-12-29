@@ -9,8 +9,14 @@ import { BoundingInfo } from "@babylonjs/core/Culling/boundingInfo";
 import { MeshBuilder } from "@babylonjs/core/Meshes/meshBuilder";
 import { framePriorityRequested, NearView, FAST_FAR_PLANE } from "../client/frame-priority";
 
-test("the speed preset defaults on only on the public game and remains optional locally",()=>{
+test("the public and loopback games default to the speed preset, preserving explicit controls",()=>{
   assert.equal(framePriorityRequested(new URL("https://strahov.reomnik.com/")),true);
+  for(const base of ["http://localhost:5173/","http://127.0.0.1/","http://[::1]/"]) {
+    assert.equal(framePriorityRequested(new URL(base)),true);
+    assert.equal(framePriorityRequested(new URL(base+"?renderBackend=webgpu")),true);
+    assert.equal(framePriorityRequested(new URL(base+"?longSight=1")),false);
+    assert.equal(framePriorityRequested(new URL(base+"?speed60=0")),false);
+  }
   assert.equal(framePriorityRequested(new URL("https://strahov.reomnik.com/?speed60=0")),false);
   assert.equal(framePriorityRequested(new URL("https://strahov.reomnik.com/?speed60=1&speed60=1")),false);
   assert.equal(framePriorityRequested(new URL("http://strahov.reomnik.com/?speed60=1")),false);

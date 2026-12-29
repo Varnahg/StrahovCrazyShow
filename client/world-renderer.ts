@@ -141,6 +141,7 @@ export function buildWorld(
       scene: context.scene,
       lights: context.lights,
       mat: color => context.mat(color),
+      municipalGlow: true,
       compactGround: options.compactGround,
     });
     buildRoadDetails(context.scene, options.compactGround);

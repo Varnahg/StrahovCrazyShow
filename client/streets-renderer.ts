@@ -32,8 +32,14 @@ import { enableStaticOpaqueRanges } from "./static-opaque-ranges";
 import { registerDrapedGround } from "./draped-ground-order";
 import { compactDrapedFaces, compactGroundIndices } from "./ground-budget-geometry";
 import { compactStreetQuad, partitionStreetDetails, trimLampFaces } from "./compact-street-details";
+import { streetGlowMesh, streetGlowTexture } from "./street-glow";
 
 let footprintMask: ReturnType<typeof compileStreetFootprintMask> | undefined;
+
+function insideBuilding(x: number, z: number) {
+  footprintMask ??= compileStreetFootprintMask(rawMap.buildings.map(b => b.points as GroundPoint[]));
+  return footprintMask(x, z);
+}
 
 // Map footprints are rounded to centimetres, street GIS to millimetres.
 // Apply the same centroid test to pavement and flush joints, without making
@@ -44,8 +50,7 @@ function keepStreetTriangle(
   const x = (positions[3*a] + positions[3*b] + positions[3*c]) / 3;
   const z = (positions[3*a+2] + positions[3*b+2] + positions[3*c+2]) / 3;
   if (fallback && !streetPolygonContains(fallback, x, z)) return false;
-  footprintMask ??= compileStreetFootprintMask(rawMap.buildings.map(b => b.points as GroundPoint[]));
-  return !footprintMask(x, z);
+  return !insideBuilding(x, z);
 }
 
 export type StreetBuildContext = {
@@ -53,6 +58,7 @@ export type StreetBuildContext = {
   mat?: (hex: string) => StandardMaterial;
   lights: PointLight[];
   compactGround?: boolean;
+  municipalGlow?: boolean;
 };
 
 type MappedStreetSurface = {
@@ -471,7 +477,7 @@ function surfaceMaterial(
   return material;
 }
 
-function poolMaterial(scene: Scene) {
+function poolMaterial(scene: Scene, municipalGlow: boolean) {
   const material = new StandardMaterial("art:lamp-pool", scene);
   material.disableLighting = true;
   material.emissiveColor = Color3.FromHexString("#ffd6a0");
@@ -480,7 +486,12 @@ function poolMaterial(scene: Scene) {
   material.alpha = 0;
   material.zOffset = -3;
   material.zOffsetUnits = -3;
-  if (typeof document !== "undefined") {
+  if (municipalGlow) {
+    material.emissiveColor.setAll(1);
+    material.diffuseTexture = streetGlowTexture(scene);
+    material.useAlphaFromDiffuseTexture = true;
+    material.transparencyMode = StandardMaterial.MATERIAL_ALPHABLEND;
+  } else if (typeof document !== "undefined") {
     const texture = new DynamicTexture(
       "mapped-lamp-falloff",
       { width: 128, height: 128 },
@@ -501,6 +512,25 @@ function poolMaterial(scene: Scene) {
     material.useAlphaFromDiffuseTexture = true;
   }
   return material;
+}
+
+function legacyPool(context: StreetBuildContext, pool: StandardMaterial, cx: number, cz: number) {
+  const area = new Mesh("mapped-lamp-pool", context.scene);
+  const data = drapeTriangles(
+    [[cx - 5.5, cz - 5.5], [cx + 5.5, cz - 5.5], [cx + 5.5, cz + 5.5], [cx - 5.5, cz + 5.5]],
+    [0, 1, 3, 3, 1, 2],
+    STREET_SURFACE_Y + 0.014,
+  );
+  if (context.compactGround) data.indices = compactStreetQuad(data);
+  data.uvs = [];
+  for (let i = 0; i < data.positions.length; i += 3)
+    data.uvs.push((data.positions[i] - cx) / 11 + 0.5, (data.positions[i + 2] - cz) / 11 + 0.5);
+  const vd = new VertexData();
+  Object.assign(vd, data);
+  vd.applyToMesh(area);
+  area.material = pool;
+  area.isPickable = false;
+  return area;
 }
 
 export function isSourceDirtPolygon(polygon: StreetPolygon) {
@@ -614,7 +644,8 @@ export function buildStreets(context: StreetBuildContext) {
     glow.diffuseColor = Color3.FromHexString("#f7d590");
     glow.emissiveColor.setAll(0);
   }
-  const pool = poolMaterial(context.scene);
+  const municipalGlow = context.municipalGlow === true;
+  const pool = poolMaterial(context.scene, municipalGlow);
   const whitePole = new StandardMaterial(
     "street:photo white parking poles",
     context.scene,
@@ -707,40 +738,12 @@ export function buildStreets(context: StreetBuildContext) {
       lamp.yaw,
       "lens",
     );
-    const area = new Mesh("mapped-lamp-pool", context.scene);
     const cx = lamp.x + dx * 0.8,
       cz = lamp.z + dz * 0.8;
-    const points: GroundPoint[] = [
-      [cx - 5.5, cz - 5.5],
-      [cx + 5.5, cz - 5.5],
-      [cx + 5.5, cz + 5.5],
-      [cx - 5.5, cz + 5.5],
-    ];
-    const poolData = drapeTriangles(
-      points,
-      [0, 1, 3, 3, 1, 2],
-      STREET_SURFACE_Y + 0.014,
-    );
-    if (context.compactGround) poolData.indices = compactStreetQuad(poolData);
-    poolData.uvs = [];
-    for (let i = 0; i < poolData.positions.length; i += 3)
-      poolData.uvs.push(
-        (poolData.positions[i] - cx) / 11 + 0.5,
-        (poolData.positions[i + 2] - cz) / 11 + 0.5,
-      );
-    const vd = new VertexData();
-    Object.assign(vd, poolData);
-    vd.applyToMesh(area);
-    area.material = pool;
-    area.isPickable = false;
-    pools.push(area);
+    if (!municipalGlow) pools.push(legacyPool(context, pool, cx, cz));
     const light = new PointLight(
       `mapped-lamp:${lamp.id}`,
-      new Vector3(
-        lamp.x + dx * 0.8,
-        lamp.groundY + lamp.height - 0.3,
-        lamp.z + dz * 0.8,
-      ),
+      new Vector3(cx, lamp.groundY + lamp.height - 0.3, cz),
       context.scene,
     );
     light.diffuse = Color3.FromHexString("#ffd6a0");
@@ -762,8 +765,9 @@ export function buildStreets(context: StreetBuildContext) {
     context.lights.push(light);
   }
   for (const group of [fixtureParts, lightParts, pools]) {
-    if (!group.length) continue;
-    const mesh = Mesh.MergeMeshes(group, true, true, undefined, false, true);
+    const mesh = group === pools && municipalGlow
+      ? streetGlowMesh(context.scene, insideBuilding)
+      : Mesh.MergeMeshes(group, true, true, undefined, false, true);
     if (mesh) {
       mesh.name =
         group === pools
@@ -773,12 +777,14 @@ export function buildStreets(context: StreetBuildContext) {
             : "mapped-lamp-fixtures";
       mesh.isPickable = false;
       mesh.metadata = {
+        ...mesh.metadata,
         terrainAnchored: true,
         shadowCaster: group === fixtureParts,
         depthCaster: group === fixtureParts ? "opaque" : false,
       };
       mesh.freezeWorldMatrix();
-      if (context.compactGround && group === pools) {
+      if (group === pools && (context.compactGround || municipalGlow)) {
+        if (municipalGlow) mesh.material = pool;
         partitionStreetDetails(mesh, false);
         // The transparent overlay never writes depth or casts shadows.
         // ArtLighting updates its alpha before each scene draw.

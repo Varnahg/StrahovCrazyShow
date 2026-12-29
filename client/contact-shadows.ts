@@ -116,6 +116,9 @@ export class ContactShadows {
     writeQuaternion(instance, entry.rotation);
     instance.setEnabled(visible);
   }
+  hideForRace(hide: (mesh: ContactInstance["mesh"]) => void) {
+    for (const entry of this.instances.values()) hide(entry.mesh);
+  }
   remove(id: string) {
     this.instances.get(id)?.mesh.dispose();
     this.instances.delete(id);

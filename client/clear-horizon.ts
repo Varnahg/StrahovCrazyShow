@@ -254,6 +254,9 @@ uniform horizon: vec3f;
 uniform fogEnd: f32;
 uniform farPlane: f32;
 uniform extent: f32;
+#ifdef FOG
+uniform vFogInfos: vec4f;
+#endif
 var campusMapSampler: sampler;
 var campusMap: texture_2d<f32>;
 @fragment
@@ -288,6 +291,11 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     let wall = vec3f(1.05,.95,.82) * shade;
     tint = mix(wall,vec3f(.27,.34,.39),coverage);
   }
+#ifdef FOG
+  // Babylon EXP uses radial metres. The compressed depth is only for occlusion.
+  let haze = 1. - exp(-d * uniforms.vFogInfos.w);
+#else
   let haze = .095 * smoothstep(410.,uniforms.extent,d);
+#endif
   fragmentOutputs.color = vec4f(mix(sky*tint,sky,haze),1.);
 }`;

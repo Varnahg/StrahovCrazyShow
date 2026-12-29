@@ -9,24 +9,26 @@ export type RaceControl = {
   throttle: -1 | 0 | 1;
   steer: -1 | 0 | 1; // +1 = D / right on the screen
   brake: boolean; // handbrake
-  boost: boolean; // rising edge, one segment
+  boost: boolean; // Shift held, metered by the authoritative 60 Hz simulation
 };
 export type RaceCommand =
   | { type: "join" }
   | { type: "leave"; heat: number }
   | { type: "choose"; heat: number; color: number; style: RaceStyle }
   | { type: "laps"; heat: number; laps: number }
-  | { type: "ready"; heat: number; ready: boolean }
-  | { type: "start"; heat: number }
+  | { type: "ready"; heat: number; lapRevision: number; ready: boolean }
+  | { type: "start"; heat: number; lapRevision: number }
   | { type: "reset"; heat: number }
   | ({ type: "drive"; heat: number; seq: number } & RaceControl);
 export type RaceDriver = {
   slot: number; name: string; color: number; style: RaceStyle; ready: boolean;
   x: number; z: number; yaw: number; vx: number; vz: number;
   speed: number; // signed m/s
+  braking?: boolean; // Authoritative brake state, absent on older frames.
   steer: number; // front wheel angle, radians
   drifting: boolean; charge: number; // 0..3, including fraction
-  boosting: boolean; progress: number; // metres within lap
+  boosting: boolean; // active thrust including the short paid decay
+  progress: number; // metres within lap
   lap: number; // one-based
   nextGate: number; // index in GATES, 0 is finish
   wrongWay: boolean; rank: number; // one-based
@@ -35,6 +37,7 @@ export type RaceDriver = {
 export type RaceFrame = {
   heat: number; tick: number; phase: RacePhase;
   host: number; laps: number; countdown: number; // seconds remaining, 0..3
+  lapRevision?: number; // lobby only, incremented even when reverting to a prior lap count
   elapsedMs: number; remainingMs: number;
   entrants?: number;
   finishers?: { slot: number; name: string; color: number; rank: number; finishMs: number }[];
