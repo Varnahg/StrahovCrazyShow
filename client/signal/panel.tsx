@@ -99,6 +99,7 @@ function Instructions() {
     <span><kbd>F</kbd> Svítilna</span><span><kbd>E</kbd> Sebrat</span>
     <span><kbd>Esc</kbd> Nabídka</span>
     <p>Rozhlížej se tažením myši. Kliknutím do hry myš uzamkneš, klávesou Esc ji uvolníš.</p>
+    <p className="sf-touch">Levým palcem se pohybuj, pravým táhni po obraze. Pro sprint drž Běh. Na vzkaz se podívej a stiskni Sebrat.</p>
   </div>;
 }
 
@@ -204,7 +205,7 @@ function Hud({ session, view }: Props) {
             : live > 1 ? "Noční vrátný stojí. Vidí ho někdo z týmu." : "Noční vrátný stojí."}
         </p> :
           !view.locked && frame.elapsedMs < 12000 && !found && !view.error &&
-            <p>Kliknutím uzamkneš myš. Rozhlížet se můžeš i tažením.</p>}
+            <p className="sf-mouse">Kliknutím uzamkneš myš. Rozhlížet se můžeš i tažením.</p>}
       {found && <div className="sf-note" data-threat={isSignalThreat(found.text)} role="status"><b>Vzkaz {two(found.id + 1)}</b>
         <p>{found.text}</p></div>}
     </div>

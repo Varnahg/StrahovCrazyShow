@@ -143,8 +143,10 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     if (uniforms.atmosphereCloudDetail > .5 && layers.x > .001) {
       relief = clamp(.5+(cloudField.w-lightSide)*1.7,0.0,1.0);
     }
-    let cloudNight = mix(vec3f(.020,.027,.043),vec3f(.055,.070,.095),moon*.7);
-    let shaded = clamp(.18+bulk*.26+(1.0-relief)*.22+wet*.32+overcast*.12,0.0,1.0);
+    let deck = smoothstep(.60,1.0,overcast);
+    let underside = deck * (.34*(bulk-.32) + .09*(.5-relief));
+    let cloudNight = mix(vec3f(.020,.027,.043),vec3f(.055,.070,.095),moon*.7) * (1.0+deck*.24-underside*2.0);
+    let shaded = clamp(.18+bulk*.26+(1.0-relief)*.22+wet*.32+overcast*.12+underside,0.0,1.0);
     let cloudDay = mix(vec3f(.94,.95,.97),vec3f(.43,.49,.58),shaded);
     var cloudColor = mix(cloudNight,cloudDay,day);
     cloudColor += vec3f(.14,.10,.13)*twilight*(1.0-day);

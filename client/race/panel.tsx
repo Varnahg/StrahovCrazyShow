@@ -284,11 +284,6 @@ function Dashboard({ session, view, me, t }: PanelProps) {
   const { drivers, laps, phase } = frame;
   const course = raceTrack(frame.trackId);
   const charge = Math.min(1, Math.max(0, me.charge / 3));
-  const hold = (code: string, label: string, description = label) => <button type="button" aria-label={description}
-    onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); session.controls.hold(code, true); }}
-    onLostPointerCapture={() => session.controls.hold(code, false)}
-    onPointerCancel={() => session.controls.hold(code, false)}
-    onPointerUp={() => session.controls.hold(code, false)}>{label}</button>;
   return <>
     <div className="rc-standing rc-glass">
       <small>{t("Pořadí", "Position")}　{me.rank} / {frame.entrants ?? drivers.length}</small>
@@ -321,13 +316,14 @@ function Dashboard({ session, view, me, t }: PanelProps) {
     </div>
     <div className="rc-tools">
       <button type="button" onClick={() => session.toggleExit()}>{t("Odejít", "Exit")} <kbd>Esc</kbd></button>
-      <button type="button" onClick={() => session.action({ type: "reset" })}>R · Reset</button>
-      <button type="button" onClick={() => session.toggleCamera()}>V · {view.cockpit ? t("Za autem", "Chase") : t("Kokpit", "Cockpit")}</button>
-    </div>
-    <div className="rc-touch">
-      {hold("ArrowLeft","◀",t("Doleva","Left"))}{hold("ArrowRight","▶",t("Doprava","Right"))}{hold("Space","Drift")}
-      {hold("ShiftLeft","Nitro")}{hold("ArrowDown","▼",t("Brzda a zpátečka","Brake and reverse"))}
-      {hold("ArrowUp","▲",t("Plyn","Accelerate"))}
+      <button type="button" onClick={() => session.action({ type: "reset" })}><span className="rc-keys">R · </span>Reset</button>
+      <button type="button" onClick={() => session.toggleCamera()} onPointerDown={event => {
+        if (event.pointerType !== "touch") return;
+        // A third finger while steering gets no compatibility click. Keep
+        // focus on the canvas so swapping cameras cannot release the pedals.
+        event.preventDefault();
+        if (!event.isPrimary) session.toggleCamera();
+      }}><span className="rc-keys">V · </span>{view.cockpit ? t("Za autem", "Chase") : t("Kokpit", "Cockpit")}</button>
     </div>
   </>;
 }
@@ -355,7 +351,7 @@ export function RacePanel({ session, stats, showEntry, join, english }: Props) {
     return <div className="race-host rc-entry">
       <button type="button" disabled={!near} onClick={join}>
         <i className="rc-flag" aria-hidden="true"/>{title}
-        {near ? <><kbd>E</kbd>{t("Přidat se", "Join")}</> :
+        {near ? <><kbd>E</kbd><span>{t("Přidat se", "Join")}</span></> :
           <><b style={{ transform: "rotate(" + direction + "rad)" }}>↑</b>{Math.round(distance)} m</>}
       </button>
     </div>;

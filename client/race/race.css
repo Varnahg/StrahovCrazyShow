@@ -1,4 +1,4 @@
-.game-shell[data-racing=true] > :not(canvas):not(.race-host) { display: none !important; }
+.game-shell[data-racing=true] > :not(canvas):not(.race-host):not(.touch-pad) { display: none !important; }
 
 .race-host {
   position: absolute;
@@ -183,7 +183,7 @@
   flex-shrink: 0;
   background: repeating-conic-gradient(var(--jantar-accent) 0 25%, var(--jantar-recess) 0 50%) 0 0 / 11px 11px;
 }
-.rc-glass, .rc-callout, .rc-tools, .rc-touch { position: absolute; }
+.rc-glass, .rc-callout, .rc-tools { position: absolute; }
 .rc-glass { padding: 10px 14px; }
 .rc-glass small { color: var(--jantar-accent); font-weight: 700; }
 .rc-standing { top: var(--hud-edge); left: var(--hud-edge); width: clamp(174px, 19vw, 248px); }
@@ -217,7 +217,7 @@
 .rc-charge i { display: block; height: 100%; background: var(--jantar-accent); transform-origin: left; }
 .rc-tools { right: var(--hud-edge); top: var(--hud-edge); display: flex; gap: 5px; }
 .rc-tools button { font-size: var(--ui-meta); }
-.rc-touch, .rc-fingers { display: none; }
+.rc-fingers { display: none; }
 .rc-overlay {
   position: absolute;
   inset: 0;
@@ -243,14 +243,6 @@
   .rc-entry button { font-size: var(--ui-meta); }
   .rc-dash .drive-speed { display: flex; }
   .rc-dash .drive-speed strong { font-size: 1.8rem; }
-}
-@media (pointer: coarse) {
-  .rc-keys { display: none; }
-  .rc-fingers { display: inline; }
-  .rc-touch { display: flex; inset: auto var(--hud-edge) var(--hud-bottom); gap: 5px; }
-  .rc-touch button { min-width: 0; width: 15%; max-width: 88px; padding: 6px 3px; min-height: 50px; touch-action: none; }
-  .rc-touch button:nth-child(4) { margin-left: auto; }
-  .rc-map, .rc-dash { bottom: calc(var(--hud-bottom) + 62px); }
 }
 @media (max-width: 430px), (max-height: 600px) {
   .race-host .rc-card { padding: 12px 14px 16px; }

@@ -60,8 +60,8 @@ const definitions = [
   {
     id: "fog",
     label: "Mlha",
-    description: "Dohlednost 400 m; útlum krajiny i oblohy.",
-    values: { cloud: 0.75, visibility: 400, humidity: 98, weatherCode: 45 },
+    description: "Dohlednost 250 m. Mlha zakrývá krajinu i oblohu.",
+    values: { cloud: 0.75, visibility: 250, humidity: 98, weatherCode: 45 },
   },
   {
     id: "rime-fog",
@@ -216,6 +216,23 @@ const definitions = [
       precipitationType: "snow",
       weatherCode: 75,
       visibility: 800,
+    },
+  },
+  {
+    id: "blizzard",
+    label: "Vánice",
+    description: "Sněžení 6 cm/h, západní vítr 12 m/s s poryvy až 21 m/s a dohlednost 180 m.",
+    values: {
+      temperature: -6,
+      cloud: 1,
+      rain: 8.6,
+      snowfall: 6,
+      precipitationType: "snow",
+      weatherCode: 75,
+      wind: 12,
+      windGust: 21,
+      windDirection: 270,
+      visibility: 180,
     },
   },
   {

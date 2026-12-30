@@ -30,6 +30,7 @@ import {
   type PrecipitationFrame,
 } from "../client/precipitation-renderer";
 import { precipitationAppearance } from "../client/weather-particles";
+import { SkyWeatherController } from "../client/sky-weather";
 import {
   createWeatherScenario,
   WEATHER_SCENARIOS,
@@ -314,6 +315,59 @@ test("world wind already converted from FROM moves rain downwind while camera tr
   assert.ok(Math.abs(moved[2] + origin.z - world[2]) < 2e-6);
 });
 
+test("only the authored blizzard pulses and its shader wind matches world displacement", (t) => {
+  const { renderer, input, material } = fixture(t);
+  const weather = Object.freeze(createWeatherScenario("blizzard", 0));
+  const wind = Object.freeze(windVector(weather.wind, weather.windDirection));
+  const frame = { ...input, weather, wind, dt: 1 / 60 };
+  const uniform = (material as unknown as { _vectors2: Record<string, Vector2> })._vectors2.wind;
+  assert.ok(wind.x > 0);
+  let low = Infinity, high = 0;
+  renderer.update({ ...frame, dt: 0 });
+  const data = positions(renderer);
+  for (let i = 1; i <= 360; i++) {
+    const previous = data[0];
+    renderer.update(frame);
+    const shift = (data[0] - previous + 20) % 20;
+    const expected = (uniform.x * .8 + Math.sin(i / 60 * 1.6) * .6) / 60;
+    assert.ok(Math.abs(shift - expected) < 2e-6);
+    low = Math.min(low, uniform.x);
+    high = Math.max(high, uniform.x);
+  }
+  assert.ok(low >= weather.wind && low < weather.wind + .1);
+  assert.ok(high <= weather.windGust! && high > weather.windGust! - .1);
+  const live = { ...weather, preview: undefined };
+  renderer.update({ ...frame, weather: live });
+  assert.equal(uniform.x, wind.x);
+  renderer.update({ ...frame, outside: false });
+  assert.equal(renderer.activeCount, 0);
+  assert.equal(renderer.mesh.isEnabled(), false);
+  renderer.update({ ...frame, weather: createWeatherScenario("clear", 0) });
+  assert.equal(renderer.activeCount, 0);
+});
+
+test("a blizzard after strong wind respects its peak without clipping the two axes separately", (t) => {
+  const { scene, renderer, input, material } = fixture(t);
+  const sky = new SkyWeatherController(scene);
+  t.after(() => sky.dispose());
+  const frame = { instant: Date.UTC(2026, 11, 30, 11), player: input.position, quality: input.quality, dt: 0.1 };
+  sky.update({ ...frame, weather: createWeatherScenario("wind", 0) });
+  const weather = createWeatherScenario("blizzard", 0);
+  const uniform = (material as unknown as { _vectors2: Record<string, Vector2> })._vectors2.wind;
+  for (let i = 0; i < 6; i++) {
+    const { wind } = sky.update({ ...frame, weather });
+    renderer.update({ ...input, dt: frame.dt, wind, weather });
+    assert.ok(wind.x > 14.6 && uniform.length() <= weather.windGust! + 1e-6);
+  }
+  assert.ok(Math.abs(uniform.length() - 21) < 1e-6);
+  const wind = { x: 9, z: -12 };
+  renderer.update({ ...input, weather, wind });
+  assert.ok(Math.abs(uniform.length() - 21) < 1e-6);
+  assert.ok(Math.abs(uniform.x * wind.z - uniform.y * wind.x) < 1e-6);
+  renderer.update({ ...input, weather: { ...weather, preview: undefined, windGust: 10 }, wind });
+  assert.deepEqual(uniform.asArray(), [9, -12]);
+});
+
 test("dt, wraps, teleports, quality and indoor resets preserve compact independent quads inside fixed bounds", (t) => {
   const a = fixture(t),
     b = fixture(t);
@@ -340,8 +394,8 @@ test("dt, wraps, teleports, quality and indoor resets preserve compact independe
       assert.ok(
         data[p] >= -10 &&
           data[p] <= 10 &&
-          data[p + 1] >= -2 &&
-          data[p + 1] <= 10 &&
+          data[p + 1] >= -1 &&
+          data[p + 1] <= 6 &&
           data[p + 2] >= -10 &&
           data[p + 2] <= 10,
       );
@@ -367,8 +421,8 @@ test("dt, wraps, teleports, quality and indoor resets preserve compact independe
   a.renderer.mesh.computeWorldMatrix(true);
   const box = a.renderer.mesh.getBoundingInfo().boundingBox;
   assert.equal(box.minimum.x, -11);
-  assert.equal(box.minimum.y, -3);
-  assert.equal(box.maximum.y, 11);
+  assert.equal(box.minimum.y, -2);
+  assert.equal(box.maximum.y, 7);
   assert.equal(box.centerWorld.x, -2000);
   assert.equal(box.centerWorld.z, 500);
   a.renderer.update({ ...a.input, position: { x: NaN, y: 0, z: 0 } });
@@ -433,6 +487,24 @@ test("ordinary animation reuses buffers and issues one retained position upload,
   assert.equal(f.renderer.mesh.renderingGroupId, 0);
   assert.equal(f.scene.lights.length, 0);
   assert.equal(f.scene.particleSystems.length, 0);
+});
+
+test("the low rain footprint follows the backbuffer and resets across quality switches", (t) => {
+  const { engine, renderer, material, input } = fixture(t);
+  const { _floats } = material as unknown as { _floats: Record<string, number> };
+  let height = 540;
+  t.mock.method(engine, "getRenderHeight", () => height);
+  const frame = { ...input, quality: "low" as const, weather: createWeatherScenario("rain-light", 0) };
+  renderer.update(frame);
+  assert.equal(_floats.rainFootprint, 0.5 * (700 / height));
+  height = 300;
+  renderer.update(frame);
+  assert.equal(_floats.rainFootprint, 0.65);
+  renderer.update({ ...frame, quality: "medium" });
+  assert.equal(_floats.rainFootprint, 0.5);
+  height = 1080;
+  renderer.update(frame);
+  assert.equal(_floats.rainFootprint, 0.5);
 });
 
 test("cold clear preparation and wet/clear/move transitions submit bounded batches", async (t) => {
@@ -577,6 +649,7 @@ test("native WGSL and GLSL expose the same texture-free unlit interface and pres
     assert.match(shader.vertexSource, /projection/);
     assert.doesNotMatch(shader.vertexSource, /farDepth|position\.z\s*=|LIGHT/);
     assert.match(shader.fragmentSource, /contour/);
+    assert.match(shader.fragmentSource, /floor\((?:fragmentInputs\.)?vKind \+ \.5\)/);
     assert.match(shader.fragmentSource, /smoothstep/);
   }
   // CPU processing/NullEngine does not validate native GPU typing or pixels.

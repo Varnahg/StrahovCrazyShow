@@ -417,8 +417,11 @@ void main(void) {
     if (atmosphereCloudDetail > .5 && layers.x > .001) {
       relief = clamp(.5+(cloudField.w-lightSide)*1.7,0.0,1.0);
     }
-    vec3 cloudNight = mix(vec3(.020,.027,.043),vec3(.055,.070,.095),moon*.7);
-    float shaded = clamp(.18+bulk*.26+(1.0-relief)*.22+wet*.32+overcast*.12,0.0,1.0);
+    // Keep detail inside the opaque deck without changing celestial occlusion.
+    float deck = smoothstep(.60,1.0,overcast);
+    float underside = deck * (.34*(bulk-.32) + .09*(.5-relief));
+    vec3 cloudNight = mix(vec3(.020,.027,.043),vec3(.055,.070,.095),moon*.7) * (1.0+deck*.24-underside*2.0);
+    float shaded = clamp(.18+bulk*.26+(1.0-relief)*.22+wet*.32+overcast*.12+underside,0.0,1.0);
     vec3 cloudDay = mix(vec3(.94,.95,.97),vec3(.43,.49,.58),shaded);
     vec3 cloudColor = mix(cloudNight,cloudDay,day);
     cloudColor += vec3(.14,.10,.13)*twilight*(1.0-day);
