@@ -84,6 +84,13 @@ export class RaceRoomAudit {
     this.epoch = previousEpoch;
   }
 
+  get lapRevision() {
+    const revision = this.frame?.lapRevision;
+    assert(this.frame?.phase === "lobby" && typeof revision === "number" &&
+      Number.isSafeInteger(revision) && revision > 0, "Missing lobby lap revision");
+    return revision;
+  }
+
   sees(ids: string[]) {
     return sameIds(this.presence, ids) && !!this.motion && sameIds(this.motion.rows.map(row => row[0]), ids);
   }
@@ -294,9 +301,10 @@ async function checkRoom(worldId: string) {
       ninth.audit.carDriver === observer.session.id && ninth.audit.motion?.car?.driverId === observer.session.id,
       "ordinary emotes, traffic and car occupancy remain available outside the race");
     const all = (predicate: (f: RaceFrame) => boolean) => racers.every(p => predicate(p.audit.frame!));
-    const ready = (p: Peer) => p.command({ type: "ready", heat, ready: true });
+    const ready = (p: Peer) => p.command({ type: "ready", heat, ready: true, lapRevision: p.audit.lapRevision });
+    const initialRevision = host.audit.lapRevision;
     host.command({ type: "laps", heat, laps: 2 });
-    await until(() => all(f => f.laps === 2), "host lap count");
+    await until(() => all(f => f.laps === 2 && f.lapRevision === initialRevision + 1), "host lap count");
     ready(member);
     await until(() => all(f => f.drivers.some(d => d.slot === 1 && d.ready)), "member ready");
     member.command({ type: "laps", heat, laps: 4 });
@@ -306,12 +314,12 @@ async function checkRoom(worldId: string) {
       return d?.style === "stripe" && d.color === 5 && !d.ready;
     }), "paint selection clears ready");
     assert(all(f => f.laps === 2 && f.phase === "lobby"));
-    host.command({ type: "start", heat });
+    host.command({ type: "start", heat, lapRevision: host.audit.lapRevision });
     await until(() => host.audit.errors.length === 1, "premature start rejected");
     assert.match(host.audit.errors.shift()!, /připravenost/);
     for (const p of racers) ready(p);
     await until(() => all(f => f.phase === "lobby" && f.drivers.every(d => d.ready)), "all ready");
-    host.command({ type: "start", heat });
+    host.command({ type: "start", heat, lapRevision: host.audit.lapRevision });
     await until(() => all(f => f.phase === "countdown" && f.countdown > 0), "shared countdown");
     await until(() => all(f => f.phase === "running"), "shared start");
     // Ordered commands in a single socket. A replay of seq 1 must not
@@ -355,8 +363,10 @@ async function checkRoom(worldId: string) {
     assert.equal(ninth.audit.frame!.drivers.length, 1);
     ninth.command({ type: "leave", heat });
     ninth.command({ type: "laps", heat: solo, laps: 1 });
-    ninth.command({ type: "ready", heat: solo, ready: true });
-    ninth.command({ type: "start", heat: solo });
+    await until(() => ninth.audit.frame?.laps === 1, "solo lap count");
+    const lapRevision = ninth.audit.lapRevision;
+    ninth.command({ type: "ready", heat: solo, ready: true, lapRevision });
+    ninth.command({ type: "start", heat: solo, lapRevision });
     await until(() => ninth.audit.frame?.phase === "running" && ninth.audit.frame.laps === 1, "solo start");
     await leave(ninth, solo);
     await until(() => peers.every(p => p.audit.sees(ids)), "solo world return");

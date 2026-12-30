@@ -1,18 +1,16 @@
-import type { StreetMaterial } from "../../shared/streets";
+import type { SurfaceAt } from "./drive-effects";
 import type { AudioFrame } from "./frame";
 import { distanceTo, Motion, stereo, unit } from "./motion";
 import { Bus, Emitter } from "./voices";
 import { Driving, Traffic } from "./vehicles";
-
-type SurfaceAt = (x: number, z: number) => StreetMaterial | undefined;
 
 class Ambience extends Emitter {
   private readonly low = this.noise(145, 0.72);
   private readonly air = this.noise(860, 0.47);
 
   update(now: number, frame: AudioFrame, side: number) {
-    const indoor = frame.player.zone !== "outside";
-    const pace = frame.car ? unit(Math.abs(frame.player.speed) / 35) : 0;
+    const indoor = !frame.race && frame.player.zone !== "outside";
+    const pace = frame.car ? unit(Math.abs(frame.player.speed) / (frame.race ? 75 : 35)) : 0;
     const wind = 0.82 + 0.14 * Math.sin(now * 0.81 + side) + 0.09 * Math.sin(now * 1.37);
     const rain = unit(frame.rain ?? 0);
     this.place(now, side * 0.76, frame.cockpit ? 0.47 : 1, frame.cockpit ? 1330 : 9700);
@@ -83,12 +81,12 @@ export class Soundscape {
     this.motion.observe(dt, frame);
     this.left.update(now, frame, -1);
     this.right.update(now, frame, 1);
-    if (this.car && this.car.id !== frame.car?.id) {
+    if (this.car && (this.car.id !== frame.car?.id || this.car.racing !== !!frame.race)) {
       this.carRelease = this.car.stop();
       this.car = undefined;
     }
     if (!this.car && frame.car && now >= this.carRelease)
-      this.car = new Driving(this.bus, frame.car.id, frame.car.model);
+      this.car = new Driving(this.bus, frame.car.id, frame.car.model, !!frame.race, this.surfaceAt);
     this.car?.update(now, frame, this.motion);
     this.traffic.update(now, frame, this.motion);
     if (this.motion.impact > 0) this.bus.strike("crash", 0.16 + 0.64 * this.motion.impact, 0);

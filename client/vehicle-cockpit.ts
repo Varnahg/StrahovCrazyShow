@@ -5,10 +5,13 @@ import type { VehicleEntity } from "../shared/vehicle";
 import { VEHICLES, type VehicleModel } from "../shared/vehicle-models";
 import { noteDriverCamera } from "./vehicle-jets";
 import { coachwork, paintMaterial, Panels } from "./vehicle-body";
+import { Finish } from "./vehicle-finish";
+import { DriveEffects } from "./audio/drive-effects";
 
 const black=0x101419, vinyl=0x282e36, edge=0x525e6b, metal=0xabb7c0;
 const ivory=0xeef9ff, amber=0xff9944, red=0xff4b35;
 const sweep=Math.PI*1.48;
+const circuitCoast={throttle:0,boosting:false,drifting:false};
 const spoke=(angle:number,r:number):[number,number] => [Math.sin(angle)*r,Math.cos(angle)*r];
 
 function band(p:Panels,x:number,y:number,z:number,r:number,width:number,color:number,n=48) {
@@ -111,8 +114,10 @@ function steeringWheel(m:VehicleModel,accent:number) {
       const t=2*Math.PI*(j+0.5)/10;
       const color=mark ? accent : shade(leather[j],grip?(soft?1.57:0.72):old?1.23:1);
       const next=(j+1)%leather.length;
+      const u=(i%4)/4,v=j/10;
       p.face([a[j],b[j],b[next],a[next]],color,
-        [nx*Math.cos(t),ny*Math.cos(t),Math.sin(t)],shade(color,0.82));
+        [nx*Math.cos(t),ny*Math.cos(t),Math.sin(t)],shade(color,0.82),
+        mark?Finish.Trim:Finish.Leather,[[u,v],[u+.25,v],[u+.25,v+.1],[u,v+.1]]);
     }
     a=b;
     if(!old&&!mark) {
@@ -143,7 +148,21 @@ function steeringWheel(m:VehicleModel,accent:number) {
         if(i===2)strip(p,x,v-0.004,x,v+0.004,-0.0226,0.0018,ivory);
         if(i===1)for(const k of [-1,1])strip(p,x-0.006,v+k*0.004,x+0.006,v+k*0.004,-0.0225,0.0015,alu);
       }
-      if(rs||sedan||hot) p.box(s*0.118,0.036,0.034,0.027,0.102,0.012,alu);
+      if(rs||sedan||hot) {
+        // Concave paddle face and brushed leading edge behind the spokes.
+        const grip=(j:number,u:number):Point=>{
+          const t=j/6;
+          return [s*(.107+.009*t+.027*u),-.015+.102*t,.034-.014*t*t+.004*u];
+        };
+        for(let j=0;j<6;j++){
+          p.face([grip(j,0),grip(j,1),grip(j+1,1),grip(j+1,0)],alu,[0,0,-1],metal,
+            Finish.Alloy,[[0,j/6],[1,j/6],[1,(j+1)/6],[0,(j+1)/6]]);
+          p.face([grip(j,0),grip(j,-.12),grip(j+1,-.12),grip(j+1,0)],vinyl,[0,0,-1],edge);
+        }
+        const tx=s*.128;
+        strip(p,tx-.007,.072,tx+.007,.072,.022,.003,black);
+        if(s<0)strip(p,tx,.065,tx,.079,.022,.003,black);
+      }
     }
     if(pickup||soft)strip(p,s*0.049,-0.037,s*0.131,-0.127,0,0.031,alu);
   }
@@ -224,7 +243,7 @@ function layout(m:VehicleModel,eye:Vector3):Cluster {
     accent:0xf33842,numeral:ivory,casing:0x252a30,face:0x161b23,pointer:0xf64940};
 }
 
-function instruments(p:Panels,m:VehicleModel,d:Cluster){
+function instruments(p:Panels,m:VehicleModel,d:Cluster,speedScale:number){
   const {x,y,z,offset,radius:r,accent,numeral,casing,face}=d;
   const ev=m===VEHICLES.roadster, rs=m===VEHICLES.octavia, classic=m===VEHICLES.felicia;
   const centre=m===VEHICLES.scenic, ranger=m===VEHICLES.ranger;
@@ -281,7 +300,7 @@ function instruments(p:Panels,m:VehicleModel,d:Cluster){
       const mark=s===-1&&i>=27&&!ev?red:i%4&&ev?accent:numeral;
       strip(p,center+x1,y+y1,center+x2,y+y2,z+0.007,i%4?0.0016:0.0031,mark);
       if(i%8===0){
-        const value=String(i*(s===1?5:ev?3.125:0.25));
+        const value=String(i/32*(s===1?speedScale:ev?100:8));
         const size=Math.max(0.005,r*0.082);
         [...value].forEach((ch,j)=>digit(p,Number(ch),
           center+dx+size*1.4*((value.length-1)/2-j),y+dy,z+0.006,size,numeral));
@@ -618,8 +637,16 @@ function panel(m:VehicleModel,eye:Vector3,d:Cluster) {
   for(let i=1;i<columns.length;i++){
     const u=columns[i-1],v=columns[i],z=shape((u+v)/2);
     const topY=dash+(mpv?-0.012:0);
-    p.face([[u,topY,0.984],[v,topY,0.984],[v,topY-0.016,z],[u,topY-0.016,z]],top,[0,1,0],edge);
-    p.face([[u,topY-0.016,z],[v,topY-0.016,z],[v,topY-0.113,z-0.038],[u,topY-0.113,z-0.038]],base,[0,0,-1],top);
+    p.face([[u,topY,0.984],[v,topY,0.984],[v,topY-0.016,z],[u,topY-0.016,z]],top,[0,1,0],edge,Finish.Rubber);
+    // A rolled leather brow with a thin aluminium return spanning the dash.
+    const rail:Rail[]=[[.016,0,edge],[.023,-.014,base],[.038,-.021,base],
+      [.084,-.031,base],[.089,-.034,metal],[.093,-.034,alu],[.113,-.038,top]];
+    for(let j=1;j<rail.length;j++){
+      const [h,d,color]=rail[j-1],[H,D,next]=rail[j];
+      p.face([[u,topY-h,z+d],[v,topY-h,z+d],[v,topY-H,z+D],[u,topY-H,z+D]],
+        color,[0,0,-1],next,j===5?Finish.Alloy:Finish.Leather,
+        [[0,h*8],[1,h*8],[1,H*8],[0,H*8]]);
+    }
     p.face([[u,topY-0.113,z-0.038],[v,topY-0.113,z-0.038],[v,topY-0.21,0.559],[u,topY-0.21,0.559]],base,[0,0,-1],vinyl);
   }
   for(const s of [-1,1]){
@@ -648,7 +675,8 @@ function panel(m:VehicleModel,eye:Vector3,d:Cluster) {
       classic?0x676860:mpv?0x848887:ev?0xd4e1e9:pickup?0x434d5b:sedan?0x555662:0x363e48,pickup);
     p.box(x*0.954,dash-0.205,0,0.081,0.436,l*1.14,base);
     p.face([[x*0.894,dash-0.032,0.185],[x*0.894,dash-0.032,z],
-      [x*0.894,dash-0.433,z],[x*0.894,dash-0.433,0.185]],base,[-sign,0,0],vinyl);
+      [x*0.894,dash-0.433,z],[x*0.894,dash-0.433,0.185]],base,[-sign,0,0],vinyl,
+      Finish.Leather,[[0,0],[1,0],[1,1],[0,1]]);
     p.face([[x*0.894,dash-0.032,0.185],[x*0.894,dash-0.032,z],
       [x*0.99,dash,z],[x*0.99,dash,0.185]],top,[0,1,0],edge);
     p.box(x*0.906,dash-0.047,0.101,0.035,0.019,1.08,stitch);
@@ -854,12 +882,16 @@ export class DriverCockpit {
   private readonly material;
   private readonly upholstery;
   private readonly meter?:ReturnType<typeof jetMeterUpdater>;
+  private readonly speedScale:number;
+  private readonly circuitEngine?:DriveEffects;
   private readonly view=Quaternion.Identity();
   private previousSpeed=-1;
   private suspended=false;
   private readonly exterior;
   private visible=false;
-  constructor(readonly vehicle:TransformNode, readonly model:VehicleModel) {
+  constructor(readonly vehicle:TransformNode, readonly model:VehicleModel,race=false) {
+    this.speedScale=race?320:160;
+    if(race)this.circuitEngine=new DriveEffects(model);
     const scene=vehicle.getScene();
     this.exterior=vehicle.getChildMeshes().filter(mesh=>mesh.isVisible);
     const root=this.root=new TransformNode("driver:"+vehicle.name,scene);
@@ -867,7 +899,7 @@ export class DriverCockpit {
     const eye=this.eye=new Vector3(model.width*0.218,model.height-headroom.get(model)!,0);
     const d=layout(model,eye);
     const displayY=d.y+(model===VEHICLES.scenic || model===VEHICLES.roadster?0.011:0.023);
-    const mat=this.material=paintMaterial(scene,"instrument lighting");
+    const mat=this.material=paintMaterial(scene,"instrument lighting",false);
     mat.disableLighting=true;
     mat.emissiveColor.set(0.94,0.94,0.94);
     const trim=this.upholstery=paintMaterial(scene,"cockpit:brushed-trim");
@@ -886,7 +918,7 @@ export class DriverCockpit {
     const dashboard=panel(model,eye,d),lit=new Panels();
     if(model===VEHICLES.roadster)roadsterMeter(lit,d);
     stack(lit,dashboard,model,eye.y,d.accent);
-    instruments(lit,model,d);
+    instruments(lit,model,d,this.speedScale);
     part(dashboard,"dash",trim);
     const display=part(lit,"instruments");
     if(model===VEHICLES.roadster)this.meter=jetMeterUpdater(display);
@@ -961,7 +993,14 @@ export class DriverCockpit {
     this.reverse.setEnabled(speed < -0.2);
     this.meter?.(car.jetCharge??0,car.jetThrust??0);
     this.wheel.rotation.z=-car.steering*5.2;
-    this.needles[0].rotation.z=(Math.min(1,kmh/160)-0.5)*sweep;
+    this.needles[0].rotation.z=(Math.min(1,kmh/this.speedScale)-0.5)*sweep;
+    if(this.circuitEngine){
+      // The car pose only carries speed. Follow the same seven automatic
+      // bands as the audio, without assuming driver load or a boost event.
+      this.circuitEngine.update(performance.now()/1000,speed,0,circuitCoast);
+      this.needles[1].rotation.z=(this.circuitEngine.rpm/8000-.5)*sweep;
+      return;
+    }
     // Simulated automatic ratios. No engine state feeds back into prediction.
     const ratio=Math.min(1,Math.abs(speed)/this.model.maxForwardSpeed);
     const gear=1+Math.min(4,Math.floor(ratio*5));

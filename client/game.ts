@@ -1,5 +1,7 @@
 import { AuthoredLightPreparation } from "./authored-light-preparation";
 import type { RaceSession } from "./race/session";
+import type { RaceWorld } from "./race/world-visit";
+import { applyCircuitFill } from "./race/night";
 import { racePortal } from "./race/portal";
 import "./render-shaders";
 import { sessionDiagnostics } from "./session-diagnostics";
@@ -131,7 +133,7 @@ import { installPipelineOwners } from "./pipeline-owner";
 import { Scene } from "@babylonjs/core/scene";
 import { Color3, Color4 } from "@babylonjs/core/Maths/math.color";
 import { Vector3, Matrix, Quaternion } from "@babylonjs/core/Maths/math.vector";
-import { vehicleExitAllowed, type VehicleState } from "../shared/vehicle";
+import { VEHICLE_TUNING, vehicleExitAllowed, type VehicleState } from "../shared/vehicle";
 import {
   movementFromKeys,
   vehicleChaseYaw,
@@ -368,12 +370,50 @@ type Avatar = AvatarRig & {
   floorQuery?: (x: number, z: number) => number | undefined;
 };
 
+/** While airborne the pedal only controls thrust. The handbrake still brakes. */
+export function driverBrakeLight(speed: number, pedal: number, handbrake: boolean, flying: boolean) {
+  return handbrake || (!flying && speed * pedal < -VEHICLE_TUNING.directionChangeSpeed);
+}
+
 export class Game {
   race?: RaceSession;
+  private raceWorld?: RaceWorld;
   attachRace(session: RaceSession) {
     if (!this.network || this.race) return;
     this.race = session;
     racePortal(this.scene);
+    this.raceWorld = {
+      camera: this.camera,
+      canLook: () => {
+        const view = session.snapshot();
+        return !!view && !view.confirmExit && !view.leaving &&
+          (view.frame.phase === "running" || view.frame.phase === "countdown");
+      },
+      isolate: hide => {
+        hide(this.car);
+        hide(this.parkedCar);
+        hide(this.selectionMarker);
+        for (const bay of PARKING_SLOTS) hide(this.carFleet?.rootFor(bay.id));
+        for (const avatar of this.avatars.values()) hide(avatar.root);
+        for (const token of this.huntMeshes) hide(token);
+        this.transit?.hideForRace(hide);
+        this.contactShadows.hideForRace(hide);
+      },
+      prepare: (car, dt) => {
+        const pos = car.position;
+        this.updateWorldPresentation(pos);
+        this.cadBuildings?.updateVisibility(this.camera.position);
+        const { night } = this.updateRenderEnvironment(pos, undefined, false, dt, performance.now() / 1000,
+          undefined, false, "outside", car);
+        applyCircuitFill(this.ambient, night);
+        return night;
+      },
+      draw: () => {
+        this.gltfLightBudget.prepareFrame();
+        this.stableLights.update();
+        this.scene.render();
+      },
+    };
   }
   switchRace(active: boolean) {
     // A respawn requested after join but before its acknowledgement was
@@ -2825,7 +2865,7 @@ export class Game {
       this.moveCamera(e);
   };
   moveCamera = (e: MouseEvent) => {
-    if (this.terrainReview) return;
+    if (this.terrainReview || this.race?.isActive()) return;
     let deltaX = e.movementX,
       deltaY = e.movementY;
     if (this.pointerPress) {
@@ -3286,6 +3326,7 @@ export class Game {
     instant = this.timeOverride ?? Date.now(),
     flashlightOn = this.flashlightOn,
     zone?: string,
+    raceCar?: TransformNode,
   ) {
     if (this.environmentProfile)
       this.profiledPreviousExposure = this.scene.imageProcessingConfiguration.exposure;
@@ -3299,8 +3340,8 @@ export class Game {
       quality: this.quality,
     });
     this.environmentProfile?.mark("skyWeather");
-    const beamRoot = (this.actor.vehicle && this.actor.car &&
-      this.carFleet?.rootFor(this.actor.car.id)) || this.car;
+    const beamRoot = raceCar ?? ((this.actor.vehicle && this.actor.car &&
+      this.carFleet?.rootFor(this.actor.car.id)) || this.car);
     const interiorLight = this.b6Reality?.interiorLightEnabled ?? false;
     const extraPracticalLightSlots =
       Number(interiorLight) +
@@ -3319,6 +3360,15 @@ export class Game {
     });
     this.environmentProfile?.mark("artLighting");
     this.updateCarLighting?.(lighting.night);
+    if (!raceCar && this.carFleet?.updateLights) {
+      let braking: boolean | undefined;
+      if (this.actor.vehicle) {
+        const pedal = Number(this.keys.has("KeyW") || this.keys.has("ArrowUp")) -
+          Number(this.keys.has("KeyS") || this.keys.has("ArrowDown"));
+        braking = driverBrakeLight(this.actor.speed, pedal, this.keys.has("Space"), !!this.actor.car?.flying);
+      }
+      this.carFleet.updateLights(lighting.night, this.camera.position, time * 1000, braking);
+    }
     this.environmentProfile?.mark("carLighting");
     const standby = this.vehicleLighting?.update(
       beamRoot,
@@ -3347,7 +3397,7 @@ export class Game {
       season: getTreeSeasonState(instant, this.timeOverride === null ? "regional-model" : "demo"),
     });
     this.environmentProfile?.mark("vegetation");
-    this.transit?.update({
+    if (!raceCar) this.transit?.update({
       now: this.trafficInstant(),
       player: pos,
       quality: this.quality as "low" | "medium" | "high",
@@ -3912,6 +3962,7 @@ export class Game {
     writeQuaternion(this.car, carRotation);
     writeQuaternion(this.parkedCar, carRotation);
     this.updateCarWheels?.(carState);
+    this.carFleet?.presentPrimary?.(this.car, carState, occupied, primaryDriver);
     this.contactShadows.set(
       "car",
       { x: carPosition.x, y: carPosition.y + 0.035, z: carPosition.z },
@@ -4012,8 +4063,8 @@ export class Game {
 
   frame() {
     if (!this.ready || this.disposed) return;
-    if (this.race?.isActive()) {
-      if (!document.hidden) this.race.render(this.engine, Math.min(.1, this.engine.getDeltaTime() / 1000), this.audio);
+    if (this.race?.isActive() && this.raceWorld) {
+      if (!document.hidden) this.race.render(this.raceWorld, Math.min(.1, this.engine.getDeltaTime() / 1000), this.audio);
       return;
     }
     const frameStarted = performance.now();
@@ -4376,6 +4427,7 @@ export class Game {
     if (this.disposed) return;
     this.race?.close();
     this.race = undefined;
+    this.raceWorld = undefined;
     this.hitchTiming?.dispose();
     this.audio?.dispose();
     this.feedbackCapture?.dispose();

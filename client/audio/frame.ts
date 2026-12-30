@@ -8,6 +8,12 @@ export type PassingVehicle = Readonly<{ id: string; position: Vec3; dimensions: 
 export type AudioFrame = Readonly<{
   player: Pick<Player, "x" | "y" | "z" | "yaw" | "speed" | "zone" | "vehicle">;
   renderPosition?: Vec3;
+  race?: Readonly<{
+    boosting: boolean;
+    drifting: boolean;
+    throttle: number;
+    boostPower?: number;
+  }>;
   grounded: boolean;
   car?: {
     id: string;

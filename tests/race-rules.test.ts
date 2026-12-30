@@ -29,12 +29,16 @@ function fixture(count = 1) {
   const frame = (id = "p0") => frames.get(id)!;
   const heat = frame().heat;
   const driver = (id = "p0") => frame(id).drivers.find(d => d.slot === slots.get(id))!;
-  const send = (id: string, type: string, data = {}) => manager.handle(id, { type, heat, ...data });
+  const send = (id: string, type: string, data = {}) => {
+    const revision = type === "ready" || type === "start" ? { lapRevision: frame(id).lapRevision } : {};
+    manager.handle(id, { type, heat, ...revision, ...data });
+  };
   const step = (ticks = 3) => {
     for (let i = 0; i < ticks; i++) manager.step();
   };
   const start = (laps = 1) => {
     send("p0", "laps", { laps });
+    step(); // wait for each client to see the new settings
     for (const id of ids) send(id, "ready", { ready: true });
     send("p0", "start");
     step(3 * RACE_HZ);
@@ -139,6 +143,46 @@ test("lobby accepts only valid style, color, lap count, own readiness and host s
   assert.equal(driver("p1").speed, 0);
 });
 
+test("returning to three laps rejects earlier consent and start even within one broadcast interval", () => {
+  const { ids, send, frame, step, driver, manager, heat } = fixture(8);
+  step();
+  const original = frame().lapRevision;
+  assert.equal(original, 1);
+  for (const id of ids) send(id, "ready", { ready: true });
+  send("p0", "laps", { laps: 10 });
+  send("p0", "laps", { laps: 3 });
+  send("p7", "ready", { ready: true }); // still sees the initial three laps
+  step();
+  assert.equal(frame().laps, 3);
+  assert.equal(frame().lapRevision, original + 2);
+  assert.ok(frame().drivers.every(d => !d.ready));
+  send("p0", "laps", { laps: 3 });
+  send("p7", "laps", { laps: 4 });
+  for (const id of ids.slice(0, 7)) send(id, "ready", { ready: true });
+  const stale = [original, original + 1, original + 3, undefined, "3", 3.5, null, NaN];
+  for (const lapRevision of stale) send("p7", "ready", { ready: true, lapRevision });
+  manager.handle("p7", { type: "ready", heat, ready: true });
+  send("p0", "start");
+  step();
+  assert.equal(frame().phase, "lobby");
+  assert.ok(!driver("p7").ready);
+  assert.equal(frame().lapRevision, original + 2);
+  send("p7", "ready", { ready: true });
+  send("p7", "ready", { ready: false, lapRevision: original });
+  manager.handle("p0", { type: "start", heat });
+  for (const lapRevision of stale) send("p0", "start", { lapRevision });
+  step();
+  assert.ok(frame().drivers.every(d => d.ready));
+  assert.equal(frame().phase, "lobby");
+  send("p0", "start");
+  step();
+  for (const id of ids) {
+    assert.equal(frame(id).phase, "countdown");
+    assert.equal(frame(id).tick, frame().tick);
+    assert.ok(!("lapRevision" in frame(id)));
+  }
+});
+
 test("20 Hz snapshots, bad packets and stale sequences cannot move or keep driving a car", () => {
   const { manager, sent, send, frame, driver, step, start, heat } = fixture();
   start();
@@ -172,7 +216,7 @@ test("20 Hz snapshots, bad packets and stale sequences cannot move or keep drivi
   assert.equal(before.progress, TRACK_LENGTH - 5);
 });
 
-test("a short Shift pulse coalesced with the next 30 Hz control survives until the next physics step", () => {
+test("server meters held Shift per tick and ignores expired pulses, replays and stale inputs", () => {
   const { start, driver, send, step } = fixture();
   start();
   let seq = 0;
@@ -186,12 +230,32 @@ test("a short Shift pulse coalesced with the next 30 Hz control survives until t
   send("p0", "drive", { ...gas, seq: ++seq, boost: true });
   send("p0", "drive", { ...gas, seq: ++seq, boost: false });
   step();
-  assert.ok(driver().boosting);
-  assert.equal(driver().charge, before.charge - 1);
-  send("p0", "drive", { ...gas, seq: seq - 1, boost: true });
-  step(30);
   assert.equal(driver().boosting, false);
-  assert.equal(driver().charge, before.charge - 1);
+  assert.equal(driver().charge, before.charge);
+  for (let i = 0; i < 6; i++) {
+    send("p0", "drive", { ...gas, seq: ++seq, boost: true });
+    step(2);
+  }
+  const released = driver();
+  assert.ok(released.boosting);
+  assert.ok(Math.abs(released.charge - (before.charge - 12 / 72)) < 1e-9);
+  send("p0", "drive", { ...gas, seq: ++seq });
+  send("p0", "drive", { ...gas, seq: seq - 1, boost: true });
+  step();
+  assert.ok(driver().boosting);
+  assert.equal(driver().charge, released.charge);
+  step(6);
+  assert.equal(driver().boosting, false);
+  assert.equal(driver().charge, released.charge);
+  send("p0", "drive", { ...gas, seq: ++seq, boost: true });
+  step(18);
+  const lastFresh = driver();
+  assert.ok(lastFresh.boosting);
+  assert.ok(Math.abs(lastFresh.charge - (released.charge - 18 / 72)) < 1e-9);
+  send("p0", "drive", { ...gas, seq, boost: true });
+  step();
+  assert.equal(driver().boosting, false);
+  assert.equal(driver().charge, lastFresh.charge);
 });
 
 test("leader reflects actual distance, stale heat cannot drive, reset never advances or repeats immediately", () => {

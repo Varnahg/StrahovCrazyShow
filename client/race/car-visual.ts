@@ -1,12 +1,14 @@
 import type { Scene } from "@babylonjs/core/scene";
-import { Quaternion } from "@babylonjs/core/Maths/math.vector";
+import { Quaternion, Vector3 } from "@babylonjs/core/Maths/math.vector";
 import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import { Mesh } from "@babylonjs/core/Meshes/mesh";
 import type { InstancedMesh } from "@babylonjs/core/Meshes/instancedMesh";
 import { VEHICLES } from "../../shared/vehicle-models";
 import { RACE_COLORS, type RaceDriver, type RaceStyle } from "../../shared/race/contract";
-import { sampleTrack, TRACK_LENGTH } from "../../shared/race/track";
-import { coachwork, paintMaterial, Panels, shell, tyre } from "../vehicle-body";
+import { RoadPose } from "../../shared/race/road";
+import { TRACK_LENGTH } from "../../shared/race/track";
+import { coachwork, paintMaterial, Panels, shell, tyre, type LampPatch } from "../vehicle-body";
+import { VehicleLenses } from "../vehicle-lenses";
 import { Batch, type Point, writeSign } from "./track-visual";
 
 const model=VEHICLES.octavia,shape=coachwork(model);
@@ -14,6 +16,19 @@ const pale=0xfff8ec,ink=0x101825;
 const l=model.length/2,half=model.width/2;
 const zero={x:0,y:0,z:0,yaw:0};
 const delta=(a:number,b:number)=>Math.atan2(Math.sin(b-a),Math.cos(b-a));
+
+function numberPlate(b:Batch,slot:number) {
+  writeSign(b,zero,"S"+(slot+1),0,.614,-l-.009,.017,pale);
+}
+
+// Illuminate exactly the strokes on the race plate. The standard plate is
+// behind the custom black backing and must not shine through it.
+class NumberStrokes extends Batch {
+  readonly patches:LampPatch[]=[];
+  override quad(a:Point,b:Point,c:Point,d:Point) {
+    this.patches.push({role:"number",points:[a,b,c,d]});
+  }
+}
 
 function decals(scene:Scene,slot:number,style:RaceStyle,color:number,material:CarTemplates["enamel"]) {
   const b=new Batch();
@@ -64,18 +79,25 @@ function decals(scene:Scene,slot:number,style:RaceStyle,color:number,material:Ca
     }
   }
   for(const sign of [-1,1]) {
-    const panel=(z:number,h:number):Point=>[sign*(.850+.04*(h-.32)),h,z];
+    // Follow the two slopes of the Octavia door below the beltline.
+    // Artwork stands 3–5 mm off the enamel, with ink above its backing.
+    const panel=(z:number,h:number,lift=0):Point=>[
+      sign*(.872+(h-.49)*(h<.49?.104:.038)+lift),h,z,
+    ];
+    const outward:Point=[sign,0,0];
     for(let j=0;j<9;j++){
       const z=-.87+j*.194;
       const rise=style==="sport"?0.115*(1-j/9):0;
+      const color=style==="club"&&j%2?pale:ink;
       b.quad(panel(z,.29),panel(z+.194,.29),panel(z+.194,.364+rise),panel(z,.364+rise),
-        style==="club"&&j%2?pale:ink);
+        color,color,outward);
     }
     if(style!=="sport") {
-      b.quad(panel(.14,.462),panel(.58,.462),panel(.61,.804),panel(.17,.804),pale);
+      b.quad(panel(.14,.462),panel(.58,.462),panel(.61,.804),panel(.17,.804),pale,pale,outward);
+      const stroke=(z:number,h:number)=>panel(z,h,.002);
       for(let i=0;i<3;i++){
         const z=.2+i*.097;
-        b.quad(panel(z,.49),panel(z+.05,.49),panel(z+.13,.765),panel(z+.08,.765),ink);
+        b.quad(stroke(z,.49),stroke(z+.05,.49),stroke(z+.13,.765),stroke(z+.08,.765),ink,ink,outward);
       }
     }
   }
@@ -93,7 +115,7 @@ function decals(scene:Scene,slot:number,style:RaceStyle,color:number,material:Ca
     if(mask&(1<<i))b.quad(glass(u,t),glass(U,t),glass(U,T),glass(u,T),pale);
   });
   b.box(zero,0,.543,-l+.002,.52,.148,.018,ink);
-  writeSign(b,zero,"S"+(slot+1),0,.614,-l-.009,.017,pale);
+  numberPlate(b,slot);
   return b.mesh(scene,"livery-"+slot,material,true);
 }
 
@@ -143,6 +165,13 @@ export class CarTemplates {
     }
     mesh.setVerticesData("color",data);
   }
+
+  /** Release after the last car and its wheel instances have left the scene. */
+  dispose() {
+    this.body.dispose();
+    this.wheel.dispose();
+    this.enamel.dispose();
+  }
 }
 
 /** The server drives the pose. Smooth successive samples for one transmission
@@ -151,7 +180,9 @@ export class RaceCar {
   readonly root:TransformNode;
   readonly body:Mesh;
   readonly wheels:InstancedMesh[];
+  private readonly road=new RoadPose();
   private livery?:Mesh;
+  private lenses?:VehicleLenses;
   private style?:RaceStyle;
   private color=-1;
   private spin=0;
@@ -208,13 +239,18 @@ export class RaceCar {
     if(ds>TRACK_LENGTH/2)ds-=TRACK_LENGTH;
     if(ds<-TRACK_LENGTH/2)ds+=TRACK_LENGTH;
     this.progress=f===1?driver.progress:this.fromProgress+ds*f;
-    this.yaw=f===1?driver.yaw:this.fromYaw+delta(this.fromYaw,driver.yaw)*f;
     this.steering=this.fromSteer+(driver.steer-this.fromSteer)*f;
-    const p=sampleTrack(this.progress);
-    position.set(this.fromX+(driver.x-this.fromX)*f,p.y+.012,this.fromZ+(driver.z-this.fromZ)*f);
-    const grade=Math.atan((sampleTrack(this.progress+1.5).y-sampleTrack(this.progress-1.5).y)/3);
-    const angle=this.yaw-p.yaw;
-    Quaternion.RotationYawPitchRollToRef(this.yaw,-grade*Math.cos(angle),-grade*Math.sin(angle),this.root.rotationQuaternion!);
+    const yaw=f===1?driver.yaw:this.fromYaw+delta(this.fromYaw,driver.yaw)*f;
+    const x=f===1?driver.x:this.fromX+(driver.x-this.fromX)*f;
+    const z=f===1?driver.z:this.fromZ+(driver.z-this.fromZ)*f;
+    if(snap||x!==position.x||z!==position.z||yaw!==this.yaw){
+      this.yaw=yaw;
+      this.road.update(x,z,yaw);
+      position.set(x,this.road.y,z);
+      Quaternion.RotationYawPitchRollToRef(yaw,this.road.pitch,this.road.roll,this.root.rotationQuaternion!);
+      for(let i=0;i<this.wheels.length;i++)
+        this.wheels[i].position.y=model.wheelRadius+this.road.travel[i];
+    }
     this.speed=driver.speed;
     this.spin=(this.spin+driver.speed*dt/model.wheelRadius)%(Math.PI*2);
     for(let i=0;i<this.wheels.length;i++)
@@ -222,7 +258,20 @@ export class RaceCar {
     return snap;
   }
 
+  updateLights(night:number,driver:RaceDriver) {
+    const camera=this.templates.scene.activeCamera;
+    if(camera && Vector3.DistanceSquared(this.root.position,camera.position)>96*96)
+      return this.lenses?.hide();
+    if(!this.lenses) {
+      const strokes=new NumberStrokes();
+      numberPlate(strokes,this.slot);
+      this.lenses=new VehicleLenses(this.root,model,strokes.patches);
+    }
+    this.lenses.update(night,driver.speed,driver.braking===true);
+  }
+
   dispose() {
+    this.lenses?.dispose();
     this.root.dispose();
   }
 }

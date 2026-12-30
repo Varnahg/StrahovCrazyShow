@@ -1,9 +1,8 @@
-import { groundHeight } from "../terrain";
-import { STREET_SURFACE_Y } from "../streets";
 import type { TrackPoint } from "./contract";
+import { roadHeight } from "./road";
 import { COURSE_CORNERS } from "./route-data";
 
-export const HALF_WIDTH = 5.5;
+export const HALF_WIDTH = 4;
 type XZ = Pick<TrackPoint, "x" | "z">;
 const distance = (a: XZ, b: XZ) => Math.hypot(b.x - a.x, b.z - a.z);
 const mix = (a: number, b: number, t: number) => a + (b - a) * t;
@@ -49,7 +48,7 @@ function build() {
     while (dense[end].s < s) end++;
     const a = dense[end - 1], b = dense[end], t = (s - a.s) / (b.s - a.s);
     const x = mix(a.x, b.x, t), z = mix(a.z, b.z, t);
-    track.push({ x, z, y: groundHeight(x, z) + STREET_SURFACE_Y, yaw: 0, s });
+    track.push({ x, z, y: roadHeight(x, z), yaw: 0, s });
   }
   for (let i = 0; i < count; i++) {
     const prev = track[(i + count - 1) % count], next = track[(i + 1) % count];

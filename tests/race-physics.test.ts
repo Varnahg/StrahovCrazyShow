@@ -2,15 +2,18 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Matrix, Vector3 } from "@babylonjs/core/Maths/math.vector";
 import { Viewport } from "@babylonjs/core/Maths/math.viewport";
-import { RACE_HZ, type RaceControl } from "../shared/race/contract";
+import { RACE_HZ, RACE_LIMIT, type RaceControl } from "../shared/race/contract";
 import {
-  createCar, HALF_BODY, HALF_LENGTH, resolveCars, signedSpeed, stepCar,
+  BOOST_TOP, createCar, creditDrift, HALF_BODY, HALF_LENGTH, resolveCars, signedSpeed, stepCar, TOP,
 } from "../shared/race/dynamics";
 import { createRun, drive, recoverRun, settleRace } from "../shared/race/progress";
 import { GATES, HALF_WIDTH, sampleTrack, TRACK_LENGTH } from "../shared/race/track";
+import { VEHICLES } from "../shared/vehicle-models";
 
 const gas: RaceControl = { throttle: 1, brake: false, boost: false, steer: 0 };
 const back: RaceControl = { ...gas, throttle: -1 };
+const nitro: RaceControl = { ...gas, boost: true };
+const near = (actual: number, expected: number) => assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} vs ${expected}`);
 
 test("D and A physically turn right and left in the projected right-handed view", () => {
   const projection = Matrix.PerspectiveFovRH(1, 4 / 3, 0.1, 100);
@@ -29,16 +32,33 @@ test("D and A physically turn right and left in the projected right-handed view"
   }
 });
 
-test("acceleration, brake to zero before reverse, reverse lock and loss of input", () => {
+test("each slot reaches the RS governor progressively on a straight, leaving campus speed unchanged", () => {
+  assert.equal(VEHICLES.octavia.maxForwardSpeed, 33);
+  for (let slot = 0; slot < RACE_LIMIT; slot++) {
+    const { car } = createRun(slot);
+    let hundred = 0, governed = 0, previous = 0;
+    for (let tick = 1; tick <= 15 * RACE_HZ; tick++) {
+      stepCar(car, gas);
+      const speed = signedSpeed(car);
+      assert.ok(speed >= previous - 1e-9 && speed - previous < 7.5 / RACE_HZ);
+      assert.ok(speed * 3.6 <= 250 + 1e-9);
+      if (!hundred && speed * 3.6 >= 100) hundred = tick;
+      if (!governed && speed * 3.6 >= 250 - 1e-9) governed = tick;
+      previous = speed;
+    }
+    assert.ok(Math.abs(hundred / RACE_HZ - 4.2) < 0.05);
+    assert.ok(Math.abs(governed / RACE_HZ - 13) < 0.05);
+    near(signedSpeed(car) * 3.6, 250);
+  }
+});
+
+test("brake from top speed to zero before reverse, reverse lock and loss of input", () => {
   const car = createCar(0, 0, 0);
-  for (let i = 0; i < 3 * RACE_HZ; i++) stepCar(car, gas);
-  assert.ok(car.vz > 16 && car.vz < 21);
-  for (let i = 0; i < 15 * RACE_HZ; i++) stepCar(car, gas);
-  assert.equal(signedSpeed(car), 33);
+  car.vz = TOP;
   for (let i = 0; i < 2 * RACE_HZ; i++) stepCar(car, back);
-  assert.ok(car.vz > 0 && car.vz < 10);
+  assert.ok(car.vz > 35 && car.vz < 37);
   let stopped = false;
-  for (let i = 0; i < 4 * RACE_HZ; i++) {
+  for (let i = 0; i < 6 * RACE_HZ; i++) {
     stepCar(car, back);
     if (car.vz === 0) stopped = true;
   }
@@ -87,31 +107,84 @@ test("a real handbrake slalom earns a segment only on new, unblocked road", () =
   const { car, sliding } = slalom(false);
   assert.ok(sliding > 60 && car.charge >= 1 && car.charge < 1.3);
   assert.equal(slalom(true).car.charge, 0);
-  const baseline = { ...car };
+  const baseline = structuredClone(car);
   for (let i = 0; i < 30; i++) {
-    stepCar(car, { ...gas, boost: true });
+    stepCar(car, nitro);
     stepCar(baseline, gas);
   }
   assert.ok(signedSpeed(car) > signedSpeed(baseline) + 4);
-  assert.equal(car.charge, baseline.charge - 1);
-  assert.ok(car.boostTicks > 0);
+  near(car.charge, baseline.charge - 30 / 72);
+  assert.equal(car.boostPower, 1);
 });
 
-test("three Shift presses spend three segments, holding and packet loss are not new presses", () => {
+test("held Shift meters a full tank, caps speed at 300 km/h and coasts back smoothly", () => {
   const car = createCar(0, 0, 0);
-  car.charge = 3;
-  const pulse = { ...gas, boost: true };
-  for (let n = 0; n < 180; n++) stepCar(car, pulse);
-  assert.equal(car.charge, 2);
-  assert.equal(car.boostTicks, 0);
-  stepCar(car, null);
-  stepCar(car, pulse);
-  assert.equal(car.charge, 2);
-  for (const charge of [1, 0, 0]) {
-    stepCar(car, gas);
-    for (let n = 0; n < 90; n++) stepCar(car, pulse);
-    assert.equal(car.charge, charge);
+  car.drifting = true;
+  for (let i = 0; i < 150; i++) creditDrift(car, 1);
+  assert.equal(car.charge, 3);
+  car.vz = TOP;
+  for (let tick = 1; tick <= 216; tick++) {
+    stepCar(car, nitro);
+    near(car.charge, 3 - tick / 72);
+    near(car.boostPower, Math.min(1, tick / 9));
+    assert.ok(car.vz * 3.6 <= 300 + 1e-9);
   }
+  assert.equal(car.charge, 0);
+  near(car.vz * 3.6, 300);
+  for (let tick = 1; tick <= 4 * RACE_HZ; tick++) {
+    const before = car.vz;
+    stepCar(car, nitro);
+    near(car.boostPower, Math.max(0, 1 - tick / 9));
+    assert.ok(car.vz <= before && before - car.vz < 5 / RACE_HZ);
+  }
+  assert.equal(car.vz, TOP);
+});
+
+test("release stops spending immediately, including short pulses and a final partial tick", () => {
+  for (const interval of [1, 2, 11]) {
+    const car = createCar(0, 0, 0);
+    car.charge = 12.5 / 72;
+    let paid = 0, impulse = 0;
+    for (let tick = 0; tick < interval * 13 + 9; tick++) {
+      const hold = tick % interval === 0;
+      const before = car.charge;
+      stepCar(car, hold ? nitro : gas);
+      if (hold) paid = Math.min(12.5, paid + 1);
+      else assert.equal(car.charge, before);
+      near(car.charge, (12.5 - paid) / 72);
+      assert.ok(car.boostPower >= 0 && car.boostPower <= 1);
+      impulse += car.boostPower;
+    }
+    assert.equal(car.boostPower, 0);
+    assert.equal(car.charge, 0);
+    near(impulse, 12.5);
+  }
+});
+
+test("releasing Shift retains fuel and tapers paid thrust, braking or losing input cuts it", () => {
+  const car = createCar(0, 0, 0);
+  car.charge = 0.5;
+  for (let i = 0; i < 9; i++) stepCar(car, nitro);
+  const remaining = car.charge;
+  near(remaining, 0.375);
+  for (let tick = 1; tick <= 9; tick++) {
+    stepCar(car, gas);
+    assert.equal(car.charge, remaining);
+    near(car.boostPower, 1 - tick / 9);
+  }
+  for (const input of [null, { ...nitro, brake: true }, { ...back, boost: true }]) {
+    stepCar(car, nitro);
+    near(car.boostPower, 1 / 9);
+    const before = car.charge;
+    stepCar(car, input);
+    assert.equal(car.boostPower, 0);
+    assert.equal(car.charge, before);
+  }
+  car.vz = -5;
+  const before = car.charge;
+  stepCar(car, nitro);
+  assert.equal(car.boostPower, 0);
+  assert.equal(car.charge, before);
 });
 
 test("standing, reversing, touching the barrier and sliding without track progress award no turbo", () => {
@@ -148,7 +221,39 @@ test("bumper, door and perpendicular impacts separate boxes without adding kinet
   assert.equal(resolveCars(createCar(0, 0, 0), createCar(2 * HALF_BODY + 0.0001, 0, 0)), false);
 });
 
-test("both barriers repel a full-boost broadside and a two-car squeeze", () => {
+test("a 300 km/h step crosses the finish or hits a rail without carrying thrust through", () => {
+  for (const sign of [-1, 0, 1]) {
+    const run = createRun(0);
+    run.distance = TRACK_LENGTH - 0.7;
+    run.passed = GATES.length;
+    const p = sampleTrack(run.distance);
+    const angle = p.yaw - sign * Math.PI / 2;
+    const car = run.car = createCar(0, 0, angle);
+    car.charge = 1;
+    car.vx = BOOST_TOP * Math.sin(angle);
+    car.vz = BOOST_TOP * Math.cos(angle);
+    for (let tick = 0; tick < 9; tick++) stepCar(car, nitro);
+    const offset = sign * (HALF_WIDTH - HALF_LENGTH - 0.15);
+    car.x = p.x - offset * Math.cos(p.yaw);
+    car.z = p.z + offset * Math.sin(p.yaw);
+    drive(run, nitro);
+    near(signedSpeed(car) * 3.6, 300);
+    assert.equal(car.boostPower, 1);
+    settleRace([run], 6000, 1);
+    assert.equal(car.boostPower, 0);
+    near(car.charge, 1 - 10 / 72);
+    if (sign) {
+      assert.ok(car.contact && signedSpeed(car) < 0);
+      assert.equal(run.finishMs, null);
+    } else {
+      assert.ok(run.finishMs && run.finishMs > 99983 && run.finishMs < 100000);
+      assert.equal(run.distance, TRACK_LENGTH);
+      assert.equal(signedSpeed(car), 0);
+    }
+  }
+});
+
+test("both barriers repel a full-speed broadside and a two-car squeeze", () => {
   const p = sampleTrack(25), rx = -Math.cos(p.yaw), rz = Math.sin(p.yaw);
   for (const sign of [-1, 1]) {
     const runs = [createRun(0), createRun(1)];
@@ -156,8 +261,8 @@ test("both barriers repel a full-boost broadside and a two-car squeeze", () => {
       const offset = sign * (HALF_WIDTH - HALF_BODY * (1 + index * 2) - 0.01);
       run.distance = 25;
       run.car = createCar(p.x + offset * rx, p.z + offset * rz, p.yaw);
-      run.car.vx = 43 * sign * rx;
-      run.car.vz = 43 * sign * rz;
+      run.car.vx = BOOST_TOP * sign * rx;
+      run.car.vz = BOOST_TOP * sign * rz;
     }
     for (let tick = 1; tick <= 10; tick++) {
       for (const run of runs) drive(run, gas);
@@ -199,17 +304,16 @@ test("forward gate crossing is ordered, reverse and repeated crossings cannot fi
 
 test("reset searches backwards, preserves gate and charge frontier and cannot overlap a rival", () => {
   const run = createRun(0), rival = createRun(1);
-  run.car.boostHeld = true;
   run.car.charge = 1.25;
-  run.car.boostTicks = 45;
-  run.car.vx = 25;
+  stepCar(run.car, nitro);
+  assert.ok(run.car.boostPower > 0);
+  const remaining = run.car.charge;
   const original = run.distance;
   assert.ok(recoverRun(run, [run, rival]));
   assert.ok(run.distance < original);
   assert.ok(Math.hypot(run.car.x - rival.car.x, run.car.z - rival.car.z) >= 5.5);
-  assert.equal(run.car.boostTicks, 0);
-  assert.equal(run.car.charge, 1.25);
-  assert.ok(run.car.boostHeld);
+  assert.equal(run.car.boostPower, 0);
+  assert.equal(run.car.charge, remaining);
   assert.equal(run.passed, 0);
   assert.equal(run.furthest, 0);
   assert.equal(signedSpeed(run.car), 0);

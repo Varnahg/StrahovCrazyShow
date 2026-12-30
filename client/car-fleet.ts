@@ -4,14 +4,32 @@ import { Mesh } from "@babylonjs/core/Meshes/mesh";
 import "@babylonjs/core/Meshes/instancedMesh";
 import type { CarModelController } from "./assets";
 import type { Actor, Simulation } from "../shared/simulation";
+import type { VehicleState } from "../shared/vehicle";
+import { vehicleModel } from "../shared/vehicle-models";
 import type { PublicVehicle } from "../shared/vehicle-replication";
 import { remoteObstacle } from "../shared/vehicle-replication";
 import { JetExhaust, driverHasCockpit } from "./vehicle-jets";
+import { VehicleLenses } from "./vehicle-lenses";
 import { writeQuaternion, writeVector3 } from "./transform-updates";
 
 type Sample = { at: number; state: PublicVehicle };
 type Track = { samples: Sample[]; presented: boolean; applied: boolean };
 type Models = Pick<CarModelController, "parkingRoots" | "updateParkingWheels">;
+type Occupant = {
+  root:TransformNode; driver:string|null; local:boolean; speed:number; expires:number;
+  slowed:boolean; brakingUntil:number; lenses?:VehicleLenses;
+};
+
+// Dot velocity with the rotated local +Z, including pitch and roll. V19
+// carries velocity on the primary car but only poses on other remote cars.
+function forward(state:PublicVehicle,x:number,y:number,z:number) {
+  const q=state.rotation;
+  return x*2*(q.x*q.z+q.w*q.y)+y*2*(q.y*q.z-q.w*q.x)+z*(1-2*(q.x*q.x+q.y*q.y));
+}
+function signedSpeed(state:VehicleState) {
+  const v=state.linvel;
+  return v?forward(state,v.x,v.y,v.z):0;
+}
 
 /** Each parking bay is an entity, not a second copy beside a moving car.
  * Parked roots stay on the original instance buffers without per-frame work. */
@@ -25,6 +43,8 @@ export class CarFleet {
   private exhaust?: JetExhaust;
   private exhaustExpiry = 0;
   private suspended = false;
+  private readonly occupants=new Map<string,Occupant>();
+  private sampleAt=0;
 
   /** A loss of authority silences presentation, never Rapier or packet history. */
   setSuspended(value:boolean) {
@@ -33,6 +53,7 @@ export class CarFleet {
     if(value){
       this.exhaust?.hide();
       this.exhaustExpiry=0;
+      for(const row of this.occupants.values())row.lenses?.hide();
     } else {
       for(const track of this.tracks.values()){
         if(track.samples.at(-1)?.state.jetThrust)track.presented=false;
@@ -41,6 +62,7 @@ export class CarFleet {
   }
 
   attach(models: Models) {
+    this.clearLights();
     this.exhaust?.dispose();
     this.exhaust=undefined;
     this.models = models;
@@ -70,6 +92,70 @@ export class CarFleet {
   }
 
   rootFor(id: string) { return this.models?.parkingRoots.get(id); }
+
+  private clearLights() {
+    for(const row of this.occupants.values())row.lenses?.dispose();
+    this.occupants.clear();
+  }
+
+  private vacate(id:string) {
+    const row=this.occupants.get(id);
+    if(!row)return;
+    row.lenses?.dispose();
+    this.occupants.delete(id);
+  }
+
+  private presentOccupant(root:TransformNode,state:PublicVehicle,local:boolean,speed:number,expires=Infinity) {
+    const row=this.occupants.get(state.id);
+    if(!row || row.root!==root || row.driver!==state.driverId || row.local!==local) {
+      row?.lenses?.dispose();
+      this.occupants.set(state.id,{root,driver:state.driverId,local,speed,expires,slowed:false,brakingUntil:0});
+      return;
+    }
+    // A public pose has no pedal. Require a clear loss of pace over a
+    // network sample, then hold briefly between 20 Hz updates.
+    row.slowed ||= !local && row.expires>=this.sampleAt && Math.abs(row.speed)-Math.abs(speed)>.16;
+    row.speed=speed;
+    row.expires=expires;
+  }
+
+  presentPrimary(root:TransformNode,state:VehicleState,occupied:boolean,local:boolean) {
+    if(occupied)this.presentOccupant(root,state,local,signedSpeed(state));
+    else if(this.occupants.size)this.vacate(state.id);
+  }
+
+  updateLights(night:number,eye:Vector3,timeMs:number,localBrake?:boolean) {
+    if(!this.occupants.size)return;
+    for(const [id,row] of this.occupants) {
+      const {root}=row;
+      if(root.isDisposed()){
+        this.vacate(id);
+        continue;
+      }
+      // Leaving the cockpit can restore exterior visibility after the
+      // suspension event. Retire that stale signal before the next draw.
+      if(this.suspended){
+        row.lenses?.hide();
+        continue;
+      }
+      if(row.slowed) {
+        row.brakingUntil=timeMs+160;
+        row.slowed=false;
+      }
+      // Lenses follow the near shell and its quality setting only. Keep the
+      // cached batch out of the cockpit, even when it was created after it.
+      const range=root.metadata?.lensRange??38;
+      if(!root.isEnabled() || driverHasCockpit(root) ||
+        Vector3.DistanceSquared(root.position,eye)>range*range) {
+        row.lenses?.hide();
+        continue;
+      }
+      const fresh=this.sampleAt<=row.expires;
+      const braking=row.local ? localBrake===true : fresh && row.brakingUntil>timeMs;
+      row.lenses??=new VehicleLenses(root,vehicleModel(id));
+      row.lenses.update(night,fresh?row.speed:0,braking);
+    }
+  }
 
   receive(states: readonly PublicVehicle[], at: number, sim?: Simulation) {
     for (const state of states) {
@@ -127,9 +213,18 @@ export class CarFleet {
     (this.exhaust??=new JetExhaust(root)).update(thrust,drive,charge);
   }
 
-  private move(state: PublicVehicle, earlier?: PublicVehicle, t=1, expires=0) {
+  private move(state: PublicVehicle, earlier?: PublicVehicle, t=1, expires=0,interval=0) {
     const root=this.rootFor(state.id);
     if(!root) return;
+    if(state.parked || state.unavailable)this.vacate(state.id);
+    else {
+      let speed=0;
+      if(earlier && interval>0 && interval<=250) {
+        const a=earlier.position,b=state.position;
+        speed=forward(state,b.x-a.x,b.y-a.y,b.z-a.z)*1000/interval;
+      }
+      this.presentOccupant(root,state,false,speed,expires);
+    }
     if(state.jetCharge!==undefined){
       if(state.unavailable){
         root.setEnabled(false);
@@ -157,6 +252,7 @@ export class CarFleet {
 
   render(sim: Simulation, actor: Actor, sampleAt: number, offset: Vector3,
     interpolate: (position: Vector3, rotation: Quaternion)=>void) {
+    this.sampleAt=sampleAt;
     const local=actor.vehicle && actor.car!==sim.car ? actor.car : undefined;
     if(this.localId && this.localId!==local?.id) {
       const previous=sim.cars.get(this.localId);
@@ -178,6 +274,7 @@ export class CarFleet {
         writeQuaternion(root,this.rotation);
         this.models?.updateParkingWheels?.(local.id,state);
         this.presentJets(root,state,Infinity);
+        this.presentOccupant(root,state,true,signedSpeed(state));
       }
     }
     for (const [id,track] of this.tracks) {
@@ -185,14 +282,15 @@ export class CarFleet {
       if(!track.applied)this.applyObstacle(sim,track);
       const list=track.samples, last=list.at(-1)!;
       if(last.state.parked || sampleAt>=last.at || list.length===1) {
-        this.move(last.state,undefined,1,last.at+250);
+        const previous=list.at(-2);
+        this.move(last.state,previous?.state,1,last.at+250,previous?last.at-previous.at:0);
         track.presented=track.applied;
         continue;
       }
       let i=1;
       while (i<list.length-1 && list[i].at<sampleAt) i++;
       const a=list[i-1], b=list[i];
-      this.move(b.state,a.state,Math.max(0,Math.min(1,(sampleAt-a.at)/(b.at-a.at))),last.at+250);
+      this.move(b.state,a.state,Math.max(0,Math.min(1,(sampleAt-a.at)/(b.at-a.at))),last.at+250,b.at-a.at);
     }
     if(this.exhaustExpiry && sampleAt>this.exhaustExpiry){
       this.exhaust?.hide();
@@ -214,6 +312,7 @@ export class CarFleet {
       }
     }
     this.exhaust?.dispose();
+    this.clearLights();
     this.exhaust=undefined;
     this.exhaustExpiry=0;
     this.localId=undefined;

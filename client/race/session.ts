@@ -1,4 +1,4 @@
-import type { AbstractEngine } from "@babylonjs/core/Engines/abstractEngine";
+import type { RaceWorld } from "./world-visit";
 import type { GameAudio } from "../audio/game-audio";
 import type { RaceCommand, RaceEvent, RaceFrame } from "../../shared/race/contract";
 import { atRaceEntry } from "../../shared/race/entry";
@@ -6,11 +6,12 @@ import type { Vec3 } from "../../shared/types";
 import { VEHICLES } from "../../shared/vehicle-models";
 import { RaceControls } from "./controls";
 
-type Renderer = Pick<import("./renderer").RaceRenderer, "render" | "dispose" | "camera">;
-type Load = () => Promise<(engine: AbstractEngine) => Renderer>;
+type Renderer = Pick<import("./renderer").RaceRenderer, "render" | "dispose" | "camera"> &
+  { look: { cancel(): void } };
+type Load = () => Promise<(world: RaceWorld) => Renderer>;
 const defaultLoad: Load = async () => {
   const { RaceRenderer } = await import("./renderer");
-  return engine => new RaceRenderer(engine);
+  return world => new RaceRenderer(world);
 };
 
 type View = {
@@ -110,6 +111,7 @@ export class RaceSession {
   }
 
   neutral = () => {
+    this.renderer?.look.cancel();
     this.controls.clear();
     this.drive(0);
   };
@@ -121,7 +123,7 @@ export class RaceSession {
     this.action({ type: "leave" });
   }
 
-  render(engine: AbstractEngine, dt: number, audio?: GameAudio) {
+  render(world: RaceWorld, dt: number, audio?: GameAudio) {
     const v = this.view;
     if (!v || v.leaving) return;
     if (!this.renderer) {
@@ -130,22 +132,27 @@ export class RaceSession {
       const token = this.generation;
       void this.load().then(create => {
         if (token !== this.generation || !this.view || this.view.leaving) return;
-        this.renderer = create(engine);
+        this.renderer = create(world);
       }).catch(error => { if (token === this.generation) this.fail(error); });
       return;
     }
     try {
       this.drive(dt);
       this.renderer.render(v.frame, v.you, dt, v.cockpit);
+      world.draw();
       if (!v.loaded) this.update({ ...v, loaded: true });
       if (audio && (v.frame.phase === "running" || v.frame.phase === "countdown")) {
         const me = v.frame.drivers.find(d => d.slot === v.you)!;
         const { x, z, vx, vz, yaw, speed } = me;
+        const keys = this.controls.keys;
+        const throttle = Number(keys.has("KeyW") || keys.has("ArrowUp")) -
+          Number(keys.has("KeyS") || keys.has("ArrowDown"));
         audio.setSuspended(false);
         audio.update(dt, {
           player: { x, y: 0, z, yaw, speed, zone: "Strahov", vehicle: true },
           camera: this.renderer.camera, grounded: true, cockpit: v.cockpit,
-          keys: this.controls.keys, traffic: [], velocities: stationary,
+          race: { boosting: me.boosting, drifting: me.drifting, throttle },
+          keys, traffic: [], velocities: stationary,
           car: { id: "circuit", model: VEHICLES.octavia, flying: false, body: { linvel: () => ({ x: vx, y: 0, z: vz }) } },
         });
       } else audio?.setSuspended(true);

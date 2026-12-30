@@ -1,162 +1,164 @@
-import type { AbstractEngine } from "@babylonjs/core/Engines/abstractEngine";
-import { Scene } from "@babylonjs/core/scene";
-import { UniversalCamera } from "@babylonjs/core/Cameras/universalCamera";
 import { Vector3 } from "@babylonjs/core/Maths/math.vector";
-import { RACE_LIMIT, type RaceDriver, type RaceFrame, type RacePhase } from "../../shared/race/contract";
-import { HALF_WIDTH, sampleTrack } from "../../shared/race/track";
+import { RACE_LIMIT, type RaceDriver, type RaceFrame } from "../../shared/race/contract";
+import { HALF_WIDTH, sampleTrack, TRACK } from "../../shared/race/track";
+import { roadHeight } from "../../shared/race/road";
 import { VEHICLES } from "../../shared/vehicle-models";
 import { DriverCockpit } from "../vehicle-cockpit";
+import { headlampHeight } from "../vehicle-body";
 import { CarTemplates, RaceCar } from "./car-visual";
-import { createScenery } from "./scenery";
 import { createCircuit } from "./track-visual";
 import { RaceEffects } from "./visual-effects";
+import { WorldVisit, type RaceWorld } from "./world-visit";
+import { RaceLook } from "./camera-look";
 
-type Entrant={car:RaceCar; emit:ReturnType<RaceEffects["attach"]>};
+type Entrant = { car: RaceCar; emit: ReturnType<RaceEffects["attach"]> };
 
-/** Participant-only scene. Game owns the engine, animation loop, input and HUD. */
+/** The race owns its cars, signs and barriers. Only Game renders the campus. */
 export class RaceRenderer {
-  private readonly scene:Scene;
-  readonly camera:UniversalCamera;
-  private readonly templates:CarTemplates;
-  private readonly circuit:ReturnType<typeof createCircuit>;
-  private readonly effects:RaceEffects;
-  private readonly entrants:Array<Entrant|undefined>=new Array(RACE_LIMIT);
-  private readonly target=new Vector3();
-  private cabin?:DriverCockpit;
-  private heat=-1;
-  private phase?:RacePhase;
-  private focused=-1;
-  private wasInside=false;
-  private yaw=0;
-  private preview=0;
-  private disposed=false;
+  readonly camera;
+  readonly look;
+  private readonly entrants: Array<Entrant | undefined> = new Array(RACE_LIMIT);
+  private readonly target = Vector3.Zero();
+  private templates?: CarTemplates;
+  private circuit?: ReturnType<typeof createCircuit>;
+  private effects?: RaceEffects;
+  private visit?: WorldVisit;
+  private cabin?: DriverCockpit;
+  private heat = -1;
+  private focused = -1;
+  private wasInside = false;
+  private yaw = 0;
+  private disposed = false;
 
-  constructor(engine:AbstractEngine){
-    const scene=this.scene=new Scene(engine);
-    try {
-      scene.detachControl();
-      scene.useRightHandedSystem=true;
-      scene.skipPointerMovePicking=true;
-      scene.skipPointerDownPicking=true;
-      scene.skipPointerUpPicking=true;
-      const camera=this.camera=new UniversalCamera("race:camera",new Vector3(0,4,0),scene);
-      camera.minZ=.08;
-      camera.maxZ=1000;
-      camera.fov=.88;
-      scene.activeCamera=camera;
-      createScenery(scene);
-      this.circuit=createCircuit(scene);
-      this.templates=new CarTemplates(scene);
-      this.effects=new RaceEffects(scene);
-    }catch(error){
-      scene.dispose();
-      throw error;
-    }
+  constructor(private readonly world: RaceWorld) {
+    this.camera = world.camera;
+    this.look = new RaceLook(this.camera.getEngine().getRenderingCanvas(), world.canLook);
   }
 
-  private remove(slot:number) {
-    const entrant=this.entrants[slot];
-    if(!entrant)return;
-    if(this.cabin?.vehicle===entrant.car.root){
+  private remove(slot: number) {
+    const entrant = this.entrants[slot];
+    if (!entrant) return;
+    if (this.cabin?.vehicle === entrant.car.root) {
       this.cabin.dispose(this.camera);
-      this.cabin=undefined;
+      this.cabin = undefined;
     }
     entrant.car.dispose();
-    this.entrants[slot]=undefined;
+    this.entrants[slot] = undefined;
   }
 
-  private cameraView(car:RaceCar,driver:RaceDriver,dt:number,inside:boolean,reset:boolean){
-    const camera=this.camera,position=car.root.position;
-    if(inside){
-      if(this.cabin?.vehicle!==car.root){
+  private cameraView(car: RaceCar, driver: RaceDriver, dt: number, inside: boolean, reset: boolean) {
+    const camera = this.camera, position = car.root.position;
+    this.look.update(inside, dt, driver.speed);
+    if (inside) {
+      if (this.cabin?.vehicle !== car.root) {
         this.cabin?.dispose(camera);
-        this.cabin=new DriverCockpit(car.root,VEHICLES.octavia);
+        this.cabin = new DriverCockpit(car.root, VEHICLES.octavia, true);
       }
-      this.cabin.update(camera,car);
-      this.yaw=car.yaw;
+      this.cabin.update(camera, car, this.look.yaw, this.look.pitch);
+      this.yaw = car.yaw;
       return;
     }
     this.cabin?.hide(camera);
     camera.upVector.set(0,1,0);
-    if(this.phase==="lobby"){
-      // Outboard front three-quarter view. Leave room for the choice panel on
-      // the left and never put the adjacent starting slot between car and eye.
-      this.preview+=dt;
-      const side=car.slot%2?1:-1;
-      const angle=car.yaw-side*(.58+.065*Math.sin(this.preview*.52));
-      const s=Math.sin(angle),c=Math.cos(angle);
-      camera.position.set(position.x+s*5.38,position.y+1.98,position.z+c*5.38);
-      this.target.set(position.x-c*.48,position.y+.84,position.z+s*.48);
-      this.yaw=angle+Math.PI;
-      camera.fov=.90;
-    } else {
-      const vx=driver.vx,vz=driver.vz;
-      const slip=driver.speed>2?Math.atan2(vx*Math.cos(car.yaw)-vz*Math.sin(car.yaw),
-        vx*Math.sin(car.yaw)+vz*Math.cos(car.yaw)):0;
-      const targetYaw=car.yaw+.4*Math.max(-.8,Math.min(.8,slip));
-      const diff=targetYaw-this.yaw;
-      this.yaw=reset?targetYaw:this.yaw+Math.atan2(Math.sin(diff),Math.cos(diff))*(1-Math.exp(-dt*12));
-      const s=Math.sin(this.yaw),c=Math.cos(this.yaw);
-      const path=sampleTrack(car.progress);
-      const along=Math.cos(this.yaw-path.yaw);
-      const rear=sampleTrack(car.progress-7.45*along);
-      const ahead=sampleTrack(car.progress+5*along);
-      const rx=-Math.cos(rear.yaw),rz=Math.sin(rear.yaw);
-      let x=position.x-7.45*s,z=position.z-7.45*c;
-      const lateral=(x-rear.x)*rx+(z-rear.z)*rz;
-      const limit=HALF_WIDTH-.38;
-      const trim=lateral-Math.max(-limit,Math.min(limit,lateral));
-      x-=trim*rx; z-=trim*rz;
-      camera.position.set(x,rear.y+3.13,z);
-      this.target.set(position.x+5*s,ahead.y+.64,position.z+5*c);
-      const fov=driver.boosting?0.992:0.888;
-      camera.fov=reset?fov:camera.fov+(fov-camera.fov)*(1-Math.exp(-dt*7));
-    }
-    if(this.target.z===camera.position.z)this.target.z+=1e-9;
+    const vx = driver.vx, vz = driver.vz;
+    const slip = driver.speed > 2 ? Math.atan2(vx * Math.cos(car.yaw) - vz * Math.sin(car.yaw),
+      vx * Math.sin(car.yaw) + vz * Math.cos(car.yaw)) : 0;
+    const targetYaw = car.yaw + .4 * Math.max(-.8,Math.min(.8, slip));
+    const diff = targetYaw - this.yaw;
+    this.yaw = reset ? targetYaw : this.yaw + Math.atan2(Math.sin(diff), Math.cos(diff)) * (1 - Math.exp(-dt * 12));
+    const angle = this.yaw + this.look.yaw;
+    const s = Math.sin(angle), c = Math.cos(angle);
+    const path = sampleTrack(car.progress);
+    const arm = this.look.distance;
+    const elevation = .305 + this.look.pitch;
+    const horizontal = Math.cos(elevation) * arm;
+    const rear = sampleTrack(car.progress - horizontal * Math.cos(angle - path.yaw));
+    const rx = -Math.cos(rear.yaw), rz = Math.sin(rear.yaw);
+    let x = position.x - horizontal * s, z = position.z - horizontal * c;
+    // Stay inside the guardrails, including when looking across the road.
+    const lateral = (x - rear.x) * rx + (z - rear.z) * rz;
+    const limit = HALF_WIDTH - .32;
+    const trim = lateral - Math.max(-limit, Math.min(limit, lateral));
+    x -= trim * rx;
+    z -= trim * rz;
+    // An adjacent car can be directly under the chase camera on the grid.
+    // Keep the near plane above its pitched roof even at the lowest angle.
+    const roof = VEHICLES.octavia.height + .47;
+    const desiredY = position.y + .84 + arm * Math.sin(elevation);
+    // Constrain the line of sight as well as the eye under the start lights.
+    // Both endpoints are below the gantry when the segment crosses its plane.
+    const start = TRACK[0];
+    const along = (x - start.x) * Math.sin(start.yaw) + (z - start.z) * Math.cos(start.yaw);
+    const side = (z - start.z) * Math.sin(start.yaw) - (x - start.x) * Math.cos(start.yaw);
+    const clearance = Math.max(0, Math.abs(along) - arm - 1, Math.abs(side) - arm - HALF_WIDTH);
+    const y = Math.max(roadHeight(x,z) + roof, Math.min(desiredY, start.y + 4.05 + clearance * .65));
+    camera.position.set(x,y,z);
+    // Keep the vehicle in frame at the side of the course and when orbiting.
+    const lead = Math.min(4.3, arm * .55) * Math.max(0, Math.cos(this.look.yaw));
+    this.target.set(position.x + lead*s, position.y + .78 - this.look.pitch * .32, position.z + lead*c);
+    if (this.target.z === z) this.target.z += 1e-9;
     camera.setTarget(this.target);
+    const fov = driver.boosting ? .992 : .888;
+    camera.fov = reset ? fov : camera.fov + (fov - camera.fov) * (1 - Math.exp(-dt * 7));
   }
 
-  render(frame:RaceFrame,you:number,dt:number,cockpit:boolean):void {
-    if(this.disposed)return;
-    const elapsed=Number.isFinite(dt)?Math.min(.1,Math.max(0,dt)):0;
-    const newHeat=this.heat!==frame.heat;
-    const transition=newHeat||this.phase!==frame.phase;
-    const inside=cockpit&&frame.phase!=="lobby";
-    if(newHeat){
-      for(let i=0;i<RACE_LIMIT;i++)this.remove(i);
+  render(frame: RaceFrame, you: number, dt: number, cockpit: boolean): void {
+    if (this.disposed) return;
+    // The popup stays over the actual entry court until all drivers start.
+    if (frame.phase === "lobby") return;
+    const scene = this.camera.getScene();
+    this.visit ??= new WorldVisit(this.world);
+    this.circuit ??= createCircuit(scene);
+    this.templates ??= new CarTemplates(scene);
+    this.effects ??= new RaceEffects(scene);
+    const elapsed = Number.isFinite(dt) ? Math.min(.1, Math.max(0,dt)) : 0;
+    const newHeat = this.heat !== frame.heat;
+    if (newHeat) {
+      for (let i = 0; i < RACE_LIMIT; i++) this.remove(i);
       this.effects.reset();
-      this.heat=frame.heat;
-      this.preview=0;
+      this.heat = frame.heat;
     }
-    this.phase=frame.phase;
-    let active=0,local:RaceDriver|undefined,resetCamera=false;
-    for(const d of frame.drivers) {
-      if(!Number.isInteger(d.slot)||d.slot<0||d.slot>=RACE_LIMIT)continue;
-      active|=1<<d.slot;
-      let entry=this.entrants[d.slot];
-      if(!entry) {
-        const car=new RaceCar(this.templates,d.slot);
-        this.entrants[d.slot]=entry={car,emit:this.effects.attach(car)};
+    let active = 0, local: RaceDriver | undefined, resetCamera = false;
+    for (const d of frame.drivers) {
+      if (!Number.isInteger(d.slot) || d.slot < 0 || d.slot >= RACE_LIMIT) continue;
+      active |= 1 << d.slot;
+      let entry = this.entrants[d.slot];
+      if (!entry) {
+        const car = new RaceCar(this.templates, d.slot);
+        const model = VEHICLES.octavia;
+        car.root.metadata = { ...car.root.metadata,
+          beamOrigin: new Vector3(0, headlampHeight(model), model.length / 2 + .025) };
+        this.entrants[d.slot] = entry = { car, emit: this.effects.attach(car) };
       }
-      const snap=entry.car.update(d,frame.tick,elapsed,transition);
-      const show=frame.phase==="running"&&d.finishMs===null;
-      entry.emit(show&&d.drifting,show&&d.boosting&&(!inside||d.slot!==you),elapsed);
-      if(d.slot===you) {local=d;resetCamera=snap;}
+      const snap = entry.car.update(d, frame.tick, elapsed, newHeat);
+      const show = frame.phase === "running" && d.finishMs === null;
+      entry.emit(show && d.drifting, show && d.boosting && (!cockpit || d.slot !== you), elapsed);
+      if (d.slot === you) { local = d; resetCamera = snap; }
     }
-    for(let i=0;i<RACE_LIMIT;i++)if(!(active&(1<<i)))this.remove(i);
-    if(!local)return;
-    this.cameraView(this.entrants[you]!.car,local,elapsed,inside,resetCamera||this.wasInside!==inside||this.focused!==you);
-    this.focused=you;
-    this.wasInside=inside;
-    this.circuit(frame,local.finishMs===null?local.nextGate:-1);
-    this.effects.update(elapsed,this.yaw);
-    this.scene.render();
+    for (let i = 0; i < RACE_LIMIT; i++) if (!(active & (1 << i))) this.remove(i);
+    if (!local) return;
+    const own = this.entrants[you]!.car;
+    this.cameraView(own, local, elapsed, cockpit, resetCamera || this.wasInside !== cockpit || this.focused !== you);
+    this.focused = you;
+    this.wasInside = cockpit;
+    const night = this.world.prepare(own.root,elapsed) ?? 0;
+    this.circuit(frame, local.finishMs === null ? local.nextGate : -1, night);
+    for (const driver of frame.drivers)
+      this.entrants[driver.slot]?.car.updateLights(night, driver);
+    this.effects.update(elapsed, this.yaw + this.look.yaw);
   }
 
-  dispose():void {
-    if(this.disposed)return;
-    this.disposed=true;
-    for(let i=0;i<RACE_LIMIT;i++)this.remove(i);
-    this.scene.dispose();
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.look.dispose();
+    try {
+      for (let i = 0; i < RACE_LIMIT; i++) this.remove(i);
+      this.effects?.dispose();
+      this.templates?.dispose();
+      this.circuit?.dispose();
+    } finally {
+      this.visit?.dispose();
+    }
   }
 }

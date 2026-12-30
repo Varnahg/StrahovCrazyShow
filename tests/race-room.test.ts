@@ -92,10 +92,12 @@ test("race and world messages cannot cross the membership boundary even for one 
 test("the observer captures a brief steering pulse once and retires it with the heat", () => {
   const { audit, race, leave } = admitted();
   const heat = audit.frame!.heat;
-  race.handle(id, { type: "ready", heat, ready: true });
-  race.handle(id, { type: "start", heat });
+  const lapRevision = audit.lapRevision;
+  race.handle(id, { type: "ready", heat, ready: true, lapRevision });
+  race.handle(id, { type: "start", heat, lapRevision });
   for (let i = 0; i < 3 * RACE_HZ; i++) race.step();
   assert.equal(audit.frame!.phase, "running");
+  assert.throws(() => audit.lapRevision, /Missing lobby lap revision/);
   assert.equal(audit.forwardRight.size, 0);
   const drive = { type: "drive", heat, seq: 1, steer: 1, throttle: 1, brake: false, boost: false };
   race.handle(id, drive);
