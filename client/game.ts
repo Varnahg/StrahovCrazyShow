@@ -1,5 +1,7 @@
 import { AuthoredLightPreparation } from "./authored-light-preparation";
 import type { RaceSession } from "./race/session";
+import { RaceTelemetry } from "./race/telemetry";
+import type { SignalSession } from "./signal/session";
 import type { RaceWorld } from "./race/world-visit";
 import { applyCircuitFill } from "./race/night";
 import { racePortal } from "./race/portal";
@@ -377,7 +379,11 @@ export function driverBrakeLight(speed: number, pedal: number, handbrake: boolea
 
 export class Game {
   race?: RaceSession;
+  signal?: SignalSession;
   private raceWorld?: RaceWorld;
+  private raceTelemetry?: RaceTelemetry;
+  private returnFromActivity?: "race" | "signal";
+  private lastSignalFrame?: { start: number; phase: string; map: number; heat: number };
   attachRace(session: RaceSession) {
     if (!this.network || this.race) return;
     this.race = session;
@@ -409,13 +415,25 @@ export class Game {
         return night;
       },
       draw: () => {
+        this.raceTelemetry?.beforeDraw();
         this.gltfLightBudget.prepareFrame();
         this.stableLights.update();
         this.scene.render();
+        this.raceTelemetry?.afterDraw();
       },
     };
   }
-  switchRace(active: boolean) {
+  switchMinigame(active: boolean, kind: "race" | "signal") {
+    this.completedDiagnosticCallback = undefined;
+    this.returnFromActivity = !active && sessionDiagnostics.isRecording ? kind : undefined;
+    this.lastSignalFrame = undefined;
+    this.raceTelemetry?.close();
+    this.raceTelemetry = active && kind === "race" && this.race && sessionDiagnostics.isRecording
+      ? new RaceTelemetry(sessionDiagnostics, this.race) : undefined;
+    if (kind === "signal" && sessionDiagnostics.isRecording) {
+      sessionDiagnostics.resetFrameContext();
+      sessionDiagnostics.event("action", { action: active ? "signal-enter" : "signal-leave" });
+    }
     // A respawn requested after join but before its acknowledgement was
     // deliberately ignored by the server, so no respawn reply can follow.
     if (active && this.respawnPending) {
@@ -2105,7 +2123,7 @@ export class Game {
   /** One path for R and the GUI. Ordered transport sees old inputs before the
    * request; no fresh input is predicted or queued until the forced reply. */
   requestRespawn() {
-    if (this.terrainReview || this.race?.isActive()) return false;
+    if (this.terrainReview || this.race?.isActive() || this.signal?.isActive()) return false;
     sessionDiagnostics.event("action", { action: "respawn" });
     if (!this.ready || this.respawnPending) return false;
     this.clearPendingMovement();
@@ -2532,7 +2550,7 @@ export class Game {
   interact() {
     if (!this.ready || this.terrainReview) return;
     const p = this.actor.position;
-    if (this.race?.isActive() || (!this.actor.vehicle && this.race?.tryJoin(p, this.sim.surfaceHeight(p.x, p.z)))) return;
+    if (this.signal?.isActive() || this.race?.isActive() || (!this.actor.vehicle && this.race?.tryJoin(p, this.sim.surfaceHeight(p.x, p.z)))) return;
     sessionDiagnostics.event("action", {
       action: "interact",
       vehicle: this.actor.vehicle,
@@ -2644,9 +2662,11 @@ export class Game {
   blur = () => this.clearHeldInput();
   visibility = () => {
     this.blur();
+    this.raceTelemetry?.visibilityChanged();
+    this.lastSignalFrame = undefined;
     this.hitchTiming?.visibilityChanged();
     this.productionPlayback?.reset();
-    if (!document.hidden && this.network && !this.race?.isActive()) {
+    if (!document.hidden && this.network && !this.race?.isActive() && !this.signal?.isActive()) {
       const inputEpoch = this.networkTimeline.snapshot().inputEpoch;
       if (inputEpoch !== null) this.onAction?.("resync", { inputEpoch });
     }
@@ -2660,7 +2680,7 @@ export class Game {
       this.blur();
   };
   keyDown = (e: KeyboardEvent) => {
-    if (this.race?.isActive()) return;
+    if (this.race?.isActive() || this.signal?.isActive()) return;
     if (textEntryTarget(e.target) || e.defaultPrevented) return;
     if (this.uiModal && (e.target as Element | null)?.closest?.("[data-player-chat]")) return;
     if (!this.ready) return;
@@ -2865,7 +2885,7 @@ export class Game {
       this.moveCamera(e);
   };
   moveCamera = (e: MouseEvent) => {
-    if (this.terrainReview || this.race?.isActive()) return;
+    if (this.terrainReview || this.race?.isActive() || this.signal?.isActive()) return;
     let deltaX = e.movementX,
       deltaY = e.movementY;
     if (this.pointerPress) {
@@ -4061,10 +4081,53 @@ export class Game {
     }
   }
 
+  private frameSignal(session: SignalSession) {
+    const dt = Math.min(.1, this.engine.getDeltaTime() / 1000);
+    if (!sessionDiagnostics.isRecording) {
+      session.render(this.engine, this.canvas, dt);
+      return;
+    }
+    const start = performance.now();
+    session.render(this.engine, this.canvas, dt);
+    const view = session.snapshot();
+    if (!view?.loaded || view.leaving) {
+      this.lastSignalFrame = undefined;
+      return;
+    }
+    const { frame, me } = view;
+    const last = this.lastSignalFrame;
+    if (!last || frame.phase !== last.phase || frame.mapIndex !== last.map || frame.heat !== last.heat) {
+      sessionDiagnostics.resetFrameContext();
+      sessionDiagnostics.event("action", { action: "signal-phase", phase: frame.phase, map: frame.mapIndex,
+        transitionMs: last ? start - last.start : null });
+      this.lastSignalFrame = { start, phase: frame.phase, map: frame.mapIndex, heat: frame.heat };
+      return;
+    }
+    const frameMs = start - last.start;
+    last.start = start;
+    const cpuMs = performance.now() - start;
+    sessionDiagnostics.recordFrame({
+      frameMs, frameStartedAtMs: start, cpuMs, gpuMs: null, phases: { signalCallback: cpuMs },
+    }, () => ({
+      mode: "signal", phase: frame.phase, map: frame.mapIndex, players: frame.players.length,
+      collected: frame.collected, alive: me.alive, light: view.light, menu: view.menu,
+      position: { x: me.x, z: me.z },
+    }));
+  }
   frame() {
     if (!this.ready || this.disposed) return;
+    if (this.signal?.isActive()) {
+      if (!document.hidden) this.frameSignal(this.signal);
+      return;
+    }
     if (this.race?.isActive() && this.raceWorld) {
-      if (!document.hidden) this.race.render(this.raceWorld, Math.min(.1, this.engine.getDeltaTime() / 1000), this.audio);
+      if (!document.hidden) {
+        const telemetry = this.raceTelemetry;
+        const startedAt = telemetry?.begin();
+        this.race.render(this.raceWorld, Math.min(.1, this.engine.getDeltaTime() / 1000), this.audio);
+        if (telemetry && telemetry === this.raceTelemetry && startedAt !== undefined)
+          telemetry.finish(startedAt, this.race.snapshot());
+      }
       return;
     }
     const frameStarted = performance.now();
@@ -4074,6 +4137,11 @@ export class Game {
     this.onBeforeInputFrame?.(frameStarted);
     const rawFrameMs = this.engine.getDeltaTime(),
       dt = Math.min(0.1, rawFrameMs / 1000);
+    const returning = this.returnFromActivity;
+    if (returning) {
+      this.returnFromActivity = undefined;
+      sessionDiagnostics.event("action", { action: returning + "-return-frame", frameStartedAtMs: frameStarted, frameMs: rawFrameMs });
+    }
     const gpuCounter = this.engineInstrumentation.captureGPUFrameTime
       ? this.engineInstrumentation.gpuFrameTimeCounter
       : undefined;
@@ -4114,7 +4182,7 @@ export class Game {
     this.advanceSimulation(dt, frameStarted);
     const simulationEnded = performance.now();
     if (this.graphicsApplying) {
-      if (sessionDiagnostics.isRecording) sessionDiagnostics.recordFrame({
+      if (sessionDiagnostics.isRecording && !returning) sessionDiagnostics.recordFrame({
         frameMs: rawFrameMs, frameStartedAtMs: frameStarted, cpuMs: simulationEnded - frameStarted, gpuMs: null,
         phases: { simulation: simulationEnded - frameStarted, world: 0, avatarsAndCamera: 0, environment: 0, render: 0, labels: 0 },
         previousCallback: this.completedDiagnosticCallback,
@@ -4204,7 +4272,8 @@ export class Game {
         render: renderEnded - environmentEnded,
         labels: frameCpuEnded - renderEnded,
       };
-      if (sessionDiagnostics.isRecording)
+      // The first interval and any pending GPU query straddle two different worlds.
+      if (sessionDiagnostics.isRecording && !returning)
         sessionDiagnostics.recordFrame({
           frameMs: rawFrameMs,
           frameStartedAtMs: frameStarted,
@@ -4425,7 +4494,12 @@ export class Game {
   }
   dispose() {
     if (this.disposed) return;
+    // The UI can detach the Game before RaceSession.close calls switchWorld.
+    this.raceTelemetry?.close();
+    this.raceTelemetry = undefined;
     this.race?.close();
+    this.signal?.close();
+    this.signal = undefined;
     this.race = undefined;
     this.raceWorld = undefined;
     this.hitchTiming?.dispose();

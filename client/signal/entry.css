@@ -1,0 +1,36 @@
+.game-shell[data-signal="true"] > :not(canvas):not(.signal-layer) {
+  display: none !important;
+}
+.game-shell .signal-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 31;
+}
+.game-shell .signal-layer :is(button, input, select, a) { pointer-events: auto; }
+.game-shell .world-status .signal-entry {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font: inherit;
+  font-weight: 650;
+  gap: 7px;
+  min-height: 28px;
+  cursor: pointer;
+  pointer-events: auto;
+  padding: 3px 10px;
+  color: #ffdab1;
+  background: #281e19;
+  border: 1px solid #bc844c;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+.game-shell .world-status .signal-entry svg { color: #ffae5d; }
+.game-shell .world-status .signal-entry:is(:hover, :focus-visible) {
+  background: #4a2d18;
+  border-color: #ffb868;
+  color: #fff3e3;
+}
+@media (max-width: 700px) {
+  .game-shell .world-status .signal-entry { padding: 2px 6px; gap: 4px; font-size: 12px; }
+}

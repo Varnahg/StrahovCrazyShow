@@ -27,6 +27,7 @@ import { initPhysics, Simulation } from "../shared/simulation";
 import { atRaceEntry } from "../shared/race/entry";
 import { Minigames } from "./minigames";
 import { RaceManager } from "./race/manager";
+import { SignalManager } from "./signal/manager";
 import {
   CAD_DOOR_DEFINITIONS,
   CAD_DOOR_DEFINITION_HASH,
@@ -116,6 +117,7 @@ await initPhysics();
 class StrahovRoom extends Room {
   readonly minigames = new Minigames<Client>();
   private race?: RaceManager;
+  private signal?: SignalManager;
   autoDispose = false;
   // Inputs arrive in 30 packets/s; this cap also bounds otherwise unknown messages.
   maxMessagesPerSecond = 150;
@@ -167,27 +169,32 @@ class StrahovRoom extends Room {
     });
   }
 
-  private handleRace(client: Client, payload: unknown) {
+  private handleActivity(kind: "race" | "signal", client: Client, payload: unknown) {
     const id = client.auth.id;
     if (this.connections.get(id) !== client) return;
     if (this.minigames.has(id)) {
-      this.minigames.handle(id, client, payload);
+      // An activity must never see another channel's commands, even when heat IDs coincide.
+      if (this[kind]?.has(id)) this.minigames.handle(id, client, payload);
       return;
     }
     if (!payload || typeof payload !== "object" || !("type" in payload) ||
-        payload.type !== "join" || !store.rate(id, "race-join", 3, 3000)) return;
+        payload.type !== "join" || !store.rate(id, kind + "-join", 3, 3000)) return;
     const player = store.players.get(id), actor = this.sim.actors.get(id);
     if (!player || !actor || actor.vehicle || !actor.grounded ||
-        !atRaceEntry(actor.position, this.sim.surfaceHeight(actor.position.x, actor.position.z))) {
-      client.send("race", { type: "error", reason: "Přijď pěšky k závodní bráně na centrálním parkovišti." });
+        (kind === "race" && !atRaceEntry(actor.position, this.sim.surfaceHeight(actor.position.x, actor.position.z)))) {
+      client.send(kind, { type: "error", reason: kind === "race"
+        ? "Přijď pěšky k závodní bráně na centrálním parkovišti."
+        : "Do noční hry se můžeš připojit pěšky ze země." });
       return;
     }
-    this.race ??= new RaceManager(
-      (who, event) => this.connections.get(who)?.send("race", event),
-      (who, heat, reason) => this.returnFromRace(who, heat, reason),
-    );
-    if (!this.minigames.enter(client, this.race, player, actor.capture())) {
-      client.send("race", { type: "error", reason: "Závod už běží nebo je obsazený. Zkus další rozjížďku." });
+    const leave = (who: string, heat: number, reason: string) => this.returnFromActivity(kind, who, heat, reason);
+    const activity = kind === "race"
+      ? this.race ??= new RaceManager((who, event) => this.connections.get(who)?.send("race", event), leave)
+      : this.signal ??= new SignalManager((who, event) => this.connections.get(who)?.send("signal", event), leave);
+    if (!this.minigames.enter(client, activity, player, actor.capture())) {
+      client.send(kind, { type: "error", reason: kind === "race"
+        ? "Závod už běží nebo je obsazený. Zkus další rozjížďku."
+        : "Mrtvá frekvence už probíhá nebo je plno. Zkus to po skončení kola." });
       return;
     }
     this.captureCheckpoint(id);
@@ -200,7 +207,7 @@ class StrahovRoom extends Room {
     this.syncSocial();
   }
 
-  private returnFromRace(id: string, heat: number, reason: string) {
+  private returnFromActivity(kind: "race" | "signal", id: string, heat: number, reason: string) {
     const client = this.connections.get(id);
     if (!client) return;
     const visit = this.minigames.take(id, client);
@@ -217,7 +224,7 @@ class StrahovRoom extends Room {
     store.players.set(id, player);
     // The client retires the race view first. Doors must precede the new
     // authority epoch and the next motion delta needs a complete baseline.
-    client.send("race", { type: "left", heat, reason });
+    client.send(kind, { type: "left", heat, reason });
     this.sendWorldState(client);
     client.send("events", store.events);
     client.send("activity", store.activity);
@@ -234,7 +241,8 @@ class StrahovRoom extends Room {
       );
     singletonRoomId = this.roomId;
     activeRoom = this;
-    this.onMessage<unknown>("race", (client, payload) => this.handleRace(client, payload));
+    for (const kind of ["race", "signal"] as const)
+      this.onMessage<unknown>(kind, (client, payload) => this.handleActivity(kind, client, payload));
     this.doorInteractions = new ServerDoorInteractions(
       this.sim,
       CAD_DOOR_DEFINITIONS,
@@ -842,10 +850,11 @@ class StrahovRoom extends Room {
   private changeSocial(c: Client, target: string, change: () => void | Promise<void>) {
     const id = c.auth.id;
     if (!store.rate(id, "social-queue", 12, 10000)) return;
+    const inWorld = () => this.connections.get(id) === c && !this.minigames.has(id);
     this.socialWrites = this.socialWrites.then(async () => {
-      if (this.connections.get(id) === c && target !== id) await change();
+      if (target !== id && inWorld()) await change();
     }).catch(error => {
-      c.send("notice", error instanceof Error ? error.message : "account-storage-unavailable");
+      if (inWorld()) c.send("notice", error instanceof Error ? error.message : "account-storage-unavailable");
     });
   }
   private award(name: string) {

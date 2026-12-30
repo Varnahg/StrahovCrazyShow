@@ -12,6 +12,7 @@ import ts from "typescript";
 import { Vector3, Quaternion } from "@babylonjs/core/Maths/math.vector";
 import { Observable } from "@babylonjs/core/Misc/observable";
 import { WebGpuFrameLifecycleProfile } from "../client/webgpu-frame-lifecycle-profile";
+import { RaceTelemetry } from "../client/race/telemetry";
 import {
   SessionDiagnostics,
   type DiagnosticsEnvironment,
@@ -62,6 +63,10 @@ const members = declaration.members.filter(
       "setDriveSuspended",
       "suspendDrivePresentation",
       "finishDiagnosticCallback",
+      "switchMinigame",
+      "returnFromActivity",
+      "frameSignal",
+      "lastSignalFrame",
       "canServiceNetworkGap",
       "frame",
       "updateWorldPresentation",
@@ -100,6 +105,7 @@ const compiled = ts.transpileModule(
 ).outputText;
 // Same-realm object literals exercise the real sanitizer's plain-object policy.
 const script = new Script(`(function(environment) {
+  const { RaceTelemetry } = environment;
   const { createRenderPreferences, resolveVisualSettings, renderBudget, exports, Vector3, Quaternion, writeQuaternion, writeVector3, performance, document, window,
     fixedLightTrial, lightLayoutSnapshot, driverIndicators, vehicleExitAllowed, CAD_DOOR_DEFINITIONS, MAX_AUTHORITY_AGE_MS,
     testImportMeta, sessionDiagnostics, vehicleCameraCanFollow, zoneAt, applyArtLighting, getTreeSeasonState, snapshotTransportDiagnostics, snapshotTimelineDiagnostics, readWebGpuMainPassTiming, HUNT_POINTS, localizeText } = environment;
@@ -167,6 +173,7 @@ function fixture(hostname = "localhost", fixedLightTrial = false, zoneAt = (_p: 
     window: { devicePixelRatio: 1, removeEventListener() {} },
     testImportMeta: { env: { DEV: false } },
     sessionDiagnostics: recorder,
+    RaceTelemetry,
     vehicleCameraCanFollow: () => false,
     zoneAt,
     HUNT_POINTS: [],
@@ -889,4 +896,75 @@ test("disabled recorder performs no context work and not-ready/disposed Game pro
   f.game.frame();
   assert.equal(f.renders(), 1);
   assert.equal(f.posts.length, 0);
+});
+
+test("Game.switchMinigame isolates the return interval and the first outstanding GPU reading", async t => {
+  for (const applying of [false, true]) {
+    const f = fixture();
+    t.after(() => f.recorder.dispose());
+    f.recorder.start();
+    await f.recorder.flush();
+    const g = f.game;
+    Object.assign(g, {
+      setUiModal() {}, selectTarget() {}, suspendDrivePresentation() {},
+      race: { isActive: () => false, snapshot: () => null },
+      canvas: { dataset: {} },
+    });
+    g.switchMinigame(true, "race");
+    g.switchMinigame(false, "race");
+    g.graphicsApplying = applying;
+    g.engine.getDeltaTime = () => 171;
+    g.frame();
+    g.graphicsApplying = false;
+    g.engine.getDeltaTime = () => 16;
+    g.frame();
+    f.recorder.resetFrameContext();
+    await f.recorder.flush();
+    const events = f.records();
+    const returns = events.filter(r => r.kind === "action" && r.data.action === "race-return-frame");
+    assert.equal(returns.length, 1);
+    assert.equal(returns[0].data.frameMs, 171);
+    const windows = events.filter(r => r.kind === "frame-window");
+    assert.equal(windows.length, 1);
+    assert.deepEqual(windows[0].data.frameMs, [16]);
+    assert.deepEqual(windows[0].data.gpuMs, [null]);
+  }
+});
+
+test("night dispatch records only a seeker's own position and returns once without advancing the main world", async t => {
+  const f = fixture();
+  t.after(() => f.recorder.dispose());
+  f.recorder.start();
+  await f.recorder.flush();
+  const g = f.game;
+  let active = true;
+  let draws = 0;
+  const frame = { phase: "lobby", mapIndex: 2, heat: 7, players: [{ name: "secret-peer" }], collected: 0 };
+  const signal = {
+    isActive: () => active,
+    render() { draws++; },
+    snapshot: () => ({ frame, loaded: true, light: true, menu: false, me: { x: 8, z: -7, alive: true } }),
+  };
+  Object.assign(g, { signal, setUiModal() {}, selectTarget() {}, suspendDrivePresentation() {}, canvas: { dataset: {} } });
+  g.switchMinigame(true, "signal");
+  f.time(120); g.frame();
+  f.time(140); g.frame();
+  frame.phase = "running";
+  f.time(190); g.frame();
+  f.time(214); g.frame();
+  assert.equal(draws, 4);
+  assert.equal(f.renders(), 0);
+  active = false;
+  g.switchMinigame(false, "signal");
+  g.frame();
+  g.frame();
+  f.recorder.resetFrameContext();
+  await f.recorder.flush();
+  const records = f.records();
+  assert.equal(records.filter(r => r.data.action === "signal-return-frame").length, 1);
+  assert.doesNotMatch(JSON.stringify(records), /secret-peer/);
+  const windows = records.filter(r => r.kind === "frame-window");
+  assert.deepEqual(windows.map(r => r.data.frameMs), [[20], [24], [16]]);
+  assert.equal((windows[1].data.context as { phase: string }).phase, "running");
+  assert.equal(f.renders(), 2);
 });

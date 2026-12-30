@@ -472,6 +472,14 @@ function fixture() {
     network: true,
     canvas: { dataset: {} },
     localPlayer: { id: "self" },
+    signal: {
+      isActive: () => false,
+      receive(event: unknown) {
+        effects.push("signal.receive");
+        state.signalEvent = event;
+      },
+      close() {},
+    },
     race: {
       isActive: () => false,
       receive(event: unknown) {
@@ -511,6 +519,7 @@ function fixture() {
       return true;
     };
   const environment: Record<string, any> = {
+    signalGame: game.signal,
     idleGraphicsState: { applying: false, phase: null, error: null, restartRequired: false },
     exports: {},
     ...refs,
@@ -748,6 +757,7 @@ function payloads(id = "self") {
     welcome: { id, players: [player], events: [], activity: { hunt: [] }, playerChatVersion: 1 },
     presence: [player],
     race: { type: "error", reason: "fixture" },
+    signal: { type: "error", reason: "fixture" },
     traffic: { tick: 23, vehicles: [] },
     motion: new MotionEncoder().encode({
       time: 1000,
@@ -797,6 +807,10 @@ test("every current room UI subscription still applies its message", () => {
   for (const [type, data] of Object.entries(payloads())) {
     ui.effects.length = 0;
     room.message(type, data);
+    if (type === "signal") {
+      assert.deepEqual(ui.effects, ["signal.receive"]);
+      assert.equal(ui.state.signalEvent, data);
+    }
     if (type === "race") {
       assert.deepEqual(ui.effects, ["race.receive"]);
       assert.equal(ui.state.raceEvent, data);
