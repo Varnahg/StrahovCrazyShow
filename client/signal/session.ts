@@ -1,7 +1,7 @@
 import type { AbstractEngine } from "@babylonjs/core/Engines/abstractEngine.pure.js";
 import type { SignalCommand, SignalEvent, SignalFrame, SignalPlayer } from "../../shared/signal/contract";
 import { signalMap, SIGNAL_MAPS, type SignalNote } from "../../shared/signal/maps";
-import { signalPickup } from "../../shared/signal/geometry";
+import { signalPickup, signalWatching } from "../../shared/signal/geometry";
 import { SignalControls, SignalPointer } from "./controls";
 import { SignalAmbience } from "./ambience";
 
@@ -14,13 +14,13 @@ const defaultLoad: Load = async () => {
 
 export type SignalView = {
   frame: SignalFrame; you: number; me: SignalPlayer; loaded: boolean; leaving: boolean;
-  menu: boolean; muted: boolean; light: boolean; locked: boolean;
+  menu: boolean; muted: boolean; light: boolean; locked: boolean; inSight: boolean;
   target?: SignalNote; found?: SignalNote; watching?: SignalPlayer; error?: string;
 };
 
 const finished = (f: SignalFrame) => f.phase === "won" || f.phase === "lost";
 
-/** One visit to the dispatch room. The canvas, engine and socket stay with Game. */
+/** One search in the dormitory courtyards. The canvas, engine and socket stay with Game. */
 export class SignalSession {
   readonly controls = new SignalControls();
   private readonly ambience = new SignalAmbience();
@@ -120,17 +120,21 @@ export class SignalSession {
       this.ambience.silence();
     }
     const menu = !!v?.menu && !reset && me.alive;
+    const map = signalMap(frame.mapIndex);
     const added = frame.collected & ~(newHeat ? 0 : v.frame.collected);
-    const fresh = added ? signalMap(frame.mapIndex).notes.find(n => added & (1 << n.id)) : undefined;
+    const fresh = added ? map.notes.find(n => added & (1 << n.id)) : undefined;
     if (fresh) this.foundUntil = frame.elapsedMs + 5500;
-    if (running && me.alive && !this.background && !menu)
-      this.ambience.update(me.noise, !frame.collector.frozen, !!fresh);
+    // Frozen is shared by the team. Only claim eye contact from our own pose.
+    const active = running && me.alive && !this.background && !menu;
+    const inSight = active && frame.collector.frozen &&
+      (frame.players.length === 1 || signalWatching(map, me, frame.collector));
+    if (active && v?.loaded) this.ambience.update(frame, me, !!fresh, inSight);
     this.update({
-      frame, you, me, menu, loaded: !!v?.loaded, leaving: false,
+      frame, you, me, menu, inSight, loaded: !!v?.loaded, leaving: false,
       muted: this.ambience.muted, light: me.alive && this.controls.light,
       locked: !!this.pointer?.locked, error: reset ? undefined : v?.error,
       watching: running && !me.alive ? frame.players.find(p => p.alive) : undefined,
-      target: running && me.alive && !menu ? this.target(frame, me) : undefined,
+      target: active ? this.target(frame, me) : undefined,
       found: fresh ?? (frame.elapsedMs < this.foundUntil ? v?.found : undefined),
     });
   }
@@ -144,7 +148,7 @@ export class SignalSession {
   private transmit(cmd: SignalCommand) {
     if (this.send(cmd)) return true;
     this.close();
-    this.notice("Spojení s dispečinkem se přerušilo.");
+    this.notice("Připojení ke hře se přerušilo.");
     return false;
   }
 
@@ -271,7 +275,7 @@ export class SignalSession {
   private fail(error: unknown) {
     if (!this.view || this.view.leaving) return;
     console.error("Signal renderer", error);
-    this.leave("Noční mapu se nepodařilo zobrazit. Vracíš se na Strahov.");
+    this.leave("Dvory kolejí se nepodařilo zobrazit. Vracíš se do hlavní hry.");
   }
 
   render(engine: AbstractEngine, canvas: HTMLCanvasElement, dt: number) {

@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useSyncExternalStore, type ReactNode } from "react";
 import { SIGNAL_LIMIT, SIGNAL_PAGES } from "../../shared/signal/contract";
 import { SIGNAL_MAPS, signalMap } from "../../shared/signal/maps";
+import { isSignalThreat } from "../../shared/signal/messages";
 import type { SignalSession, SignalView } from "./session";
 import "./panel.css";
 
@@ -13,8 +14,8 @@ function count(mask: number) {
   return total;
 }
 
-function Dialog({ title, channel, onCancel, children }: {
-  title: string; channel: number; onCancel: () => void; children: ReactNode;
+function Dialog({ title, lobby, onCancel, children }: {
+  title: string; lobby: boolean; onCancel: () => void; children: ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -24,45 +25,57 @@ function Dialog({ title, channel, onCancel, children }: {
     dialog.querySelector("h2")?.focus({ preventScroll: true });
     return () => dialog.close();
   }, []);
-  return <dialog className="sf-console" ref={ref} aria-labelledby={titleId} aria-modal="true"
+  return <dialog className="sf-book" ref={ref} aria-labelledby={titleId} aria-modal="true"
     onCancel={event => { event.preventDefault(); onCancel(); }}>
     <header>
-      <div className="sf-call">
-        <svg width="32" height="18" viewBox="0 0 32 18" fill="none" stroke="currentColor"
-          strokeWidth="1.8" strokeLinejoin="round" aria-hidden="true">
-          <path d="M0 9h6l2-5 4 11 4-14 3 16 3-12 3 7 2-3h5" />
-        </svg>
-        <span>Noční dispečink</span><b>Kanál {two(channel + 1)}</b>
-      </div>
+      <svg className="sf-key" width="72" height="72" viewBox="0 0 72 72" fill="none"
+        stroke="currentColor" aria-hidden="true">
+        <circle cx="36" cy="36" r="32" strokeDasharray="77 4 47 2 44 6 14 8" opacity=".58"/>
+        <g transform="rotate(32 36 36)" strokeWidth="1.9" strokeLinejoin="round">
+          <path d="M33 31a11 11 0 1 1 6 0v13h7v5h-3v4h3v5h-7v3h-6Z"/>
+          <circle cx="36" cy="17" r="3.5"/>
+          <path d="M36 32v26" strokeWidth="1"/>
+        </g>
+        <path d="m44 57 16-33m-8 32 9-22m-25 26 5-11" stroke="#ba5849" strokeWidth="1.5"/>
+      </svg>
+      <div className="sf-label">{lobby ? "Kniha návštěv" : "Strahov po půlnoci"}</div>
       <h2 tabIndex={-1} id={titleId}>{title}</h2>
     </header>
     {children}
   </dialog>;
 }
 
-function MapSymbol({ id }: { id: number }) {
-  return <svg viewBox="0 0 64 36" width="64" height="36" fill="none" stroke="currentColor"
-    strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.65" aria-hidden="true">
-    {id === 0 ? <>
-      <path d="M8 24V8h30v16H8Zm30-12h9l7 8v7h-3m-10 0H25M8 27h6m29-14v7h10M13 12v8m5-8v8m5-8v8m5-8v8" />
-      <circle cx="19.5" cy="27.5" r="3.5" /><circle cx="46" cy="27.5" r="3.5" />
-    </> : id === 1 ? <>
-      <path d="M23 32l9-21 9 21m-15-6h12m-13 4 10-10h-6l10 10M24 7q-6 5 0 10m16-10q6 5 0 10M19 3q-10 9 0 18M45 3q10 9 0 18"/>
-      <circle cx="32" cy="10" r="2" fill="currentColor" />
-    </> : <path d="M14 31v-5H6l6-8H8l7-10 6 9m11 14v-5H20l8-10h-5l9-13 9 13h-5l8 10H32m17 5v-6h9l-6-8h4L49 7l-6 9M6 31h52" />}
+/** Six-storey dormitories, west to east, facing the two gaps on each map. */
+function Courtyard({ id }: { id: number }) {
+  const centre = 3 + id * 3;
+  return <svg viewBox="0 0 120 54" width="120" height="54" fill="currentColor" aria-hidden="true">
+    <circle cx={[35, 83, 67][id]} cy="12" r="8" fill="#ffe1ab" opacity=".78"/>
+    <path d="M1 43H119M3 47H43M59 47H116M34 51H82" stroke="currentColor" opacity=".32"/>
+    {[-1, 0, 1].map(offset => {
+      const n = centre + offset;
+      return <g key={n} transform={"translate(" + (42 + offset * 40) + " " + (offset ? 11 : 6) + ")"}>
+        <path d="M1 32V7L17 2 36 9V32Z" fill="#181718" stroke="currentColor" strokeWidth="1.1"/>
+        <path d="M1 32V7L17 2V32Z" opacity=".3"/>
+        <text x="9" y="21" fontSize="11" fontWeight="800" textAnchor="middle">{n}</text>
+        <path d="M6 32V25H12V32M16 32V2" fill="#100f10" stroke="currentColor" strokeWidth=".7"/>
+        <g transform="translate(20 7) skewY(16)">
+          <path d="M0 0H15M0 4H15M0 8H15M0 12H15M0 16H15M0 20H15"
+            stroke="currentColor" strokeWidth="2" strokeDasharray="2 2" opacity=".42"/>
+          <rect x={(n % 3) * 4} y={((n * 3 + id) % 5) * 4 - 1} width="2.5" height="2.5" fill="#ffc985"/>
+        </g>
+      </g>;
+    })}
+    <path d="M0 43H120V47L100 44 85 46 72 44 12 46Z" fill="#100f10"/>
   </svg>;
 }
 
-function Channels({ session, view }: Props) {
+function Places({ session, view }: Props) {
   const { frame, you } = view;
-  return <div className="sf-receiver" role="group" aria-label="Mapa pátrání">
+  return <div className="sf-places" role="group" aria-label="Místo pátrání">
     {SIGNAL_MAPS.map(map => <button key={map.id} type="button" disabled={frame.host !== you}
       aria-pressed={map.id === frame.mapIndex} onClick={() => session.hostAction("map", frame, map.id)}>
-      <MapSymbol id={map.id} />{map.name}
+      <Courtyard id={map.id} />{map.name}
     </button>)}
-    <div className="sf-scale" aria-hidden="true">
-      <i style={{ left: (frame.mapIndex + .5) * 100 / SIGNAL_MAPS.length + "%" }} />
-    </div>
   </div>;
 }
 
@@ -95,42 +108,48 @@ function Archive({ view }: { view: SignalView }) {
   return <details className="sf-archive">
     <summary>Přečíst nalezené vzkazy ({count(frame.collected)})</summary>
     {signalMap(frame.mapIndex).notes.map(note => frame.collected & (1 << note.id)
-      ? <p key={note.id}><b>{two(note.id + 1)}</b> {note.text}</p> : null)}
+      ? <p key={note.id} data-threat={isSignalThreat(note.text)}><b>{two(note.id + 1)}</b> {note.text}</p> : null)}
   </details>;
 }
 
-function Dispatch({ session, view }: Props) {
+function GuestBook({ session, view }: Props) {
   const { frame, you, menu } = view;
   const host = frame.host === you;
   const lobby = frame.phase === "lobby";
   const won = frame.phase === "won";
-  const title = lobby ? "Mrtvá frekvence" : menu ? "Pátrání pokračuje" :
-    won ? "Všech osm vzkazů je doma" : "Spojení ztraceno";
+  const solo = frame.players.length === 1;
+  const title = lobby ? "Strahov po půlnoci" : menu ? "Pátrání pokračuje" :
+    won ? "Všech osm vzkazů" : "Už si tě zapsal";
   const leave = () => session.leave();
-  return <Dialog title={title} channel={frame.mapIndex} onCancel={menu ? () => session.toggleMenu() : leave}>
+  return <Dialog title={title} lobby={lobby} onCancel={menu ? () => session.toggleMenu() : leave}>
     {lobby ? <>
-      <p>Najdi osm vzkazů studentů. Když se podíváš přímo na Sběrače, zastaví se.
-        Za překážkou tě ale může dál pronásledovat.</p>
-      <Channels session={session} view={view} />
+      <div className="sf-prologue">
+        <p>V knize návštěv je tvoje jméno. Písmo ti ale nepatří.</p>
+        <p>Najdi mezi bloky <strong>osm vzkazů</strong> studentů. Noční vrátný se zastaví, když se na něj
+          díváš přímo. Za zdí se zase rozejde.</p>
+      </div>
+      <Places session={session} view={view} />
     </> : <>
       <div className="sf-summary">
         <strong>{signalMap(frame.mapIndex).name}</strong>
         <span>Vzkazy {count(frame.collected)} / {SIGNAL_PAGES}</span>
         <time>{clock(frame.elapsedMs)}</time>
       </div>
-      <p>{menu ? "Hra běží i při otevřené nabídce. Sběrač se může přiblížit." :
-        won ? "Dispečink přijal poslední zprávu. Pátrání skončilo úspěšně." :
-          "Sběrač dostihl i posledního člena týmu. Příště ho drž v přímém pohledu."}</p>
+      <p>{menu ? "Hra běží i při otevřené nabídce. Noční vrátný se může přiblížit." :
+        won ? (solo ? "Vyhráváš. Z pokoje ti někdo mává. Klíč máš přitom v kapse." :
+          "Vyhráli jste. V knize návštěv přibylo pod vašimi jmény ještě jedno.") :
+          (solo ? "Noční vrátný tě dostihl. Na vrátnici už visí tvůj klíč." :
+            "Noční vrátný dostihl i posledního z vás. Všechna světla na koleji zhasla.")}</p>
       <Archive view={view} />
     </>}
     <Roster view={view} />
     {(lobby || menu) && <Instructions />}
     {view.error && <p role="alert">{view.error}</p>}
-    {!menu && <p role="status">{!view.loaded ? "Připravuji noční mapu…" :
-      !host ? (lobby ? "Mapu vybere a pátrání spustí pořadatel." : "Nové kolo může otevřít pořadatel.") :
+    {!menu && <p role="status">{!view.loaded ? "Připravuji dvory kolejí…" :
+      !host ? (lobby ? "Místo vybere a pátrání spustí pořadatel." : "Nové kolo může otevřít pořadatel.") :
         lobby && frame.players.length === 1 ? "Začni sám nebo počkej na další hráče." : null}</p>}
     <footer>
-      <button type="button" onClick={leave}>Na Strahov</button>
+      <button type="button" onClick={leave}>Do hlavní hry</button>
       {(menu || lobby) && <button type="button" aria-pressed={!view.muted}
         onClick={() => session.toggleSound()}>{view.muted ? "Zapnout zvuk" : "Ztlumit"}</button>}
       {menu ? <button type="button" className="sf-primary" onClick={() => session.toggleMenu()}>Pokračovat</button> :
@@ -159,7 +178,7 @@ function Hud({ session, view }: Props) {
       </div>
       {frame.players.length > 1 && <span className="sf-team">V týmu zbývá {live} / {frame.players.length}</span>}
       {me.alive ? <button type="button" onClick={() => session.toggleMenu()}>Nabídka <kbd>Esc</kbd></button>
-        : <button type="button" onClick={() => session.leave()}>Na Strahov</button>}
+        : <button type="button" onClick={() => session.leave()}>Do hlavní hry</button>}
     </div>
     {me.alive && <>
       <i className="sf-reticle" aria-hidden="true" />
@@ -179,11 +198,14 @@ function Hud({ session, view }: Props) {
     </>}
     <div className="sf-reports">
       {view.error && <p role="alert">{view.error}</p>}
-      {!me.alive ? <p role="status">Sběrač tě chytil.{view.watching && <> Sleduješ hráče {view.watching.name}.</>}</p> :
-        frame.collector.frozen ? <p className="sf-frozen">Sběrač stojí</p> :
+      {!me.alive ? <p role="status">Noční vrátný tě dostihl.{view.watching && <> Sleduješ hráče {view.watching.name}.</>}</p> :
+        frame.collector.frozen ? <p className="sf-frozen" role="status">
+          {view.inSight ? (me.noise > .65 ? "Stojí přímo před tebou. Nemrkni." : "Noční vrátný stojí. Nespouštěj ho z očí.")
+            : live > 1 ? "Noční vrátný stojí. Vidí ho někdo z týmu." : "Noční vrátný stojí."}
+        </p> :
           !view.locked && frame.elapsedMs < 12000 && !found && !view.error &&
             <p>Kliknutím uzamkneš myš. Rozhlížet se můžeš i tažením.</p>}
-      {found && <div className="sf-note" role="status"><b>Vzkaz {two(found.id + 1)}</b>
+      {found && <div className="sf-note" data-threat={isSignalThreat(found.text)} role="status"><b>Vzkaz {two(found.id + 1)}</b>
         <p>{found.text}</p></div>}
     </div>
   </>;
@@ -193,10 +215,10 @@ export function SignalPanel({ session }: { session: SignalSession }) {
   const view = useSyncExternalStore(session.subscribe, session.snapshot, session.snapshot);
   if (!view) return null;
   return <div className="sf-host" lang="cs">
-    {view.leaving ? <p className="sf-wait" role="status">{view.error || "Návrat na Strahov…"}</p> :
+    {view.leaving ? <p className="sf-wait" role="status">{view.error || "Návrat do hlavní hry…"}</p> :
       view.frame.phase !== "running" || view.menu
-        ? <Dispatch key={view.frame.phase} session={session} view={view} />
+        ? <GuestBook key={view.frame.phase} session={session} view={view} />
         : view.loaded ? <Hud session={session} view={view} /> :
-          <p className="sf-wait" role="status">Připravuji noční mapu…</p>}
+          <p className="sf-wait" role="status">Připravuji dvory kolejí…</p>}
   </div>;
 }

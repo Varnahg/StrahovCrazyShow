@@ -12,10 +12,11 @@ export type RaceControl = {
   boost: boolean; // Shift held, metered by the authoritative 60 Hz simulation
 };
 export type RaceCommand =
-  | { type: "join" }
+  | { type: "join"; tracks?: true }
   | { type: "leave"; heat: number }
   | { type: "choose"; heat: number; color: number; style: RaceStyle }
   | { type: "laps"; heat: number; laps: number }
+  | { type: "track"; heat: number; trackId: number }
   | { type: "ready"; heat: number; lapRevision: number; ready: boolean }
   | { type: "start"; heat: number; lapRevision: number }
   | { type: "reset"; heat: number }
@@ -30,14 +31,15 @@ export type RaceDriver = {
   boosting: boolean; // active thrust including the short paid decay
   progress: number; // metres within lap
   lap: number; // one-based
-  nextGate: number; // index in GATES, 0 is finish
+  nextGate: number; // index in the selected track's gates, 0 is finish
   wrongWay: boolean; rank: number; // one-based
   bestMs: number | null; finishMs: number | null;
 };
 export type RaceFrame = {
   heat: number; tick: number; phase: RacePhase;
   host: number; laps: number; countdown: number; // seconds remaining, 0..3
-  lapRevision?: number; // lobby only, incremented even when reverting to a prior lap count
+  trackId?: number; // absent on older frames, equivalent to track 0
+  lapRevision?: number; // lobby only, incremented on every track or lap count change
   elapsedMs: number; remainingMs: number;
   entrants?: number;
   finishers?: { slot: number; name: string; color: number; rank: number; finishMs: number }[];

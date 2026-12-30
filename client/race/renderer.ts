@@ -1,6 +1,7 @@
 import { Vector3 } from "@babylonjs/core/Maths/math.vector";
 import { RACE_LIMIT, type RaceDriver, type RaceFrame } from "../../shared/race/contract";
-import { HALF_WIDTH, sampleTrack, TRACK } from "../../shared/race/track";
+import { raceTrack, type RaceTrack } from "../../shared/race/route-catalog";
+import { HALF_WIDTH } from "../../shared/race/track";
 import { roadHeight } from "../../shared/race/road";
 import { VEHICLES } from "../../shared/vehicle-models";
 import { DriverCockpit } from "../vehicle-cockpit";
@@ -46,7 +47,7 @@ export class RaceRenderer {
     this.entrants[slot] = undefined;
   }
 
-  private cameraView(car: RaceCar, driver: RaceDriver, dt: number, inside: boolean, reset: boolean) {
+  private cameraView(course: RaceTrack, car: RaceCar, driver: RaceDriver, dt: number, inside: boolean, reset: boolean) {
     const camera = this.camera, position = car.root.position;
     this.look.update(inside, dt, driver.speed);
     if (inside) {
@@ -68,26 +69,29 @@ export class RaceRenderer {
     this.yaw = reset ? targetYaw : this.yaw + Math.atan2(Math.sin(diff), Math.cos(diff)) * (1 - Math.exp(-dt * 12));
     const angle = this.yaw + this.look.yaw;
     const s = Math.sin(angle), c = Math.cos(angle);
-    const path = sampleTrack(car.progress);
+    const path = course.sampleTrack(car.progress);
     const arm = this.look.distance;
     const elevation = .305 + this.look.pitch;
     const horizontal = Math.cos(elevation) * arm;
-    const rear = sampleTrack(car.progress - horizontal * Math.cos(angle - path.yaw));
-    const rx = -Math.cos(rear.yaw), rz = Math.sin(rear.yaw);
+    const rear = course.sampleTrack(car.progress - horizontal * Math.cos(angle - path.yaw));
     let x = position.x - horizontal * s, z = position.z - horizontal * c;
-    // Stay inside the guardrails, including when looking across the road.
-    const lateral = (x - rear.x) * rx + (z - rear.z) * rz;
+    // On sharp turns the old lateral-only clamp can leave the eye beyond
+    // the next bend. Keep it within one road half-width of the local arc.
+    const dx = x - rear.x, dz = z - rear.z;
+    const offsetSquared = dx * dx + dz * dz;
     const limit = HALF_WIDTH - .32;
-    const trim = lateral - Math.max(-limit, Math.min(limit, lateral));
-    x -= trim * rx;
-    z -= trim * rz;
+    if (offsetSquared > limit * limit) {
+      const ratio = limit / Math.sqrt(offsetSquared);
+      x = rear.x + dx * ratio;
+      z = rear.z + dz * ratio;
+    }
     // An adjacent car can be directly under the chase camera on the grid.
     // Keep the near plane above its pitched roof even at the lowest angle.
     const roof = VEHICLES.octavia.height + .47;
     const desiredY = position.y + .84 + arm * Math.sin(elevation);
     // Constrain the line of sight as well as the eye under the start lights.
     // Both endpoints are below the gantry when the segment crosses its plane.
-    const start = TRACK[0];
+    const start = course.track[0];
     const along = (x - start.x) * Math.sin(start.yaw) + (z - start.z) * Math.cos(start.yaw);
     const side = (z - start.z) * Math.sin(start.yaw) - (x - start.x) * Math.cos(start.yaw);
     const clearance = Math.max(0, Math.abs(along) - arm - 1, Math.abs(side) - arm - HALF_WIDTH);
@@ -104,11 +108,19 @@ export class RaceRenderer {
 
   render(frame: RaceFrame, you: number, dt: number, cockpit: boolean): void {
     if (this.disposed) return;
+    const trackId = frame.trackId ?? 0;
+    if (this.circuit && (frame.phase === "lobby" || this.circuit.course.id !== trackId)) {
+      this.leaveCourse();
+    }
     // The popup stays over the actual entry court until all drivers start.
     if (frame.phase === "lobby") return;
     const scene = this.camera.getScene();
-    this.visit ??= new WorldVisit(this.world);
-    this.circuit ??= createCircuit(scene);
+    if (!this.circuit) {
+      const course = raceTrack(trackId);
+      this.visit = new WorldVisit(this.world, course.id);
+      this.circuit = createCircuit(scene, course);
+    }
+    const { course } = this.circuit;
     this.templates ??= new CarTemplates(scene);
     this.effects ??= new RaceEffects(scene);
     const elapsed = Number.isFinite(dt) ? Math.min(.1, Math.max(0,dt)) : 0;
@@ -124,7 +136,7 @@ export class RaceRenderer {
       active |= 1 << d.slot;
       let entry = this.entrants[d.slot];
       if (!entry) {
-        const car = new RaceCar(this.templates, d.slot);
+        const car = new RaceCar(this.templates, d.slot, course.length);
         const model = VEHICLES.octavia;
         car.root.metadata = { ...car.root.metadata,
           beamOrigin: new Vector3(0, headlampHeight(model), model.length / 2 + .025) };
@@ -138,7 +150,7 @@ export class RaceRenderer {
     for (let i = 0; i < RACE_LIMIT; i++) if (!(active & (1 << i))) this.remove(i);
     if (!local) return;
     const own = this.entrants[you]!.car;
-    this.cameraView(own, local, elapsed, cockpit, resetCamera || this.wasInside !== cockpit || this.focused !== you);
+    this.cameraView(course, own, local, elapsed, cockpit, resetCamera || this.wasInside !== cockpit || this.focused !== you);
     this.focused = you;
     this.wasInside = cockpit;
     const night = this.world.prepare(own.root,elapsed) ?? 0;
@@ -148,17 +160,27 @@ export class RaceRenderer {
     this.effects.update(elapsed, this.yaw + this.look.yaw);
   }
 
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.look.dispose();
+  private leaveCourse() {
+    this.look.cancel();
+    this.look.yaw = this.look.pitch = 0;
+    this.heat = this.focused = -1;
+    this.wasInside = false;
     try {
       for (let i = 0; i < RACE_LIMIT; i++) this.remove(i);
       this.effects?.dispose();
       this.templates?.dispose();
       this.circuit?.dispose();
+      this.effects = this.templates = this.circuit = undefined;
     } finally {
       this.visit?.dispose();
+      this.visit = undefined;
     }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.look.dispose();
+    this.leaveCourse();
   }
 }

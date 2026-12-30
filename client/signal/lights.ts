@@ -56,7 +56,7 @@ function fullMoon(yaw:number,pitch:number,angle:number,elevation:number,clouds:n
 }
 
 /** One shadowed local beam. Geometry, rather than a screen-space overlay,
- * occludes the light. The lens of the machine is the only moving point light. */
+ * occludes the light. Only the apparition carries a moving point light. */
 export function lighting(scene:Scene,map:number){
   scene.fogMode=Scene.FOGMODE_EXP2;
   scene.fogColor.set(.087,.148,.181);
@@ -97,7 +97,7 @@ export function lighting(scene:Scene,map:number){
     lens,beam,
     selectCasters() {
       const map=shadow.getShadowMap();
-      if(map)map.renderList=scene.meshes.filter(mesh=>mesh.receiveShadows&&mesh.name!=="signal:soil");
+      if(map)map.renderList=scene.meshes.filter(mesh=>mesh.receiveShadows&&mesh.metadata?.shadowCaster!==false);
     },
     aim(eye:Vector3,dir:Vector3,on:boolean) {
       beam.position.set(eye.x,eye.y-.115,eye.z);

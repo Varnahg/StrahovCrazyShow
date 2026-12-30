@@ -4,7 +4,7 @@ import { SignalManager } from "../server/signal/manager";
 import { SignalHunt, collectorSpeed, type Seeker } from "../server/signal/hunt";
 import { SIGNAL_HZ, SIGNAL_PAGES, type SignalFrame } from "../shared/signal/contract";
 import { signalMap, SIGNAL_MAPS, type SignalPoint } from "../shared/signal/maps";
-import { signalFits, signalWatching } from "../shared/signal/geometry";
+import { signalFits, signalSight, signalWatching } from "../shared/signal/geometry";
 import { exploreSignal, simulateSignal } from "../scripts/signal-balance";
 
 const controls = { type: "move", seq: 1, forward: 1, right: 0, yaw: 0, pitch: 0, light: true, sprint: false };
@@ -121,16 +121,66 @@ test("a teammate's unoccluded gaze protects everyone, even at contact, until sta
 
 test("looking through the first red container does not freeze pursuit", () => {
   const map = signalMap(0);
-  const player = seeker(0, -34);
+  const { x, z } = map.notes[0];
+  const player = seeker(x, z - 2);
   const hunt = new SignalHunt(map);
   const c = hunt.collector;
-  c.x = 0; c.z = -27;
+  c.x = x; c.z = z + 5;
+  const start = { ...c };
   assert(signalFits(map, c) && signalFits(map, player.player));
   player.player.yaw = toward(player.player, c);
   assert(!signalWatching(map, player.player, c));
   hunt.step([player], 1, 1);
   assert(!c.frozen && player.player.alive);
-  assert(Math.hypot(c.x, c.z + 27) > 0);
+  assert(Math.hypot(c.x - start.x, c.z - start.z) > 0);
+});
+
+for (const map of SIGNAL_MAPS) test("the guard resumes pursuit behind a trunk or dorm wall on " + map.name, () => {
+  const tree = map.solids.find(s => s.kind === "tree");
+  assert(tree);
+  // Place the same observer on either side of the obstruction. Both poses
+  // face the guard and only the unobstructed one should stop him.
+  for (const [x, z, hiddenX, withoutCover] of [
+    [tree.x + 1.6, tree.z, tree.x - 1.6, { ...map, solids: map.solids.filter(s => s !== tree) }],
+    [15, -20, -15, { ...map, buildings: [] }],
+  ] as const) {
+    const hunt = new SignalHunt(map);
+    const guard = hunt.collector;
+    guard.x = x;
+    guard.z = z;
+    const visible = seeker(x, z - 2);
+    const hidden = seeker(hiddenX, z);
+    assert(signalFits(map, guard) && signalFits(map, visible.player) && signalFits(map, hidden.player));
+    visible.player.yaw = toward(visible.player, guard);
+    hidden.player.yaw = toward(hidden.player, guard);
+    assert(signalSight(map, visible.player, guard));
+    assert(!signalSight(map, hidden.player, guard));
+    assert(signalWatching(withoutCover, hidden.player, guard));
+    hunt.step([visible], 1, 1);
+    assert(guard.frozen && guard.x === x && guard.z === z);
+    hunt.step([hidden], 2, 2);
+    assert(!guard.frozen && hidden.player.alive);
+    assert(Math.hypot(guard.x - x, guard.z - z) > 0);
+    visible.player.yaw = toward(visible.player, guard);
+    hunt.step([visible], 3, 3);
+    assert(guard.frozen);
+  }
+});
+
+test("a thin trunk prevents contact only on the obstructed side", () => {
+  const map = signalMap(2);
+  const tree = map.solids.find(s => s.kind === "tree" && s.w < .37);
+  assert(tree);
+  const hunt = new SignalHunt(map);
+  const guard = hunt.collector;
+  guard.x = tree.x + .55;
+  guard.z = tree.z;
+  const hidden = seeker(tree.x - .55, tree.z);
+  const exposed = seeker(guard.x, guard.z + 1.12, 1);
+  assert(signalFits(map, guard) && signalFits(map, hidden.player) && signalFits(map, exposed.player));
+  assert(!signalSight(map, hidden.player, guard) && signalSight(map, exposed.player, guard));
+  hunt.step([hidden, exposed], 1, 1);
+  assert(!guard.frozen && hidden.player.alive && !exposed.player.alive);
 });
 
 test("collector speed grows with time and found notes, and falls for larger teams", () => {
@@ -221,17 +271,31 @@ for (const map of SIGNAL_MAPS) test("all eight notes are attainable in solo, duo
     const result = simulateSignal(map.id, count);
     assert.equal(result.phase, "won", JSON.stringify(result));
     assert.equal(result.mask, 255);
+    assert.equal(result.survivors, count);
     assert.equal(result.taken.reduce((a, b) => a + b), 8);
     assert(result.taken.every(n => n > 0));
   }
 });
 
-test("solo can win on each map with pauses, local obstacle checks and no prior knowledge of the notes", () => {
-  for (const map of SIGNAL_MAPS) {
-    const attempts = [exploreSignal(map.id, 1), exploreSignal(map.id, -1)];
+for (const map of SIGNAL_MAPS) test("standing unguarded loses in solo, duo and trio on " + map.name, () => {
+  for (const count of [1, 2, 3]) {
+    const result = simulateSignal(map.id, count, false);
+    assert.equal(result.phase, "lost", JSON.stringify(result));
+    assert.equal(result.survivors, 0);
+    assert.equal(result.mask, 0);
+    assert.equal(result.frozenSamples, 0);
+  }
+});
+
+for (const map of SIGNAL_MAPS) test("exploration with input gaps and no known notes on " + map.name, () => {
+  for (const count of [1, 2, 3]) {
+    const attempts = [exploreSignal(map.id, 1, count), exploreSignal(map.id, -1, count)];
     for (const attempt of attempts) {
       assert(attempt.detections >= attempt.pages && attempt.pauses > 0);
-      assert.equal(attempt.alive, attempt.phase !== "lost");
+      assert.notEqual(attempt.phase, "running", JSON.stringify(attempt));
+      assert.equal(attempt.survivors > 0, attempt.phase !== "lost");
+      if (count === 1) assert.equal(attempt.alive, attempt.phase !== "lost");
+      if (attempt.phase === "won") assert.equal(attempt.mask, 255);
     }
     const win = attempts.find(a => a.phase === "won");
     assert(win, JSON.stringify(attempts));

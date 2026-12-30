@@ -3,7 +3,7 @@ import type { Player } from "../shared/types";
 
 /** A private simulation shares only the authenticated connection and fixed clock. */
 export interface Activity {
-  join(id: string, name: string): boolean;
+  join(id: string, name: string, supportsTracks?: boolean): boolean;
   handle(id: string, message: unknown): void;
   drop(id: string): void;
   step(): void;
@@ -25,9 +25,9 @@ export class Minigames<T> {
   get size() { return this.visitors.size; }
   has(id: string) { return this.visitors.has(id); }
   player(id: string) { return this.visitors.get(id)?.player; }
-  enter(connection: T, activity: Activity, player: Player, returnState: ActorState) {
+  enter(connection: T, activity: Activity, player: Player, returnState: ActorState, supportsTracks = false) {
     const id = player.id;
-    if (returnState.vehicle || this.has(id) || !activity.join(id, player.nickname)) return false;
+    if (returnState.vehicle || this.has(id) || !activity.join(id, player.nickname, supportsTracks)) return false;
     this.visitors.set(id, { connection, activity, player, returnState });
     this.absent.push(connection);
     this.active.set(activity, (this.active.get(activity) ?? 0) + 1);

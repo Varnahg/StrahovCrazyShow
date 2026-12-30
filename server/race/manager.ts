@@ -4,6 +4,7 @@ import {
   type RaceFrame, type RacePhase, type RaceStyle,
 } from "../../shared/race/contract";
 import { signedSpeed, stopCar } from "../../shared/race/dynamics";
+import { isTrackId } from "../../shared/race/route-catalog";
 import {
   createRun, drive, lapState, raceDistance, recoverRun, settleRace, type Run,
 } from "../../shared/race/progress";
@@ -18,9 +19,15 @@ const INPUT_HOLD = Math.round(0.3 * RACE_HZ);
 const INPUT_TIMEOUT = 60 * RACE_HZ;
 const RESET_DELAY = 3 * RACE_HZ;
 const milliseconds = (ticks: number) => Math.round(ticks * 1000 / RACE_HZ);
+const LOBBY_ERRORS = {
+  start: "Nejdřív musí všichni potvrdit připravenost.",
+  track: "Někdo v závodě má starší verzi hry. Pro změnu tratě musí obnovit stránku nebo opustit závod.",
+};
 
 type Driver = Run & {
   id: string; slot: number; name: string; color: number; style: RaceStyle;
+  supportsTracks: boolean;
+  lastError: Partial<Record<keyof typeof LOBBY_ERRORS, number>>;
   ready: boolean; seq: number; input: RaceControl | null; lastInput: number;
   lastReset: number; place: number;
 };
@@ -44,6 +51,8 @@ function valid(payload: unknown, heat: number, lapRevision: number): payload is 
       return p.lapRevision === lapRevision && typeof p.ready === "boolean";
     case "laps":
       return typeof p.laps === "number" && Number.isInteger(p.laps) && p.laps >= 1 && p.laps <= RACE_MAX_LAPS;
+    case "track":
+      return isTrackId(p.trackId);
     case "start":
       return p.lapRevision === lapRevision;
     case "leave":
@@ -80,7 +89,6 @@ export class RaceManager {
   private closed = false;
   private entrants = 0;
   private readonly finishers: NonNullable<RaceFrame["finishers"]> = [];
-  private lastError = -Infinity;
 
   constructor(
     private readonly send: (id: string, event: RaceEvent) => void,
@@ -91,9 +99,14 @@ export class RaceManager {
     return this.drivers.some(d => d.id === id);
   }
 
-  join(id: string, name: string): boolean {
+  trackJoinError(supportsTracks = false): string | undefined {
+    if (supportsTracks !== true && this.drivers[0]?.course.id)
+      return "Tuto trať tvoje verze hry nepodporuje. Obnov stránku nebo počkej na původní Strahovský okruh.";
+  }
+
+  join(id: string, name: string, supportsTracks = false): boolean {
     if (this.closed || !id || this.has(id) || this.drivers.length >= RACE_LIMIT) return false;
-    if (this.drivers.length && this.phase !== "lobby") return false;
+    if ((this.drivers.length && this.phase !== "lobby") || this.trackJoinError(supportsTracks)) return false;
     if (!this.drivers.length) {
       this.heat = nextHeat++;
       this.phase = "lobby";
@@ -101,18 +114,24 @@ export class RaceManager {
       this.deadline = LOBBY;
       this.laps = 3;
       this.lapRevision = 1;
-      this.lastError = -Infinity;
     }
     let slot = 0;
     while (this.drivers.some(d => d.slot === slot)) slot++;
     const driver: Driver = {
-      ...createRun(slot), id, name, slot, color: slot, style: "sport", ready: false,
+      ...createRun(slot, this.drivers[0]?.course.id), id, name, slot, color: slot, style: "sport", ready: false,
+      supportsTracks: supportsTracks === true, lastError: {},
       seq: -1, input: null, lastInput: 0, lastReset: -Infinity, place: 0,
     };
     this.drivers = [...this.drivers, driver];
     this.dirty = this.drivers.length > 1;
     this.send(id, { type: "frame", you: slot, frame: this.frame() });
     return true;
+  }
+
+  private lobbyError(driver: Driver, type: keyof typeof LOBBY_ERRORS) {
+    if (this.tick - (driver.lastError[type] ?? -Infinity) < RACE_HZ) return;
+    driver.lastError[type] = this.tick;
+    this.send(driver.id, { type: "error", reason: LOBBY_ERRORS[type] });
   }
 
   handle(id: string, payload: unknown) {
@@ -151,8 +170,17 @@ export class RaceManager {
         d.ready = false;
         break;
       case "laps":
-        if (!host || payload.laps === this.laps) return;
-        this.laps = payload.laps;
+      case "track":
+        if (!host) return;
+        if (payload.type === "track") {
+          if (payload.trackId === d.course.id) return;
+          if (payload.trackId !== 0 && this.drivers.some(driver => !driver.supportsTracks))
+            return this.lobbyError(d, "track");
+          for (const driver of this.drivers) Object.assign(driver, createRun(driver.slot, payload.trackId));
+        } else {
+          if (payload.laps === this.laps) return;
+          this.laps = payload.laps;
+        }
         // Other sockets may still have confirmations for the old settings in flight.
         this.lapRevision++;
         for (const driver of this.drivers) driver.ready = false;
@@ -163,13 +191,7 @@ export class RaceManager {
         break;
       case "start":
         if (!host) return;
-        if (!this.drivers.every(driver => driver.ready)) {
-          if (this.tick - this.lastError >= RACE_HZ) {
-            this.lastError = this.tick;
-            this.send(id, { type: "error", reason: "Nejdřív musí všichni potvrdit připravenost." });
-          }
-          return;
-        }
+        if (!this.drivers.every(driver => driver.ready)) return this.lobbyError(d, "start");
         this.entrants = this.drivers.length;
         this.phase = "countdown";
         this.deadline = this.tick + COUNTDOWN;
@@ -258,7 +280,7 @@ export class RaceManager {
     });
     const frame: RaceFrame = {
       heat: this.heat, tick: this.tick, phase: this.phase, host: this.drivers[0].slot, laps: this.laps,
-      entrants: this.entrants || this.drivers.length,
+      trackId: this.drivers[0].course.id, entrants: this.entrants || this.drivers.length,
       countdown: this.phase === "countdown" ? Math.ceil(remaining / RACE_HZ) : 0,
       elapsedMs: milliseconds(this.elapsed), remainingMs: milliseconds(remaining),
       drivers: ordered.map(d => snapshot(d, d.place || ++rank, this.laps)),

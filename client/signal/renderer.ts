@@ -2,8 +2,8 @@ import type { AbstractEngine } from "@babylonjs/core/Engines/abstractEngine";
 import { UniversalCamera } from "@babylonjs/core/Cameras/universalCamera";
 import { Vector3 } from "@babylonjs/core/Maths/math.vector";
 import { Scene } from "@babylonjs/core/scene";
-import { SIGNAL_LIMIT, type SignalFrame } from "../../shared/signal/contract";
-import { SIGNAL_EYE, signalClear } from "../../shared/signal/geometry";
+import { SIGNAL_LIMIT, type SignalFrame, type SignalPlayer } from "../../shared/signal/contract";
+import { SIGNAL_EYE, signalClear, signalGround } from "../../shared/signal/geometry";
 import { signalMap } from "../../shared/signal/maps";
 import { Collector, companion } from "./collector";
 import { lighting } from "./lights";
@@ -16,7 +16,9 @@ function yard(engine:AbstractEngine,index:number) {
     scene.detachControl();
     scene.useRightHandedSystem=true;
     scene.skipPointerMovePicking=scene.skipPointerDownPicking=scene.skipPointerUpPicking=true;
-    const camera=new UniversalCamera("signal:eyes",new Vector3(0,SIGNAL_EYE,0),scene);
+    const spawn=map.spawns[0];
+    const camera=new UniversalCamera("signal:eyes",new Vector3(
+      map.origin.x+spawn.x,signalGround(map,spawn)+SIGNAL_EYE,map.origin.z+spawn.z),scene);
     camera.minZ=.053;
     camera.maxZ=240;
     scene.activeCamera=camera;
@@ -25,7 +27,7 @@ function yard(engine:AbstractEngine,index:number) {
     const collector=new Collector(scene,p,lights.lens);
     const team=Array.from({length:SIGNAL_LIMIT},(_,i)=>companion(scene,p,i));
     lights.selectCasters();
-    return {scene,camera,lights,notes,collector,team,index,collected:-1,heat:-1,viewpoint:-1};
+    return {scene,camera,lights,notes,collector,team,index,map,collected:-1,heat:-1,viewpoint:-1};
   } catch(error) {
     scene.dispose();
     throw error;
@@ -39,6 +41,9 @@ export class SignalRenderer {
   private disposed=false;
   private readonly dir=Vector3.Zero();
   private readonly target=Vector3.Zero();
+  private readonly localEye={x:0,z:0};
+  private readonly avatars: Array<SignalPlayer & {y:number}> = [];
+  private readonly pursuer={x:0,y:0,z:0,yaw:0,frozen:false};
   constructor(private readonly engine:AbstractEngine) {}
 
   render(frame:SignalFrame,you:number,dt:number,yaw:number,pitch:number,light:boolean) {
@@ -51,16 +56,20 @@ export class SignalRenderer {
       this.yard=yard(this.engine,frame.mapIndex);
     }
     const current=this.yard;
-    const {camera,notes,team,collector,lights,scene}=current;
+    const {camera,notes,team,collector,lights,scene,map}=current;
+    const {origin}=map;
     const pos=camera.position;
     const delta=Number.isFinite(dt)?Math.max(0,Math.min(.1,dt)):0;
     // Interpolate ordinary updates, never the chord through a solid after
     // a dropped burst of packets or a round change.
-    const distance=Math.hypot(pos.x-local.x,pos.z-local.z);
-    const snap=frame.heat!==current.heat||you!==current.viewpoint||distance>1.5||
-      (distance>.8&&!signalClear(signalMap(frame.mapIndex),pos,local,.08));
+    const eye=this.localEye;
+    const distance=Math.hypot(eye.x-local.x,eye.z-local.z);
+    const snap=frame.heat!==current.heat||you!==current.viewpoint||distance>.8||
+      (distance>.36&&!signalClear(map,eye,local,.08));
     const k=snap?1:1-Math.exp(-delta*32);
-    pos.set(pos.x+(local.x-pos.x)*k,SIGNAL_EYE,pos.z+(local.z-pos.z)*k);
+    eye.x=snap?local.x:eye.x+(local.x-eye.x)*k;
+    eye.z=snap?local.z:eye.z+(local.z-eye.z)*k;
+    pos.set(origin.x+eye.x,signalGround(map,eye)+SIGNAL_EYE,origin.z+eye.z);
     current.heat=frame.heat;
     current.viewpoint=you;
     const cp=Math.cos(pitch);
@@ -75,9 +84,22 @@ export class SignalRenderer {
       for(let i=0;i<notes.length;i++)notes[i].setEnabled(!(frame.collected&(1<<i)));
       current.collected=frame.collected;
     }
-    for(let i=0;i<team.length;i++)team[i](i===you?undefined:frame.players.find(p=>p.slot===i));
+    for(let i=0;i<team.length;i++) {
+      const peer=i===you?undefined:frame.players.find(p=>p.slot===i);
+      if(!peer) {team[i](undefined);continue;}
+      const avatar=this.avatars[i]??={...peer,y:0};
+      Object.assign(avatar,peer);
+      avatar.x+=origin.x;avatar.z+=origin.z;avatar.y=signalGround(map,peer);
+      team[i](avatar);
+    }
     lights.aim(pos,this.dir,light&&local.alive);
-    collector.update(frame.collector);
+    const source=frame.collector, projected=this.pursuer;
+    projected.x=origin.x+source.x;
+    projected.z=origin.z+source.z;
+    projected.y=signalGround(map,source);
+    projected.yaw=source.yaw;
+    projected.frozen=source.frozen;
+    collector.update(projected);
     scene.render();
   }
 

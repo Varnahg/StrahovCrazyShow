@@ -1,84 +1,142 @@
+import type { SignalFrame, SignalPlayer } from "../../shared/signal/contract";
 import { getAudioSettings } from "../audio/settings";
-import { noiseBuffer } from "../audio/timbre";
+import { contact, noiseBuffer } from "../audio/timbre";
 
-/** One wind bed and a radio receiver fed from the same procedural noise.
- * Mechanical contacts and paper rustle are short filtered impulses. */
-class Receiver {
+/** Original wind, rustle, breath and impacts. All voices share one output.
+ * Server snapshots drive the sounds, including the distance of each step. */
+class CourtyardSounds {
   private readonly master: GainNode;
   private readonly noise: AudioBuffer;
-  private readonly source: AudioBufferSourceNode;
-  private readonly hiss: GainNode;
+  private readonly wind: AudioBufferSourceNode;
+  private readonly draught: GainNode;
+  private readonly soles: AudioBuffer[] = [];
   private lastNoise = -1;
-  private lastVolume = -1;
-  private nextContact = 0;
+  private lastVolume = 0;
+  private nextBreath = 0;
+  private nextKnock = 0;
+  private watching = false;
+  private lastMs = -Infinity;
+  private x = 0;
+  private z = 0;
+  private stride = 0;
+  private foot = 0;
 
   constructor(private readonly context: AudioContext) {
     this.master = context.createGain();
     this.master.gain.value = 0;
     this.master.connect(context.destination);
     this.noise = noiseBuffer(context);
-    this.source = context.createBufferSource();
-    this.source.buffer = this.noise;
-    this.source.loop = true;
-    const wind = this.band(175, 1.8);
-    wind.gain.value = .4;
-    this.hiss = this.band(2700, 1.2);
-    this.hiss.gain.value = 0;
-    this.source.start();
+    this.wind = context.createBufferSource();
+    this.wind.buffer = this.noise;
+    this.wind.loop = true;
+    this.band(this.wind, 150, 1.4).gain.value = .36;
+    this.draught = this.band(this.wind, 490, 2.3);
+    this.draught.gain.value = 0;
+    this.wind.start();
   }
 
-  private band(hz: number, q: number, source = this.source) {
+  private route(source: AudioNode, pan: number) {
+    const gain = this.context.createGain();
+    source.connect(gain);
+    if (pan && this.context.createStereoPanner) {
+      const ears = this.context.createStereoPanner();
+      ears.pan.value = pan;
+      gain.connect(ears).connect(this.master);
+    } else gain.connect(this.master);
+    return gain;
+  }
+
+  private band(source: AudioBufferSourceNode, hz: number, q: number, pan = 0) {
     const filter = this.context.createBiquadFilter();
     filter.type = "bandpass";
     filter.frequency.value = hz;
     filter.Q.value = q;
-    const gain = this.context.createGain();
-    source.connect(filter).connect(gain).connect(this.master);
-    return gain;
+    source.connect(filter);
+    return this.route(filter, pan);
   }
 
-  private burst(hz: number, q: number, level: number, duration: number, delay = 0) {
+  private gust(hz: number, level: number, duration: number, pan = 0, delay = 0, attack = .008) {
     const at = this.context.currentTime + delay;
     const source = this.context.createBufferSource();
     source.buffer = this.noise;
-    const envelope = this.band(hz, q, source).gain;
+    const envelope = this.band(source, hz, hz < 180 ? 3.5 : 1.2, pan).gain;
     envelope.setValueAtTime(0, at);
-    envelope.linearRampToValueAtTime(level, at + .008);
+    envelope.linearRampToValueAtTime(level, at + attack);
     envelope.exponentialRampToValueAtTime(.0001, at + duration);
     source.start(at, .1, duration);
   }
 
-  update(volume: number, noise: number, moving: boolean, paper: boolean) {
+  private walk(ms: number, me: SignalPlayer) {
+    const dt = ms - this.lastMs;
+    const distance = Math.hypot(me.x - this.x, me.z - this.z);
+    this.x = me.x;
+    this.z = me.z;
+    this.lastMs = ms;
+    // Forget a discontinuity instead of playing missed steps in a burst.
+    if (dt <= 0 || dt > 300 || distance > dt * .007 + .05) {
+      this.stride = 0;
+      return;
+    }
+    const running = distance > dt * .0045;
+    this.stride += distance / (running ? 1.65 : 1.34);
+    if (this.stride < 1) return;
+    this.stride %= 1;
+    this.foot = 1 - this.foot;
+    const source = this.context.createBufferSource();
+    source.buffer = this.soles[this.foot] ??= contact(this.context, "paving", !!this.foot);
+    this.route(source, this.foot ? .14 : -.14).gain.value = running ? .33 : .23;
+    source.start();
+  }
+
+  update(volume: number, frame: SignalFrame, me: SignalPlayer, paper: boolean, inSight: boolean) {
+    if (!volume) return this.silence();
     const now = this.context.currentTime;
     if (volume !== this.lastVolume) {
       this.master.gain.setTargetAtTime(volume, now, .025);
       this.lastVolume = volume;
     }
-    if (!volume) return;
+    this.walk(frame.elapsedMs, me);
+    const { noise } = me;
     if (noise !== this.lastNoise) {
-      this.hiss.gain.setTargetAtTime(.11 * noise * noise, now, .09);
+      this.draught.gain.setTargetAtTime(.055 + .19 * noise * noise, now, .12);
       this.lastNoise = noise;
     }
     if (paper) {
-      this.burst(4100, .8, .14, .3);
-      this.burst(2100, 1.1, .2, .37, .1);
+      this.gust(4100, .14, .3);
+      this.gust(2100, .2, .37, 0, .1);
     }
-    if (moving && noise > .08 && now >= this.nextContact) {
-      this.burst(116, 5, 1.8 * noise, .46);
-      this.burst(1200, 12, .48 * noise, .27, .076);
-      this.nextContact = now + .93 - .49 * noise;
+    // A hollow double knock only on first eye contact, never on every frame.
+    if (inSight && !this.watching && now >= this.nextKnock) {
+      this.gust(113, .48 + .36 * noise, .52);
+      this.gust(90, .32 + .3 * noise, .64, 0, .19);
+      this.nextKnock = now + 3;
+    }
+    this.watching = inSight;
+    if (!frame.collector.frozen && noise > .1 && now >= this.nextBreath) {
+      const dx = frame.collector.x - me.x, dz = frame.collector.z - me.z;
+      const right = (dz * Math.sin(me.yaw) - dx * Math.cos(me.yaw)) / Math.max(1, Math.hypot(dx, dz));
+      this.gust(870, .24 * noise, 1.1, right * .8, 0, .32);
+      this.gust(2250, .1 * noise, .85, right * .6, .18, .16);
+      this.nextBreath = now + 2.8 - 1.55 * noise;
     }
   }
 
+  silence() {
+    if (this.lastVolume) this.master.gain.setTargetAtTime(0, this.context.currentTime, .02);
+    this.lastVolume = 0;
+    this.lastMs = -Infinity;
+    this.watching = false;
+  }
+
   stop() {
-    this.source.stop();
+    this.wind.stop();
     this.master.disconnect();
   }
 }
 
 export class SignalAmbience {
   private context?: AudioContext;
-  private receiver?: Receiver;
+  private sounds?: CourtyardSounds;
   muted = false;
 
   private volume() {
@@ -95,21 +153,21 @@ export class SignalAmbience {
     } catch { this.close(); }
   };
 
-  update(noise: number, moving: boolean, paper: boolean) {
+  update(frame: SignalFrame, me: SignalPlayer, paper: boolean, inSight: boolean) {
     if (this.context?.state !== "running") return;
     try {
-      const receiver = this.receiver ??= new Receiver(this.context);
-      receiver.update(this.volume(), noise, moving, paper);
+      const sounds = this.sounds ??= new CourtyardSounds(this.context);
+      sounds.update(this.volume(), frame, me, paper, inSight);
     } catch { this.close(); }
   }
 
   silence() {
-    this.receiver?.update(0, 0, false, false);
+    this.sounds?.silence();
   }
 
   close() {
-    this.receiver?.stop();
-    this.receiver = undefined;
+    this.sounds?.stop();
+    this.sounds = undefined;
     if (this.context) void this.context.close().catch(() => {});
     this.context = undefined;
   }

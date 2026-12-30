@@ -99,6 +99,26 @@
 }
 .rc-paint i { width: 100%; aspect-ratio: 1; }
 .rc-paint [aria-pressed=true] i { outline: 2px solid var(--jantar-ink); outline-offset: 2px; }
+.rc-track {
+  display: grid;
+  grid-template-columns: 30% minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+  padding: 8px 12px;
+  background: var(--ui-surface-raised);
+  border-radius: var(--ui-radius);
+}
+.rc-track svg { width: 100%; height: 56px; color: var(--jantar-accent); }
+.rc-track strong, .rc-track small { display: block; }
+.rc-track select {
+  min-height: 36px;
+  margin-top: 3px;
+  padding: 5px 8px;
+  color: var(--jantar-ink);
+  font-weight: 650;
+  cursor: pointer;
+}
+.rc-track select:focus-visible { outline: 2px solid var(--jantar-accent); outline-offset: 2px; }
 .rc-laps, .rc-drivers { border-top: 1px solid var(--ui-border); padding-top: 10px; }
 .rc-laps > div { margin-right: auto; }
 .rc-laps button { min-width: 36px; font-size: 18px; padding: 4px; }
@@ -236,6 +256,7 @@
   .race-host .rc-card { padding: 12px 14px 16px; }
   .race-host .rc-card[open] { gap: 9px; }
   .rc-car { gap: 9px; padding: 8px; }
+  .rc-track { grid-template-columns: 25% minmax(0, 1fr); gap: 8px; padding: 6px 8px; }
   .rc-card .rc-roster li { padding: 4px; }
   .rc-drivers .rc-roster { column-gap: 4px; }
 }

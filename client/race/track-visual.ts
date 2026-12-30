@@ -5,7 +5,8 @@ import { VertexData } from "@babylonjs/core/Meshes/mesh.vertexData";
 import type { Scene } from "@babylonjs/core/scene";
 import type { RaceFrame, TrackPoint } from "../../shared/race/contract";
 import { roadHeight } from "../../shared/race/road";
-import { GATES, HALF_WIDTH, sampleTrack, TRACK, TRACK_LENGTH } from "../../shared/race/track";
+import { raceTrack, type RaceTrack } from "../../shared/race/route-catalog";
+import { HALF_WIDTH } from "../../shared/race/track";
 
 type Frame = Pick<TrackPoint, "x" | "y" | "z" | "yaw">;
 export type Point = [number, number, number];
@@ -137,11 +138,12 @@ function chevron(b:Batch,p:Frame,u:number,y:number,z:number,width:number,dir:num
   for(const s of [-1,1])b.quad(f(-.25,0),f(.46,0),f(-.03,s*.66),f(-.74,s*.66),color);
 }
 
-function barrier(b:Batch,reflectors:Batch,start:Frame,end:Frame,side:number,i:number) {
-  const a=TRACK[i];
+function barrier(course:RaceTrack,b:Batch,reflectors:Batch,start:Frame,end:Frame,side:number,i:number) {
+  const {track,length,sampleTrack}=course;
+  const a=track[i];
   const type=Math.floor((a.s+50)/126)%3;
-  const rail=type===1&&a.s>50&&a.s<TRACK_LENGTH-38;
-  const outside=side*Math.sin(TRACK[(i+7)%TRACK.length].yaw-a.yaw)>.17;
+  const rail=type===1&&a.s>50&&a.s<length-38;
+  const outside=side*Math.sin(track[(i+7)%track.length].yaw-a.yaw)>.17;
   const post=i%2===0;
   const from=(x:number,h:number)=>at(start,x*side,h);
   const to=(x:number,h:number)=>at(end,x*side,h);
@@ -183,8 +185,8 @@ function barrier(b:Batch,reflectors:Batch,start:Frame,end:Frame,side:number,i:nu
   }
 }
 
-function startingGrid(b:Batch,reflectors:Batch) {
-  const p=TRACK[0];
+function startingGrid({track,sampleTrack}:RaceTrack,b:Batch,reflectors:Batch) {
+  const p=track[0];
   for(const s of [-1,1]){
     b.box(p,s*(H+.5),-.7,0,.9,7.8,1.12,navy);
     b.box(p,s*(H+.5),.91,-.57,.58,5.63,.045,red);
@@ -232,7 +234,7 @@ function nextGate(scene:Scene,material:StandardMaterial) {
   return b.mesh(scene,"next-gate",material,true);
 }
 
-export function createCircuit(scene:Scene) {
+export function createCircuit(scene:Scene,course=raceTrack()) {
   const meshes:Mesh[]=[],materials:StandardMaterial[]=[];
   const dispose=()=>{
     for(const mesh of meshes)mesh.dispose();
@@ -245,14 +247,15 @@ export function createCircuit(scene:Scene) {
     return material;
   };
   try {
-    return Object.assign(buildCircuit(scene,meshes,makeMaterial),{dispose});
+    return Object.assign(buildCircuit(scene,course,meshes,makeMaterial),{course,dispose});
   } catch(error) {
     dispose();
     throw error;
   }
 }
 
-function buildCircuit(scene:Scene,meshes:Mesh[],material:(name:string)=>StandardMaterial) {
+function buildCircuit(scene:Scene,course:RaceTrack,meshes:Mesh[],material:(name:string)=>StandardMaterial) {
+  const {track,gates}=course;
   const paint=material("track");
   const reflectivePaint=material("reflectors");
   const reflectors=new Batch();
@@ -260,24 +263,24 @@ function buildCircuit(scene:Scene,meshes:Mesh[],material:(name:string)=>Standard
   luminous.disableLighting=true;
   luminous.emissiveColor.set(1,1,1);
   const chunk=96;
-  for(let start=0;start<TRACK.length;start+=chunk) {
+  for(let start=0;start<track.length;start+=chunk) {
     const b=new Batch();
     for(const side of [-1,1]){
-      let a=edgeFrame(TRACK[start],side);
-      for(let i=start;i<Math.min(start+chunk,TRACK.length);i++){
-        const c=edgeFrame(TRACK[(i+1)%TRACK.length],side);
-        barrier(b,reflectors,a,c,side,i);
+      let a=edgeFrame(track[start],side);
+      for(let i=start;i<Math.min(start+chunk,track.length);i++){
+        const c=edgeFrame(track[(i+1)%track.length],side);
+        barrier(course,b,reflectors,a,c,side,i);
         a=c;
       }
     }
     meshes.push(b.mesh(scene,"barrier-"+start,paint));
   }
   const markers=new Batch();
-  startingGrid(markers,reflectors);
-  for(let i=1;i<GATES.length;i++){
+  startingGrid(course,markers,reflectors);
+  for(let i=1;i<gates.length;i++){
     for(const s of [-1,1]){
       const u=s*(H+.24);
-      const p={...GATES[i],y:onGround(GATES[i],u,0)[1]};
+      const p={...gates[i],y:onGround(gates[i],u,0)[1]};
       markers.box(p,u,.1,0,.32,3.32,.37,navy);
       reflectors.box(p,u,2.99,0,.35,.61,.41,aqua);
       markers.box(p,u,1.87,-.24,.92,.75,.13,navy);
@@ -290,7 +293,7 @@ function buildCircuit(scene:Scene,meshes:Mesh[],material:(name:string)=>Standard
   meshes.push(gate);
   const lights=Array.from({length:5},(_,i)=>{
     const b=new Batch();
-    const p=TRACK[0],x=(i-2)*.74;
+    const p=track[0],x=(i-2)*.74;
     for(let j=0;j<16;j++) {
       const lamp=(k:number)=>at(p,x+.26*Math.cos(k*Math.PI/8),4.94+.26*Math.sin(k*Math.PI/8),-.22);
       b.tri(at(p,x,4.94,-.22),lamp(j),lamp(j+1),white);
@@ -310,11 +313,11 @@ function buildCircuit(scene:Scene,meshes:Mesh[],material:(name:string)=>Standard
       reflectivePaint.emissiveColor.setAll(.86*darkness);
     }
     // At gate zero the overhead truss and green signals already mark the line.
-    const marker=frame.phase==="running"&&index>0&&GATES[index]?index:-1;
+    const marker=frame.phase==="running"&&index>0&&gates[index]?index:-1;
     if(selected!==marker){
       selected=marker;
       if(marker>=0){
-        const p=GATES[marker];
+        const p=gates[marker];
         gate.position.copyFromFloats(p.x,p.y,p.z);
         gate.rotation.y=p.yaw;
       }

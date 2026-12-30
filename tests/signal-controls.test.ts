@@ -174,10 +174,11 @@ test("keyboard and pointer are scoped to a running, focused, living player", asy
   assert.equal(sent.length, stopped);
 });
 
-test("procedural receiver respects the shared mute, creates once per visit and releases all output", () => {
+test("courtyard footsteps, breathing and knocks respect movement, gaze, mute and disposal", () => {
   const saved = getAudioSettings();
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, "AudioContext");
-  let contexts = 0, loops = 0, bursts = 0, stops = 0, closes = 0;
+  let contexts = 0, loops = 0, bursts = 0, steps = 0, stops = 0, closes = 0;
+  const pans: { value: number }[] = [];
   const parameter = { value: 0, setTargetAtTime() {}, setValueAtTime() {}, linearRampToValueAtTime() {},
     exponentialRampToValueAtTime() {} };
   const node = { connect: (to: unknown) => to, disconnect() {} };
@@ -187,28 +188,63 @@ test("procedural receiver respects the shared mute, creates once per visit and r
     constructor() { contexts++; }
     createGain() { return { ...node, gain: { ...parameter } }; }
     createBiquadFilter() { return { ...node, frequency: { ...parameter }, Q: { ...parameter } }; }
+    createStereoPanner() {
+      const pan = { value: 0 };
+      pans.push(pan);
+      return { ...node, pan };
+    }
     createBuffer() { return { getChannelData: () => new Float32Array(65536) }; }
     createBufferSource() { return { ...node, loop: false,
-      start() { if (this.loop) loops++; else bursts++; }, stop() { stops++; } }; }
+      start(at?: number) {
+        if (this.loop) loops++;
+        else if (at === undefined) steps++;
+        else bursts++;
+      }, stop() { stops++; } }; }
     async close() { closes++; }
   }
   const audio = new SignalAmbience();
+  const me = { slot: 0, name: "Já", x: 0, z: 0, yaw: 0, pitch: 0, alive: true, light: true, stamina: 1, noise: .8 };
+  const frame: SignalFrame = {
+    heat: 2, tick: 0, phase: "running", host: 0, mapIndex: 0, elapsedMs: 0, collected: 0,
+    players: [me], collector: { x: -3, z: 1, yaw: 0, frozen: false },
+  };
+  const update = (distance = 0, paper = false) => {
+    me.z += distance;
+    frame.elapsedMs += 50;
+    audio.update(frame, me, paper, frame.collector.frozen);
+  };
   try {
     Object.defineProperty(globalThis, "AudioContext", { configurable: true, value: Context });
     setAudioSettings({ muted: true });
     audio.unlock();
     assert.equal(contexts, 0);
     setAudioSettings({ muted: false, volume: .5 });
-    audio.update(.8, true, true);
+    update();
     assert.equal(contexts, 0);
     audio.unlock();
     audio.unlock();
-    audio.update(.8, true, true);
-    audio.update(.8, true, false);
+    update();
+    assert.equal(bursts, 2, "one two-layer breath");
+    assert.ok(pans[0].value > 0, "source at negative X sounds to the right at zero yaw");
+    for (let i = 0; i < 50; i++) update();
+    assert.equal(steps, 0, "standing still or blocked against a wall");
+    for (let i = 0; i < 16; i++) update(.17);
+    assert.equal(steps, 2);
+    assert.ok(pans[2].value * pans[3].value < 0, "alternating feet");
+    update(8);
+    update(0, true);
+    assert.equal(steps, 2, "a position correction does not create footsteps");
+    assert.equal(bursts, 4, "paper rustle");
+    frame.collector.frozen = true;
+    update();
+    update();
+    assert.equal(bursts, 6, "a single double knock on first sight");
+    audio.muted = true;
+    for (let i = 0; i < 10; i++) update(.29, true);
     audio.silence();
     audio.close();
     audio.close();
-    assert.deepEqual([contexts, loops, bursts, stops, closes], [1, 1, 4, 1, 1]);
+    assert.deepEqual([contexts, loops, bursts, steps, stops, closes], [1, 1, 6, 2, 1, 1]);
   } finally {
     setAudioSettings(saved);
     if (descriptor) Object.defineProperty(globalThis, "AudioContext", descriptor);

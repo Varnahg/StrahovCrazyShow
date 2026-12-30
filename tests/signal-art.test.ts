@@ -7,8 +7,8 @@ import { Ray } from "@babylonjs/core/Culling/ray";
 import type { SpotLight } from "@babylonjs/core/Lights/spotLight";
 import { SignalRenderer } from "../client/signal/renderer";
 import { movementFromKeys } from "../shared/controls";
-import { SIGNAL_MAPS } from "../shared/signal/maps";
-import { SIGNAL_EYE, SIGNAL_TARGET_Y, signalFits, signalWatching } from "../shared/signal/geometry";
+import { SIGNAL_MAPS, signalToWorld } from "../shared/signal/maps";
+import { SIGNAL_EYE, SIGNAL_TARGET_Y, signalFits, signalGround, signalWatching } from "../shared/signal/geometry";
 import type { SignalFrame, SignalPlayer } from "../shared/signal/contract";
 
 function player(slot:number,x:number,z:number):SignalPlayer {
@@ -35,20 +35,27 @@ test("all three yards share authoritative page faces, eye direction, lamp and ac
     assert.ok(beam.range>=45 && beam.intensity>0 && beam.getShadowGenerator());
     assert.equal(scene.lights.length,4);
     assert.ok(scene.useRightHandedSystem);
-    assert.equal(camera.position.y,SIGNAL_EYE);
+    assert.equal(camera.position.y,signalGround(map,local)+SIGNAL_EYE);
+    assert.equal(camera.position.x,map.origin.x+local.x);
+    assert.equal(camera.position.z,map.origin.z+local.z);
+    assert.ok(map.buildings.length>=3);
+    assert.equal(scene.getMeshByName("signal:outer industrial belt"),null);
     const notes=scene.meshes.filter(m=>m.name.startsWith("signal:note-"));
     assert.equal(notes.length,8);
     for(const n of map.notes){
       const mesh=scene.getMeshByName("signal:note-"+n.id)!;
       const axis=new Vector3(Math.sin(n.yaw),0,Math.cos(n.yaw));
-      const centre=new Vector3(n.x,n.y,n.z);
+      const location=signalToWorld(map,n);
+      const centre=new Vector3(location.x,signalGround(map,n)+n.y,location.z);
       const ray=new Ray(centre.add(axis.scale(.9)),axis.negate(),.92);
       const hit=ray.intersectsMesh(mesh);
       assert.ok(hit.pickedPoint&&Vector3.Distance(hit.pickedPoint,centre)<.0001);
       const face=hit.getNormal(true);
       assert.ok(face&&Vector3.Dot(face,axis)>.99);
-      const barrier=scene.pickWithRay(ray,m=>m.name.startsWith("signal:yard:"));
-      assert.ok(!barrier?.hit||barrier.distance>hit.distance,"unobstructed paper");
+      const barrier=scene.pickWithRay(ray,m=>m!==mesh&&m.isEnabled()&&m.isVisible&&m.receiveShadows&&
+        m.metadata?.shadowCaster!==false);
+      assert.ok(!barrier?.hit||barrier.distance>hit.distance,
+        "unobstructed paper "+map.id+"/"+n.id+" behind "+barrier?.pickedMesh?.name);
     }
     const active=()=>notes.filter(m=>m.isEnabled()).length;
     frame.collected=0b10110100;draw();
@@ -88,8 +95,9 @@ test("all three yards share authoritative page faces, eye direction, lamp and ac
     // A spectator can switch to a player much closer than the teleport
     // threshold. The new eye must not pass through the previous player.
     model.render(frame,1,1/60,0,0,true);
-    assert.equal(camera.position.x,frame.players[1].x);
-    assert.equal(camera.position.z,frame.players[1].z);
+    assert.equal(camera.position.x,map.origin.x+frame.players[1].x);
+    assert.equal(camera.position.z,map.origin.z+frame.players[1].z);
+    assert.equal(camera.position.y,signalGround(map,frame.players[1])+SIGNAL_EYE);
     assert.ok(!visible.isEnabled());
     frame.players[1].alive=false;draw();
     assert.ok(!visible.isEnabled());
@@ -103,19 +111,21 @@ test("all three yards share authoritative page faces, eye direction, lamp and ac
   draw();
   const pose=()=>collector.getDescendants().map(node=>Array.from((node as typeof collector).computeWorldMatrix(true).m));
   const resting=pose();
-  assert.ok(Math.abs(receiver.getAbsolutePosition().y-SIGNAL_TARGET_Y)<.025);
+  assert.ok(Math.abs(receiver.getAbsolutePosition().y-signalGround(map,frame.collector)-SIGNAL_TARGET_Y)<.025);
   frame.collector.z-=.17;draw();
   assert.notDeepEqual(pose(),resting);
   frame.collector.frozen=true;draw();
   const frozen=pose();
   draw(.236);draw(.117);
   assert.deepEqual(pose(),frozen);
-  const tree=map.obstacles.find(o=>o.kind==="tree")!;
+  const tree=map.solids.find(o=>o.kind==="tree" &&
+    signalFits(map,{x:o.x-o.w/2-.365,z:o.z}) && signalFits(map,{x:o.x+o.w/2+.365,z:o.z}));
+  assert(tree);
   const r=tree.w/2+.365;
   const before={x:tree.x-r,z:tree.z},after={x:tree.x+r,z:tree.z};
   assert.ok(signalFits(map,before)&&signalFits(map,after));
   Object.assign(local,before);draw();Object.assign(local,after);draw();
-  assert.ok(Math.abs(scene.activeCamera!.position.x-after.x)<.001);
+  assert.ok(Math.abs(scene.activeCamera!.position.x-map.origin.x-after.x)<.001);
   model.dispose();model.dispose();draw();
   assert.equal(engine.scenes.length,0);
 });

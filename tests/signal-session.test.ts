@@ -8,6 +8,7 @@ import { SignalSession } from "../client/signal/session";
 import { SignalManager } from "../server/signal/manager";
 import type { SignalCommand, SignalEvent, SignalFrame, SignalPlayer } from "../shared/signal/contract";
 import { SIGNAL_MAPS, signalMap } from "../shared/signal/maps";
+import { isSignalThreat } from "../shared/signal/messages";
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const player = (slot = 0): SignalPlayer => ({
@@ -173,6 +174,29 @@ test("pickup uses local look, ordered move, shared front-side reach and server c
   f.session.close();
 });
 
+test("the prompt and ordered pickup agree at all 24 local courtyard positions", async () => {
+  for (const map of SIGNAL_MAPS) {
+    const f = fixture();
+    f.session.join();
+    f.publish({ mapIndex: map.id, players: [{ ...player(), ...map.spawns[0] }] });
+    await f.load();
+    const run = { phase: "running" as const, mapIndex: map.id };
+    f.publish({ ...run, players: [{ ...player(), ...map.spawns[0] }] });
+    assert.equal(f.session.snapshot()?.target, undefined);
+    for (const note of map.notes) {
+      const me = { ...player(), x: note.x + 1.25 * Math.sin(note.yaw), z: note.z + 1.25 * Math.cos(note.yaw),
+        yaw: note.yaw + Math.PI };
+      f.session.controls.reset(me);
+      f.publish({ ...run, tick: 23 + note.id * 3, players: [me], collected: (1 << note.id) - 1 });
+      assert.equal(f.session.snapshot()?.target?.id, note.id);
+      f.session.pickup();
+      assert.equal(f.commands.at(-2)?.type, "move");
+      assert.deepEqual(f.commands.at(-1), { type: "pickup", heat: 7, note: note.id });
+    }
+    f.session.close();
+  }
+});
+
 test("loss and win can restart only through a newer lobby, with no inherited motion", async () => {
   const f = fixture();
   f.session.join();
@@ -249,7 +273,7 @@ test("join refusal and scene failure recover without retries per render", async 
   assert.deepEqual(broken.changes, [true, false]);
 });
 
-test("Czech dispatch is blank outside a visit and archives only confirmed messages", async () => {
+test("the Czech guest book follows the three courtyards, team gaze and confirmed messages", async () => {
   const hook = registerHooks({ load: (url, ctx, next) => url.endsWith("/signal/panel.css")
     ? { format: "module", source: "export default {}", shortCircuit: true } : next(url, ctx) });
   try {
@@ -260,8 +284,21 @@ test("Czech dispatch is blank outside a visit and archives only confirmed messag
     f.session.join();
     f.publish();
     await f.load();
-    for (const map of SIGNAL_MAPS) assert.ok(html().includes(map.name));
-    assert.match(html(), /Začít sám/);
+    const lobby = html();
+    assert.match(lobby, /Strahov po půlnoci/);
+    assert.match(lobby, /Noční vrátný/);
+    assert.match(lobby, /Začít sám/);
+    for (const map of SIGNAL_MAPS) assert.ok(lobby.includes(map.name));
+    const dorms = [...lobby.matchAll(/<text [^>]+>(\d+)<\/text>/g)].map(m => Number(m[1]));
+    assert.deepEqual(dorms, [2,3,4,5,6,7,8,9,10]);
+    const me = { ...player(), ...signalMap(0).spawns[0], noise: .9 };
+    const friend = { ...player(1), ...signalMap(0).spawns[1], yaw: Math.atan2(me.x - signalMap(0).spawns[1].x, 3) };
+    const gaze = { phase: "running" as const, collector: { x: me.x, z: me.z + 3, yaw: 0, frozen: true } };
+    f.publish({ ...gaze, players: [me, friend] });
+    assert.match(html(), /Nemrkni/);
+    f.publish({ ...gaze, players: [{ ...me, yaw: Math.PI }, friend] });
+    assert.match(html(), /Vidí ho někdo z týmu/);
+    assert.doesNotMatch(html(), /Nemrkni/);
     f.publish({ phase: "running", collected: 2, elapsedMs: 62000 });
     assert.match(html(), /01:02/);
     assert.match(html(), /role="meter"/);
@@ -269,9 +306,23 @@ test("Czech dispatch is blank outside a visit and archives only confirmed messag
     f.session.toggleMenu();
     assert.ok(html().includes(signalMap(0).notes[1].text));
     assert.ok(!html().includes(signalMap(0).notes[0].text));
-    f.publish({ phase: "won", collected: 255 });
-    assert.match(html(), /Znovu do čekárny/);
-    for (const note of signalMap(0).notes) assert.ok(html().includes(note.text));
+    f.publish({ phase: "lost", collected: 2 });
+    assert.match(html(), /Noční vrátný tě dostihl/);
+    for (const map of SIGNAL_MAPS) {
+      const heat = 8 + map.id;
+      f.publish({ heat, mapIndex: map.id, tick: 0 });
+      const note = map.notes.find(n => isSignalThreat(n.text))!;
+      f.publish({ heat, mapIndex: map.id, phase: "running", collected: 1 << note.id });
+      assert.match(html(), /class="sf-note" data-threat="true"/);
+      assert.ok(html().includes(note.text));
+      f.publish({ heat, mapIndex: map.id, phase: "won", collected: 255 });
+      const page = html();
+      assert.match(page, /Znovu do čekárny/);
+      assert.match(page, /Vyhráváš/);
+      assert.equal(page.match(/data-threat="true"/g)?.length, 1);
+      assert.ok(page.includes(map.name));
+      for (const message of map.notes) assert.ok(page.includes(message.text));
+    }
     f.session.close();
     assert.equal(html(), "");
   } finally { hook.deregister(); }

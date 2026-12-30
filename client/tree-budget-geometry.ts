@@ -335,14 +335,58 @@ function spatialCards(part: Part) {
   return { count, low, high, protectedCards, order };
 }
 
-/** One representative keeps the original card plane, UV island, normals and
+// R6 has 32px cells. These 2x2 groups have the densest silhouettes with
+// a clear outside rim. Reproduce from the opacity map with scripts/ink-leaves.mjs.
+// Only this bank has the verified colour/opacity/normal/roughness layout.
+const r6Bank = "/models/vegetation/seasonal-r6-far/bank.json:474603:" +
+  "b6bd3a93c859b566b9fb18963441eee646389c9800242b4038e3c11a7f5339aa";
+const sprays = [
+  [966, 903, 51, 53], [326, 584, 52, 51], [71, 744, 51, 50], [710, 901, 51, 55],
+  [742, 933, 51, 51], [39, 677, 52, 54], [326, 614, 52, 51], [519, 744, 52, 50],
+  [582, 840, 52, 51], [966, 932, 52, 54], [869, 582, 52, 53], [263, 773, 51, 53],
+  [551, 840, 51, 50], [326, 710, 51, 52], [582, 680, 51, 50], [6, 648, 52, 50],
+] as const;
+// Cropping these seven cells would reach opaque pixels at the R6 threshold.
+const keepMargin = new Set([297, 626, 689, 723, 729, 868, 890]);
+
+function squaredEdge(p: Float32Array, start: number, end: number) {
+  const x = p[end] - p[start], y = p[end + 1] - p[start + 1], z = p[end + 2] - p[start + 2];
+  return x * x + y * y + z * z;
+}
+
+function leafSprayUV(uv: Float32Array, start: number, rank: number, near: boolean) {
+  // A fixed split per source rank. The middle tier uses a subset of the
+  // near pattern, with less detail to limit aliasing on small projections.
+  const key = Math.imul(Math.round(rank * 65535), 0x9e3779b1) >>> 0;
+  if (key < (near ? .34 : .16) * 0x100000000) {
+    const [x, y, w, h] = sprays[key & 15];
+    uv[start] = uv[start + 6] = x / 1024;
+    uv[start + 2] = uv[start + 4] = (x + w) / 1024;
+    uv[start + 1] = uv[start + 3] = (y + h) / 1024;
+    uv[start + 5] = uv[start + 7] = y / 1024;
+  } else {
+    const u = (uv[start] + uv[start + 4]) * .5;
+    const v = (uv[start + 1] + uv[start + 5]) * .5;
+    if (keepMargin.has(Math.floor(v * 32) * 32 + Math.floor(u * 32))) return;
+    // Compensate for the gaps between sprays with the existing transparent
+    // margin. No enlargement of the plane or change to its orientation.
+    const factor = near ? .92 : .95;
+    for (let j = start; j < start + 8; j += 2) {
+      uv[j] = u + (uv[j] - u) * factor;
+      uv[j + 1] = v + (uv[j + 1] - v) * factor;
+    }
+  }
+}
+
+/** One representative keeps the original card plane, normals and
  * seasonal rank. Its area approximates its local group's total projected mass.
  * The six boundary cards stay exact and interior groups stay inside the crown. */
-function groupedFoliage(part: Part, spatial: ReturnType<typeof spatialCards>, target: number): Part {
+function groupedFoliage(part: Part, spatial: ReturnType<typeof spatialCards>, target: number, lod: 0 | 1 | 2): Part {
   const { count, low, high, protectedCards, order } = spatial;
   if (count <= target) return part;
   const groups = Math.max(1, target - protectedCards.size);
   const cards = groups + protectedCards.size;
+  const refine = lod !== 2 && part.materialKey === "LeafSet024" && part.clusterKey === r6Bank;
   const positions = new Float32Array(cards * 12), normals = new Float32Array(cards * 12);
   const uvs = new Float32Array(cards * 8), colors = new Float32Array(cards * 16);
   const indices = cards * 4 <= 65536 ? new Uint16Array(cards * 6) : new Uint32Array(cards * 6);
@@ -375,6 +419,13 @@ function groupedFoliage(part: Part, spatial: ReturnType<typeof spatialCards>, ta
       const color = (base + i) * 4;
       colors[color] = colors[color + 1] = colors[color + 2] = 1;
       colors[color + 3] = part.colors![j * 4 + 3];
+    }
+    if (refine && scale > 1) {
+      // Only oversized aggregates. Boundary cards were emitted at scale 1.
+      // Compare the product of the edge lengths with 0.17 m² without roots.
+      const offset = base * 3;
+      if (squaredEdge(positions, offset, offset + 3) * squaredEdge(positions, offset, offset + 9) >= .17 ** 2)
+        leafSprayUV(uvs, base * 2, colors[base * 4 + 3], lod === 0);
     }
     indices.set([base, base + 1, base + 2, base, base + 2, base + 3], next++ * 6);
   };
@@ -414,9 +465,9 @@ export function budgetTreeGeometry(parts: DetailParts): DetailParts {
       // A sublinear share accommodates the 4k–34k card range of these sources.
       // With the full programme of 110 crowns it leaves room for nearby upgrades.
       const target = Math.max(8, Math.ceil(Math.sqrt(cards.count) * .85));
-      horizon = groupedFoliage(part, cards, Math.max(8, Math.ceil(target * 0.28)));
-      far = groupedFoliage(part, cards, target);
-      near = groupedFoliage(part, cards, target * 5);
+      horizon = groupedFoliage(part, cards, Math.max(8, Math.ceil(target * 0.28)), 2);
+      far = groupedFoliage(part, cards, target, 1);
+      near = groupedFoliage(part, cards, target * 5, 0);
     }
     result.push(
       { ...horizon, lod: 2, name: part.name + ":budget-horizon" },

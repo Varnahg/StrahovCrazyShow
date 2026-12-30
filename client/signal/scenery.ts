@@ -1,55 +1,15 @@
 import type { Scene } from "@babylonjs/core/scene";
-import { Texture } from "@babylonjs/core/Materials/Textures/texture";
-import { RawTexture } from "@babylonjs/core/Materials/Textures/rawTexture";
-import { signalFootprint, type SignalMap, type SignalNote, type SignalObstacle } from "../../shared/signal/maps";
-import { Parts, add, bitmap, noise, paint, random, rectUV, tau, tint, unit, up, type P, type Palette } from "./materials";
+import { signalToWorld, type SignalMap, type SignalNote, type SignalObstacle } from "../../shared/signal/maps";
+import { Parts, add, random, rectUV, tau, tint, unit, up, type P, type Palette } from "./materials";
+
+import { signalFits, signalGround, signalPlacement } from "../../shared/signal/geometry";
+import { createSignalPage } from "./handwriting";
+import { buildSignalCampus } from "./campus";
 
 const ink=0x171b21,iron=0x556061,alloy=0x9ca4a0,glass=0x29414a;
 const steelBlue=0x424d53,chrome=0x878e8e;
 const rust=0x9e4c28, concrete=0x8c8980, ivory=0xdedbc3, amber=0xff9525,red=0xe93819;
 type Random=()=>number;
-
-function ground(scene:Scene,map:SignalMap) {
-  const b=new Parts(),d=map.halfSize+8;
-  b.face([[-d,0,-d],[d,0,-d],[d,0,d],[-d,0,d]],0xffffff,up,0xffffff,rectUV);
-  const soil=paint(scene,"wet ground");
-  soil.specularColor.set(.19,.213,.231);
-  soil.specularPower=56;
-  if(typeof Image!=="undefined"){
-    const surface=["Asphalt033","Concrete034","Gravel012"][map.id];
-    const channel=(suffix:string)=>{
-      const t=new Texture("/textures/surfaces/"+surface+"_1K-JPG_"+suffix+".jpg",scene,false,false);
-      t.uScale=t.vScale=2*d/(map.id===2?3.4:5.7);
-      t.anisotropicFilteringLevel=4;
-      return t;
-    };
-    soil.diffuseTexture=channel("Color");
-    soil.bumpTexture=channel("NormalGL");
-    soil.bumpTexture.level=.48;
-  }
-  // Bake contact shading into a second sampling of the same ground UVs.
-  const side=512,field=new Uint8Array(side*side).fill(255);
-  const grid=(x:number)=>Math.round((x/d+1)*side*.5);
-  for(const item of map.obstacles) {
-    const {halfX,halfZ}=signalFootprint(item);
-    const reach=2;
-    for(let i=grid(item.x-halfX-reach);i<=grid(item.x+halfX+reach);i++){
-      for(let j=grid(item.z-halfZ-reach);j<=grid(item.z+halfZ+reach);j++){
-        const x=(2*i/side-1)*d-item.x,z=(2*j/side-1)*d-item.z;
-        const dist=item.kind==="tree"?Math.hypot(x,z)-halfX:
-          Math.hypot(Math.max(0,Math.abs(x)-halfX),Math.max(0,Math.abs(z)-halfZ));
-        const level=1-.89*Math.exp(-Math.max(0,dist)*2);
-        field[j*side+i]=Math.min(field[j*side+i],Math.round(255*level));
-      }
-    }
-  }
-  soil.ambientTexture=bitmap(scene,side,side,(u,v)=>{
-    const shade=field[Math.floor(v*side)*side+Math.floor(u*side)];
-    const k=shade*(.46+.47*noise(u,v,18,19)+.21*noise(u,v,42,38));
-    return [k,k,k];
-  });
-  b.mesh(scene,"soil",soil);
-}
 
 function tyre(b:Parts,x:number,z:number,r:number,s:number) {
   const hub=(d:number):P=>[s*(x+d),r,z];
@@ -226,32 +186,6 @@ function freight(b:Parts,o:SignalObstacle) {
   }
 }
 
-function shed(b:Parts,lit:Parts,o:SignalObstacle,rnd:Random) {
-  const a=o.w/2,d=o.d/2,h=o.h,c=o.color;
-  b.box(0,h/2,0,o.w-.13,h,o.d-.127,tint(c,.846));
-  for(const s of [-1,1]) {
-    for(let x=-a+.09;x<a;x+=.28)b.box(x,h/2,s*(d-.039),.058,h,.071,c);
-    for(let z=-d+.09;z<d;z+=.28)b.box(s*(a-.039),h/2,z,.071,h,.058,c);
-    for(const dir of [-1,1]) {
-      b.box(s*(a-.072),h/2,dir*(d-.072),.139,h,.139,iron);
-      b.box(s*(a-.061),h-.128,dir*(d-.058),.1,.109,.103,alloy);
-    }
-    for(let x=-a+.61;x<a-.45;x+=1.02) {
-      b.box(x,h-.844,s*(d-.022),.927,.735,.04,ink);
-      for(const side of [-1,1]) for(const dir of [-1,1]) {
-        const on=rnd()<.141;
-        const p=on?lit:b;
-        p.box(x+side*.221,h-.844+dir*.17,s*(d-.01),.406,.306,.02,on?0xc8803c:glass);
-      }
-    }
-    b.face([[-a-.107,h-.055,s*(d+.131)],[a+.107,h-.055,s*(d+.131)],[a+.107,h+.3,0],[-a-.107,h+.3,0]],
-      0x383c3c,up,0x494e4e);
-    b.box(0,h-.081,s*(d-.067),o.w,.158,.134,rust);
-    b.box(s*(a-.061),h-.079,0,.113,.153,o.d,iron);
-  }
-  b.tube([a*.55,h-.3,d*.51],[a*.55,h+1.78,d*.51],.122,ink,.122,10);
-}
-
 function stack(b:Parts,o:SignalObstacle){
   const a=o.w/2,d=o.d/2,h=o.h;
   b.box(0,h/2,0,o.w-.21,h-.13,o.d-.21,0x413526);
@@ -280,120 +214,6 @@ function stack(b:Parts,o:SignalObstacle){
   }
 }
 
-function tree(b:Parts,x:number,z:number,r:number,h:number,rnd:Random,detail:boolean) {
-  const c=detail?0x4a3e34:0x151d20;
-  const tip:P=[x+(rnd()-.5)*1.579,h+1.84+rnd()*3.2,z+(rnd()-.5)*1.6];
-  const base:P=[x,h*.72,z];
-  // Keep the eye-height trunk aligned with the shared circular occluder.
-  const radius=detail?r:r*.74;
-  b.tube([x,0,z],base,r,c,radius,detail?16:5,false);
-  b.tube(base,tip,radius,c,.024,6,false);
-  for(let i=0;i<(detail?8:4);i++){
-    const a=2.4*i+rnd(),s=Math.sin(a),q=Math.cos(a),length=r*(3.4+3.4*rnd());
-    if(detail)b.tube([x,.07,z],[x+s*r*1.76,.014,z+q*r*1.76],r*.43,c,0,4,false);
-    const start=add(base,add(tip,base,-1),i*.063);
-    const elbow:P=[start[0]+s*length*.43,start[1]+rnd()*1.04,start[2]+q*length*.43];
-    const end:P=[start[0]+s*length,start[1]+.354+rnd()*2.174,start[2]+q*length];
-    b.tube(start,elbow,r*.31,c,r*.19,5,false);
-    b.tube(elbow,end,r*.19,c,.012,4,false);
-    for(let n=0;n<(detail?5:1);n++){
-      const origin=add(elbow,add(end,elbow,-1),n*.16),sign=n%2?-1:1;
-      const branch:P=[origin[0]+s*.405+sign*q*rnd(),origin[1]+.43+rnd()*1.269,origin[2]+q*.407-sign*s*rnd()];
-      b.tube(origin,branch,.044,c,0,4,false);
-      if(detail)b.tube(add(origin,add(branch,origin,-1),.491),add(branch,[.378,-.29,-.326]),.025,c,0,3,false);
-    }
-    if(detail){
-      // Fork a second, irregular crown above the first set of boughs.
-      const source=add(base,add(tip,base,-1),.478+i*.053);
-      const split=add(source,[-q*1.492,1.43,s*1.628],.6+rnd());
-      b.tube(source,split,r*.17,c,.035,5,false);
-      for(const sign of [-1,1])
-        b.tube(split,add(split,[sign*.69+s*.255,.34+rnd(),q*.82]),.04,c,0,3,false);
-    }
-  }
-}
-
-function tower(b:Parts,p:Parts,x:number,z:number,h:number) {
-  const count=9,cap=.31;
-  const rib=(j:number,s:number,q:number):P=>{
-    const span=cap+1.737*(1-j/count);
-    return [x+s*span,h*j/count,z+q*span];
-  };
-  for(let j=0;j<count;j++){
-    const c=j%3===0?0x552d27:0x42494c;
-    for(const s of [-1,1])for(const q of [-1,1]){
-      const a=rib(j,s,q),b1=rib(j+1,s,q);
-      const dir=s===q?rib(j+1,-s,q):rib(j+1,s,-q);
-      b.tube(a,b1,.109,c,.092,4,false);
-      b.tube(a,dir,.062,steelBlue,.052,4,false);
-      b.tube(b1,dir,.077,iron,.076,4,false);
-    }
-  }
-  b.tube([x,h-.1,z],[x,h+3.03,z],.085,ink);
-  p.box(x,h+3.14,z,.236,.319,.236,0xff3d24);
-  for(const s of [-1,1]) {
-    b.box(x+s*.708,h-2, z,.119,3.8,.207,iron);
-    p.box(x+s*.701,h-.28,z,.198,.208,.214,red);
-  }
-  for(const a of [0,2,4])b.wire([x,h*.93,z],[x+Math.cos(a)*22,0,z+Math.sin(a)*22],2.7,.029,ink);
-}
-
-function fringe(scene:Scene,map:SignalMap,p:Palette,rnd:Random){
-  const metal=new Parts(),lamps=new Parts(),fog=new Parts(),glow=new Parts();
-  const edge=map.halfSize;
-  for(let i=0;i<4;i++) {
-    const yaw=i*Math.PI/2;
-    const c=Math.cos(yaw),s=Math.sin(yaw);
-    const distance=edge+.075;
-    metal.at(distance*s,distance*c,yaw);
-    lamps.at(distance*s,distance*c,yaw);
-    glow.at(distance*s,distance*c,yaw);
-    for(let j=0;j<20;j++){
-      const d=edge/10,u=-edge+j*d,v=u+d;
-      const h=map.id===2?1.87:2.395;
-      metal.box(u,h/2+.24,.03,.106,h+.49,.122,iron);
-      metal.box((u+v)/2,.172,0,d,.346,.149,concrete);
-      for(const y of [.387,.948,1.43,h])metal.box((u+v)/2,y,.01,d,.046,.069,iron);
-      for(let j=0;j<6;j++){
-        const X=u+j*d/6;
-        metal.box(X,h/2,0,.034,h,.038,0x252c2c);
-      }
-      metal.wire([u,h+.418,0],[v,h+.418,0],.094,.019,iron);
-      if(j%4===0){
-        metal.box(u,3.844,0,.199,7.688,.19,0x463c36);
-        metal.box(u,7.104,0,1.74,.092,.166,iron);
-        for(const y of [6.491,7.069,7.563])
-          metal.wire([u,y,0],[Math.min(edge,u+4*d),y,0],1.145,.033,ink,10);
-        metal.tube([u,5.864,0],[u,6.105,-1.13],.059,iron);
-        metal.box(u,6,-1.18,.635,.224,.371,ink);
-        lamps.box(u,5.874,-1.195,.524,.043,.294,amber);
-        glow.face([[u-2.4,3.45,-1.4],[u+2.4,3.45,-1.4],[u+2.4,8.25,-1.4],[u-2.4,8.25,-1.4]],0xec7d26,[0,0,-1],0xec7d26,rectUV);
-      }
-    }
-    for(let j=0;j<(map.id===2?42:19);j++)
-      tree(metal,(rnd()*2-1)*edge,2+rnd()*15,.31+.314*rnd(),4+rnd()*10,rnd,false);
-    if(map.id!==2)for(let k=0;k<6;k++){
-      const x=-edge+(k+.5)*edge/3,h=4+rnd()*8;
-      metal.box(x,h/2,17,14,h,11,0x20262b);
-      for(let n=0;n<10;n++)if(rnd()>.74)lamps.box(x-5.5+1.245*n,h-1.42,11.44,.934,.986,.05,0xde8e3b);
-    }
-  }
-  metal.at(0,0);lamps.at(0,0);
-  if(map.id!==2)tower(metal,lamps,map.id===1?10:21,edge+3,map.id===1?37:30);
-  tower(metal,lamps,-edge-6,-4,31);
-  if(map.id===1)tower(metal,lamps,edge+3,-26,24);
-  for(let i=0;i<42;i++){
-    const x=(rnd()*2-1)*edge,z=(rnd()*2-1)*edge;
-    const w=5+rnd()*14,h=1.3+rnd()*3.9;
-    fog.at(x,z,tau*rnd()).face([[-w,-h*.43,0],[w,-h*.43,0],[w,h,0],[-w,h,0]],0x526272,[0,0,1],0x384f62,rectUV);
-  }
-  const silhouette=metal.mesh(scene,"outer industrial belt",p.iron);
-  silhouette.receiveShadows=false;
-  lamps.mesh(scene,"tower beacons",p.lamp);
-  glow.mesh(scene,"sodium mist",p.halo);
-  fog.mesh(scene,"low vapour",p.mist);
-}
-
 function weeds(b:Parts,x:number,z:number,rnd:Random,scale:number){
   for(let i=0;i<9;i++){
     const angle=rnd()*tau;
@@ -407,134 +227,90 @@ function weeds(b:Parts,x:number,z:number,rnd:Random,scale:number){
   }
 }
 
-function paper(scene:Scene,note:SignalNote) {
-  const b=new Parts().at(note.x,note.z,note.yaw),y=note.y;
+function paper(scene:Scene,map:SignalMap,note:SignalNote) {
+  const centre=signalToWorld(map,note);
+  const b=new Parts().at(centre.x,centre.z,note.yaw,signalGround(map,note)),y=note.y;
   const white=0xffffff, size=.297, half=.418;
-  const sheet=paint(scene,"page "+note.id,.72);
-  if(typeof document!=="undefined"){
-    const canvas=document.createElement("canvas");
-    canvas.width=512;canvas.height=720;
-    const g=canvas.getContext("2d")!;
-    const rnd=random(451+note.id);
-    g.fillStyle="#eae1c9";g.fillRect(0,0,512,720);
-    for(let i=0;i<32000;i++){
-      g.fillStyle="rgba(113,81,46,"+rnd()*.18+")";
-      g.fillRect(rnd()*512,rnd()*720,1+rnd()*3,1+rnd()*4);
-    }
-    for(let y=175;y<665;y+=44){
-      g.fillStyle="#a4b8b2";g.fillRect(0,y,512,1);
-    }
-    g.fillStyle="#aa4035";g.fillRect(35,0,1,720);
-    g.fillStyle="#153441";g.fillRect(35,46,440,92);
-    g.fillStyle="#c6ffed";g.font="bold 37px monospace";
-    g.fillText("VZKAZ  0"+(note.id+1)+" / 08",61,106);
-    g.save();
-    g.translate(61,251);
-    g.rotate((rnd()-.55)*.084);
-    g.fillStyle="#1d2534";g.font="bold italic 33px Georgia, serif";
-    let line="",h=0;
-    for(const word of note.text.split(" ")){
-      const next=line?line+" "+word:word;
-      if(g.measureText(next).width>394&&line){
-        g.fillText(line,rnd()*5,h);line=word;h+=48;
-      }else line=next;
-    }
-    g.fillText(line,rnd()*5,h);
-    g.restore();
-    g.strokeStyle="#912f24";g.lineWidth=7;
-    g.beginPath();
-    for(let i=0;i<7;i++){
-      g.moveTo(302+i*21,552+17*rnd());g.lineTo(291+i*20,642-rnd()*14);
-    }
-    g.moveTo(259,619);g.lineTo(463,581);g.stroke();
-    g.fillStyle="rgba(66,36,23,.09)";g.fillRect(242,0,7,720);g.fillRect(0,352,512,6);
-    sheet.diffuseTexture=RawTexture.CreateRGBATexture(new Uint8Array(g.getImageData(0,0,512,720).data.buffer),
-      512,720,scene,true,false,Texture.TRILINEAR_SAMPLINGMODE);
-  }
+  const sheet=createSignalPage(scene,note);
   b.face([[-size,y-half,0],[size,y-half,0],[size,y+half,0],[-size,y+half,0]],white,[0,0,1],white,
     [[0,1],[1,1],[1,0],[0,0]]);
   for(const s of [-1,1]){
     b.face([[s*.153,y+.391,.002],[s*.303,y+.338,.002],[s*.331,y+.427,.002],[s*.188,y+.477,.002]],
-      0x78e4c4,[0,0,1],0xbdfbe8,[[0,1],[0,1],[0,1],[0,1]]);
+      0xb69267,[0,0,1],0xdccba6,[[0,1],[0,1],[0,1],[0,1]]);
   }
   const mesh=b.mesh(scene,"note-"+note.id,sheet);
   mesh.receiveShadows=false;mesh.applyFog=false;
   return mesh;
 }
 
-/** All interactive positions and dimensions come from the authoritative map.
- * Yard debris is flat or confined to the base of an existing solid. */
+/** Tape follows each surveyed slope. Keep sight lines across the neighbouring courtyards. */
+function perimeter(scene:Scene,map:SignalMap,p:Palette) {
+  const tape=new Parts(), stakes=new Parts();
+  const limit=map.halfSize;
+  for(let side=0;side<4;side++) {
+    const yaw=side*Math.PI/2, c=Math.cos(yaw), s=Math.sin(yaw);
+    const point=(u:number,d=limit)=>({x:u*c+d*s,z:d*c-u*s});
+    for(let i=0;i<32;i++) {
+      const centre=-limit+(i+.5)*limit/16, half=limit/32;
+      if(!signalFits(map,point(centre,limit-.45),.06))continue;
+      const a=signalGround(map,point(centre-half)), b=signalGround(map,point(centre+half));
+      const q=signalToWorld(map,point(centre));
+      const slope=(b-a)/(2*half);
+      stakes.at(q.x,q.z,yaw,(a+b)*.5,slope);
+      tape.at(q.x,q.z,yaw,(a+b)*.5,slope);
+      stakes.box(-half,.57,0,.045,1.36,.045,0x423e38);
+      stakes.box(-half,1.206,0,.054,.074,.054,0xf5c776);
+      for(let j=0;j<12;j++) {
+        const x=-half+2*half*j/12, end=x+2*half/12;
+        const height=(u:number)=>1.08-.14*(1-(u/half)**2);
+        tape.face([[x,height(x),0],[end,height(end),0],[end+.05,height(end)+.09,0],[x+.05,height(x)+.09,0]],
+          j%2?0xa82d1f:0xd9ccb5,[0,0,-1]);
+      }
+    }
+  }
+  stakes.mesh(scene,"closure posts",p.iron);
+  tape.mesh(scene,"closure tape",p.iron);
+}
+
+
+/** Real fixed campus, with only the night activity's temporary objects on top. */
 export function scenery(scene:Scene,map:SignalMap,p:Palette) {
+  buildSignalCampus(scene,map);
+  perimeter(scene,map,p);
   const rnd=random(742+map.id);
-  ground(scene,map);fringe(scene,map,p,rnd);
   const lit=new Parts(),litter=new Parts(),groups=new Map<string,Parts>();
-  const patches=new Parts();
+  const fog=new Parts();
   for(const o of map.obstacles) {
     const key=Math.floor(o.x/23)+","+Math.floor(o.z/23);
     let b=groups.get(key);
     if(!b)groups.set(key,b=new Parts());
-    b.at(o.x,o.z,o.yaw);
-    lit.at(o.x,o.z,o.yaw);
+    const pose=signalPlacement(map,o);
+    b.at(...pose);
+    lit.at(...pose);
     switch(o.kind){
       case "wreck":wreck(b,o,rnd);break;
       case "truck":truck(b,lit,o);break;
-      case "shed":shed(b,lit,o,rnd);break;
       case "container":freight(b,o);break;
       case "crate":case "barrier":stack(b,o);break;
-      case "tree":tree(b,0,0,o.w/2,o.h,rnd,true);break;
     }
-    litter.at(o.x,o.z,o.yaw);
-    for(let i=0;i<15;i++){
+    litter.at(...pose);
+    for(let i=0;i<8;i++){
       const sign=rnd()<.5?1:-1;
       const x=sign*(o.w/2+.24*rnd()),z=(rnd()-.5)*(o.d+.54);
-      weeds(litter,x,z,rnd,o.kind==="tree"?1.5:.86);
+      weeds(litter,x,z,rnd,.58+rnd()*.52);
     }
   }
   for(const [key,b] of groups)b.mesh(scene,"yard:"+key,p.iron);
-  lit.mesh(scene,"work lights",p.lamp);
-  for(let i=0;i<1620;i++){
-    const x=(rnd()-.5)*map.halfSize*2,z=(rnd()-.5)*map.halfSize*2;
-    const d=.019+rnd()*.081;
-    const color=i%11===0?0xc2b293:i%2?0x4b4235:0x2d312d;
-    litter.at(x,z,rnd()*tau).face([[-d,.007,0],[0,.008,-d*.61],[d,.011,.029],[.03,.024,d*.41]],color,up);
+  if(lit.count)lit.mesh(scene,"work lights",p.lamp);
+  for(let i=0;i<34;i++){
+    const q={x:(rnd()*2-1)*map.halfSize,z:(rnd()*2-1)*map.halfSize};
+    if(!signalFits(map,q,.1))continue;
+    const w=4+rnd()*7,h=1.1+rnd()*1.35;
+    fog.at(q.x+map.origin.x,q.z+map.origin.z,tau*rnd(),signalGround(map,q));
+    fog.face([[-w,-h*.5,0],[w,-h*.5,0],[w,h,0],[-w,h,0]],0x586579,[0,0,1],0x384f62,rectUV);
   }
-  if(map.id===2)for(let i=0;i<485;i++){
-    const x=(rnd()-.5)*map.halfSize*2,z=(rnd()-.5)*map.halfSize*2;
-    litter.at(x,z);
-    weeds(litter,0,0,rnd,.68+rnd());
-  }
-  if(map.id!==2){
-    for(let z=-map.halfSize+1;z<map.halfSize;z+=3.8)for(const x of [-2.76,2.76]){
-      const offset=map.spawns[0].x+x;
-      for(let j=0;j<12;j++)if(rnd()>.112)
-        litter.at(offset,z).face([[-.068,.007,.181*j],[.073,.007,.181*j],
-          [.069,.007,.181*j+.171],[-.074,.007,.181*j+.172]],0xb9a26c,up);
-    }
-  }
-  const wet=paint(scene,"wet patches");
-  wet.specularColor.set(.28,.39,.45);
-  wet.specularPower=31;
-  wet.diffuseTexture=bitmap(scene,256,256,(u,v)=>{
-    const r=Math.hypot(u-.5,v-.5);
-    const ripple=noise(u,v,46,124);
-    const edge=.31+.23*noise(u,v,12,15)-r+.072*(ripple-.5);
-    const shade=181+64*ripple;
-    return [shade,shade,shade,Math.max(0,Math.min(1,8*edge))*176];
-  });
-  wet.useAlphaFromDiffuseTexture=true;
-  wet.diffuseTexture.hasAlpha=true;
-  wet.alpha=.74;
-  wet.disableDepthWrite=true;
-  for(let i=0;i<97;i++){
-    const x=(rnd()-.5)*map.halfSize*2,z=(rnd()-.5)*map.halfSize*2;
-    patches.at(x,z,tau*rnd());
-    const r=.251+1.31*rnd();
-    const h=r*(.33+.47*rnd());
-    patches.face([[-r,.004,-h],[r,.004,-h],[r,.004,h],[-r,.004,h]],0x262f36,up,0x263645,rectUV);
-  }
-  const puddles=patches.mesh(scene,"puddles",wet);
-  puddles.receiveShadows=false;
+  if(fog.count)fog.mesh(scene,"low vapour",p.mist);
   const litterMesh=litter.mesh(scene,"scattered debris",p.iron);
   litterMesh.receiveShadows=false;
-  return map.notes.map(note=>paper(scene,note));
+  return map.notes.map(note=>paper(scene,map,note));
 }

@@ -578,7 +578,8 @@ export function App() {
     if (!active) canvas.current?.focus({ preventScroll: true });
   };
   const [race] = useState(() => new RaceSession(
-    message => sendActivity("race", message), active => switchActivity("race", active), notice,
+    message => sendActivity("race", message.type === "join" ? { ...message, tracks: true } : message),
+    active => switchActivity("race", active), notice,
   ));
   const [signalGame] = useState(() => new SignalSession(
     message => sendActivity("signal", message), active => switchActivity("signal", active), notice,
@@ -1770,7 +1771,7 @@ export function App() {
                 <path d="M1 8h3l2-5 3 10 3-12 2 10 2-3h3" stroke="currentColor"
                   strokeWidth="1.7" fill="none" strokeLinejoin="round" />
               </svg>
-              Mrtvá frekvence
+              Strahov po půlnoci
             </button>
           )}
           {rendererCompatibility && <span role="status" title={t("Používá se kompatibilní režim WebGL2.")}>WebGL2</span>}

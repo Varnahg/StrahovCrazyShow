@@ -36,21 +36,28 @@ export class Parts {
   private uvs:number[]=[];
   private x=0;
   private z=0;
+  private y=0;
+  private slopeX=0;
+  private slopeZ=0;
   private c=1;
   private s=0;
   get count(){return this.indices.length/3;}
-  at(x:number,z:number,yaw=0) {
+  at(x:number,z:number,yaw=0,y=0,slopeX=0,slopeZ=0) {
     this.x=x;this.z=z;this.c=Math.cos(yaw);this.s=Math.sin(yaw);
+    this.y=y;this.slopeX=slopeX;this.slopeZ=slopeZ;
     return this;
   }
   face(points:P[],color:number,normal?:P,top=color,uv?:UV[]) {
     const [a,b,c]=points;
     const n=normal??unit(cross(add(b,a,-1),add(c,a,-1)));
-    const [nx,ny,nz]=n,first=this.positions.length/3;
-    const side=Math.abs(nx)>.68, horizontal=Math.abs(ny)>.68;
+    const side=Math.abs(n[0])>.68, horizontal=Math.abs(n[1])>.68;
+    // Inverse transpose of the local terrain shear, before rotating in XZ.
+    const [nx,ny,nz]=this.slopeX||this.slopeZ
+      ? unit([n[0]-n[1]*this.slopeX,n[1],n[2]-n[1]*this.slopeZ]) : n;
+    const first=this.positions.length/3;
     for(let i=0;i<points.length;i++){
       const [x,y,z]=points[i],rgb=i<2?color:top;
-      this.positions.push(this.x+x*this.c+z*this.s,y,this.z+z*this.c-x*this.s);
+      this.positions.push(this.x+x*this.c+z*this.s,this.y+y+x*this.slopeX+z*this.slopeZ,this.z+z*this.c-x*this.s);
       this.normals.push(nx*this.c+nz*this.s,ny,nz*this.c-nx*this.s);
       this.colors.push((rgb>>16)/255,((rgb>>8)&255)/255,(rgb&255)/255,1);
       if(uv)this.uvs.push(...uv[i]);

@@ -51,7 +51,7 @@ async function connect(world: string, name: string, resume?: { id: string; token
   const peer = {
     credentials,
     room, name, signal: (command: SignalCommand) => room.send("signal", command),
-    frame: undefined as SignalFrame | undefined, you: -1, raceHeat: -1,
+    frame: undefined as SignalFrame | undefined, you: -1, raceHeat: -1, track: -1, oldTrackDenied: false,
     lastAuthority: undefined as Authority | undefined, doors: 0, motion: 0, denied: 0, returns: 0,
     expected: "world" as "world" | "race" | "signal", awaitingReturn: false,
   };
@@ -83,9 +83,16 @@ async function connect(world: string, name: string, resume?: { id: string; token
       }
       if (channel === "race") {
         const event = payload as RaceEvent;
+        if (event.type === "error" && peer.expected === "world") {
+          peer.oldTrackDenied = true;
+          return;
+        }
         assert.equal(peer.expected, "race", "race message leaked");
         assert.equal(event.type, "frame");
-        if (event.type === "frame") peer.raceHeat = event.frame.heat;
+        if (event.type === "frame") {
+          peer.raceHeat = event.frame.heat;
+          peer.track = event.frame.trackId ?? -1;
+        }
         return;
       }
       assert(!peer.frame && peer.raceHeat < 0, "main world packet in private activity: " + channel);
@@ -155,8 +162,15 @@ async function check(world: string) {
   const outside = await connect(world, "Jura");
   const racer = await connect(world, "Karel");
   racer.expected = "race";
-  racer.room.send("race", { type: "join" });
+  racer.room.send("race", { type: "join", tracks: true });
   await until(() => racer.raceHeat >= 0, "race lobby");
+  assert.equal(racer.track, 0);
+  for (const trackId of [1,2,3,4]) {
+    racer.room.send("race", { type: "track", heat: racer.raceHeat, trackId });
+    await until(() => racer.track === trackId, "track selection " + trackId);
+  }
+  outside.room.send("race", { type: "join" });
+  await until(() => outside.oldTrackDenied, "client without track support");
   const heat = await joinHunt(one);
   assert.equal(await joinHunt(two), heat);
   assert.equal(await joinHunt(three), heat);

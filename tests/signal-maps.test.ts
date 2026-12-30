@@ -49,7 +49,10 @@ for(const [id,map] of SIGNAL_MAPS.entries()) {
     assert.ok(map.halfSize*2>=85 && map.halfSize*2<=105);
     assert.equal(map.spawns.length,SIGNAL_LIMIT);
     assert.equal(map.notes.length,SIGNAL_PAGES);
-    assert.equal(new Set(map.obstacles.map(o=>o.kind)).size,7);
+    // The permanent sheds and trees now come from the actual campus, separately
+    // from the five types of temporary obstacles.
+    assert.deepEqual(new Set(map.obstacles.map(o=>o.kind)),new Set(["truck","wreck","barrier","crate","container"]));
+    assert.ok(map.solids.some(o=>o.kind==="tree") && map.buildings.length>=3);
     for(const [i,o] of map.obstacles.entries()){
       const {halfX:w,halfZ:d}=signalFootprint(o);
       assert.ok(Math.abs(o.x)+w+1<map.halfSize && Math.abs(o.z)+d+1<map.halfSize);
@@ -92,7 +95,8 @@ for(const [id,map] of SIGNAL_MAPS.entries()) {
 
 function fixture(kind:SignalObstacle["kind"]="shed",h=3,yaw=0):SignalMap {
   const o={kind,x:0,z:0,w:2,d:kind==="tree"?2:6,h,yaw,color:0};
-  return {id:0,name:"fixture",halfSize:14,spawns:[],collector:point(1,9),notes:[],obstacles:[o]};
+  return {id:0,name:"fixture",origin:point(0,0),buildings:[],solids:[],
+    halfSize:14,spawns:[],collector:point(1,9),notes:[],obstacles:[o]};
 }
 
 test("the entire body sweeps against long and rotated walls, slides, and stops at both boundary axes",()=>{

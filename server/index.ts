@@ -191,10 +191,11 @@ class StrahovRoom extends Room {
     const activity = kind === "race"
       ? this.race ??= new RaceManager((who, event) => this.connections.get(who)?.send("race", event), leave)
       : this.signal ??= new SignalManager((who, event) => this.connections.get(who)?.send("signal", event), leave);
-    if (!this.minigames.enter(client, activity, player, actor.capture())) {
+    const supportsTracks = kind === "race" && "tracks" in payload && payload.tracks === true;
+    if (!this.minigames.enter(client, activity, player, actor.capture(), supportsTracks)) {
       client.send(kind, { type: "error", reason: kind === "race"
-        ? "Závod už běží nebo je obsazený. Zkus další rozjížďku."
-        : "Mrtvá frekvence už probíhá nebo je plno. Zkus to po skončení kola." });
+        ? this.race?.trackJoinError(supportsTracks) ?? "Závod už běží nebo je obsazený. Zkus další rozjížďku."
+        : "Strahov po půlnoci už probíhá nebo je plno. Zkus to po skončení kola." });
       return;
     }
     this.captureCheckpoint(id);
