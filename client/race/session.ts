@@ -2,6 +2,7 @@ import type { RaceWorld } from "./world-visit";
 import type { GameAudio } from "../audio/game-audio";
 import type { RaceCommand, RaceEvent, RaceFrame } from "../../shared/race/contract";
 import { atRaceEntry } from "../../shared/race/entry";
+import { isTrackId } from "../../shared/race/route-catalog";
 import type { Vec3 } from "../../shared/types";
 import { VEHICLES } from "../../shared/vehicle-models";
 import { RaceControls } from "./controls";
@@ -21,6 +22,11 @@ type View = {
 type OnTrack = Exclude<RaceCommand, { type: "join" | "drive" }>;
 type Action<T> = T extends OnTrack ? Omit<T, "heat"> : never;
 const stationary = new Map<string, { x: number; z: number }>();
+
+/** Older servers omit trackId. Explicit zero means the original track is selected on a capable server. */
+export function canSelectTrack({ frame, you }: View) {
+  return frame.phase === "lobby" && frame.host === you && frame.trackId !== undefined;
+}
 
 /** One authenticated socket, one engine loop, a renderer owned by one visit. */
 export class RaceSession {
@@ -74,6 +80,7 @@ export class RaceSession {
     } else {
       const { frame, you } = event;
       if (v && (v.frame.heat !== frame.heat || frame.tick < v.frame.tick || v.you !== you)) return;
+      if (frame.trackId !== undefined && !isTrackId(frame.trackId)) return;
       if (!frame.drivers.some(d => d.slot === you)) return;
       this.update(v ? { ...v, frame, confirmExit: v.confirmExit && frame.phase !== "results" } : {
         frame, you, cockpit: false, loaded: false, leaving: false, confirmExit: false,
@@ -84,6 +91,8 @@ export class RaceSession {
   action(command: Action<OnTrack>) {
     const v = this.view;
     if (!v || v.leaving) return;
+    if (command.type === "track" && (!canSelectTrack(v) ||
+        !isTrackId(command.trackId) || command.trackId === v.frame.trackId)) return;
     if (command.type === "leave") {
       this.controls.clear();
       this.update({ ...v, leaving: true, confirmExit: false });

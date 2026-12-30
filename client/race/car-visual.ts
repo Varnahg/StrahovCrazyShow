@@ -199,7 +199,7 @@ export class RaceCar {
   steering=0;
   speed=0;
 
-  constructor(private readonly templates:CarTemplates,readonly slot:number) {
+  constructor(private readonly templates:CarTemplates,readonly slot:number,private readonly trackLength=TRACK_LENGTH) {
     this.root=new TransformNode("race:driver-"+slot,templates.scene);
     this.root.rotationQuaternion=Quaternion.Identity();
     this.body=templates.chassis(slot);
@@ -236,8 +236,8 @@ export class RaceCar {
     this.age+=dt;
     const f=this.age<this.duration?this.age/this.duration:1;
     let ds=driver.progress-this.fromProgress;
-    if(ds>TRACK_LENGTH/2)ds-=TRACK_LENGTH;
-    if(ds<-TRACK_LENGTH/2)ds+=TRACK_LENGTH;
+    if(ds>this.trackLength/2)ds-=this.trackLength;
+    if(ds<-this.trackLength/2)ds+=this.trackLength;
     this.progress=f===1?driver.progress:this.fromProgress+ds*f;
     this.steering=this.fromSteer+(driver.steer-this.fromSteer)*f;
     const yaw=f===1?driver.yaw:this.fromYaw+delta(this.fromYaw,driver.yaw)*f;

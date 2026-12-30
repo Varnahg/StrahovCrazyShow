@@ -80,7 +80,7 @@ const compiled = ts.transpileModule(
   },
 ).outputText;
 const make = new Script(
-  `(function(env) { const exports={}; const {mode,canvas,sessionDiagnostics,modeRef,loadModule,profileRef,renderPreferencesRef,setGraphicsState,idleGraphicsState,game,seasonPreviewRef,weatherPreviewRef,idRef,setStats,userBenchmark,setBenchmark,benchmarkBuildIdentity,saveLocalBenchmark,setWorldSelection,notice,weatherRef,quality,targetFps,syncNetworkStage,drainAuthorities,setReady,setError,t,getRendererInfo,testImportMeta,inputBuffer,requestWebGlFallback,window,setRendererGeneration,setRendererCompatibility,room,connectionAttempt,disconnectRoom,doorConnectionRef,playersRef,carState,activity,networkProbeRef,connectedRef,reward,setStartupStage,observeStartupProgress,paintStartupStage}=env; ${compiled}; return runEffect(); })`,
+  `(function(env) { const exports={}; const {mode,canvas,signalGame,sessionDiagnostics,modeRef,loadModule,profileRef,renderPreferencesRef,setGraphicsState,idleGraphicsState,game,seasonPreviewRef,weatherPreviewRef,idRef,setStats,userBenchmark,setBenchmark,benchmarkBuildIdentity,saveLocalBenchmark,setWorldSelection,notice,weatherRef,quality,targetFps,syncNetworkStage,drainAuthorities,setReady,setError,t,getRendererInfo,testImportMeta,inputBuffer,requestWebGlFallback,window,setRendererGeneration,setRendererCompatibility,room,connectionAttempt,disconnectRoom,doorConnectionRef,playersRef,carState,activity,networkProbeRef,connectedRef,reward,setStartupStage,observeStartupProgress,paintStartupStage}=env; ${compiled}; return runEffect(); })`,
 ).runInThisContext();
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -115,7 +115,9 @@ function fixture(options: { constructionError?: boolean; startError?: boolean; s
   const location = { hostname: "example.com", search: options.search ?? "" }, fallbackSession = new RenderFallbackSession();
   let selected = fallbackSession.select(location), generation = 0, compatibility = false;
   const room = { current: { id: "same-room" } };
+  const signalGame = { isActive: () => false, close() {} };
   class Game {
+    signal?: typeof signalGame;
     weatherPreview: WeatherScenarioId | null = null;
     onRendererFailure?: (message: string) => void;
     onGraphicsState?: (state: GraphicsApplicationState) => void;
@@ -156,6 +158,7 @@ function fixture(options: { constructionError?: boolean; startError?: boolean; s
   const noop = () => {};
   const state = { current: null as Game | null };
   const environment = {
+    signalGame,
     setStartupStage: (stage: string) => stages.push(stage),
     observeStartupProgress: (_canvas: unknown, publish: (stage: string) => void) => {
       assert.equal(_canvas, canvas.current);
@@ -222,6 +225,7 @@ function fixture(options: { constructionError?: boolean; startError?: boolean; s
     inputResets,
     stages, observers,
     state,
+    signalGame,
     requestedCanvases, disconnects, room, constructedPreferences, graphicsStates,
     generation: () => generation,
     compatibility: () => compatibility,
@@ -314,6 +318,7 @@ test("automatic UI fallback remounts the canvas once and preserves the multiplay
   const cleanupRetry = f.restart(); await tick(); f.resolveEngine(f.engine); await tick();
   assert.notEqual(f.requestedCanvases[1], originalCanvas);
   assert.equal(f.state.current?.network, true); assert.equal(f.stats().ready, true);
+  assert.equal(f.state.current?.signal, f.signalGame);
   assert.equal(f.room.current, originalRoom); assert.deepEqual(f.disconnects, []);
   assert.equal(f.canvas.current.dataset.rendererBackend, "webgl2");
   assert.equal(f.canvas.current.dataset.rendererFallback, "initialization-failed");

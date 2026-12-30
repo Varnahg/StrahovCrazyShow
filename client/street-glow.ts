@@ -3,8 +3,10 @@ import { VertexData } from "@babylonjs/core/Meshes/mesh.vertexData";
 import { Texture } from "@babylonjs/core/Materials/Textures/texture";
 import { RawTexture } from "@babylonjs/core/Materials/Textures/rawTexture";
 import type { Scene } from "@babylonjs/core/scene";
-import { drapeTriangles, groundHeight, type GroundPoint } from "../shared/terrain";
-import { LAMP_PLACEMENTS, nearestStreet, STREET_SURFACE_Y } from "../shared/streets";
+import { createTerrainTiles, drapeTriangles, groundHeight, terrainMeshData, type GroundPoint } from "../shared/terrain";
+import { compileTerrainCutouts, subtractTerrainTriangle, type TerrainCutoutVertex } from "../shared/terrain-cutouts";
+import { LAMP_PLACEMENTS, nearestStreet, STREET_FEATURES, STREET_SURFACE_Y } from "../shared/streets";
+import map from "../shared/data/map.json";
 import { compactStreetQuad } from "./compact-street-details";
 
 // Veřejné osvětlení MHMP, Magistrát hl. m. Prahy / THMP, 2026-06-30.
@@ -191,6 +193,136 @@ export function streetGlowTexture(scene: Scene) {
   return texture;
 }
 
+// Indirect light is an estimate on the walking surface, not another set of
+// fixtures. One value per ground vertex avoids stacking at path crossings.
+type GlowSource = ReturnType<typeof source>;
+type WalkSegment = { x: number; z: number; dx: number; dz: number; length2: number; halfWidth: number };
+const clamp = (x: number) => Math.min(1, Math.max(0, x));
+const bucket = (x: number, z: number) => Math.floor(x / 16) + 65536 * Math.floor(z / 16);
+
+function walkingSegments() {
+  const cells = new Map<number, WalkSegment[]>();
+  for (const way of STREET_FEATURES) {
+    if (way.isArea || way.kind === "road") continue;
+    for (let i = 1; i < way.points.length; i++) {
+      const [x, z] = way.points[i - 1], [endX, endZ] = way.points[i];
+      const dx = endX - x, dz = endZ - z, length2 = dx * dx + dz * dz;
+      if (!length2) continue;
+      const segment = { x, z, dx, dz, length2, halfWidth: way.width / 2 };
+      const margin = 8 + segment.halfWidth;
+      for (let a = Math.floor((Math.min(x, endX) - margin) / 16); a <= Math.floor((Math.max(x, endX) + margin) / 16); a++)
+        for (let b = Math.floor((Math.min(z, endZ) - margin) / 16); b <= Math.floor((Math.max(z, endZ) + margin) / 16); b++) {
+          const key = bucket(16 * a, 16 * b);
+          let list = cells.get(key);
+          if (!list) cells.set(key, list = []);
+          list.push(segment);
+        }
+    }
+  }
+  return cells;
+}
+
+function footprint(building: typeof map.buildings[number]) {
+  const points = building.points as GroundPoint[];
+  const xs = points.map(p => p[0]), zs = points.map(p => p[1]);
+  return { points, minX: Math.min(...xs), maxX: Math.max(...xs), minZ: Math.min(...zs), maxZ: Math.max(...zs) };
+}
+
+// Reject rays crossing a mapped wall. This is a conservative plan view:
+// door states, moving cars and the player's camera do not alter the bake.
+function blocked(x: number, z: number, lamp: GlowSource, buildings: ReturnType<typeof footprint>[]) {
+  const dx = lamp.lampX - x, dz = lamp.lampZ - z;
+  for (const b of buildings) {
+    if (Math.max(x, lamp.lampX) < b.minX || Math.min(x, lamp.lampX) > b.maxX ||
+        Math.max(z, lamp.lampZ) < b.minZ || Math.min(z, lamp.lampZ) > b.maxZ) continue;
+    for (let i = 0, j = b.points.length - 1; i < b.points.length; j = i++) {
+      const [ax, az] = b.points[j], [bx, bz] = b.points[i];
+      const ex = bx - ax, ez = bz - az, det = dx * ez - dz * ex;
+      if (!det) continue;
+      const t = ((ax - x) * ez - (az - z) * ex) / det;
+      const u = ((ax - x) * dz - (az - z) * dx) / det;
+      if (t > 0 && t < 1 && u >= 0 && u <= 1) return true;
+    }
+  }
+  return false;
+}
+
+function addWalkLight(sources: GlowSource[], inside: ContainsBuilding, positions: number[], normals: number[],
+  uvs: number[], indices: number[]) {
+  const dorms = map.buildings.filter(b => /^Koleje Strahov blok \d+$/.test(b.name ?? "")).map(footprint);
+  if (!dorms.length || !sources.length) return;
+  const minX = Math.min(...dorms.map(b => b.minX)) - 36, maxX = Math.max(...dorms.map(b => b.maxX)) + 36;
+  const minZ = Math.min(...dorms.map(b => b.minZ)) - 36, maxZ = Math.max(...dorms.map(b => b.maxZ)) + 36;
+  const lamps = sources.filter(s => s.lampX >= minX - 32 && s.lampX <= maxX + 32 &&
+    s.lampZ >= minZ - 32 && s.lampZ <= maxZ + 32);
+  const buildings = map.buildings.map(footprint).filter(b => b.maxX >= minX - 32 && b.minX <= maxX + 32 &&
+    b.maxZ >= minZ - 32 && b.minZ <= maxZ + 32);
+  const cutouts = compileTerrainCutouts(buildings.map(b => ({ loops: [b.points] })));
+  const paths = walkingSegments();
+  function spill(x: number, z: number) {
+    if (inside(x, z)) return 0;
+    let first = Infinity, second = Infinity;
+    for (const b of dorms) {
+      const dx = Math.max(0, b.minX - x, x - b.maxX), dz = Math.max(0, b.minZ - z, z - b.maxZ);
+      const distance2 = dx * dx + dz * dz;
+      if (distance2 < first) { second = first; first = distance2; }
+      else if (distance2 < second) second = distance2;
+    }
+    if (first >= 32 * 32) return 0;
+    // Include open passages between facing blocks even without a footway
+    // centreline. Let the light fade into the verge instead of hard strips.
+    let weight = 0.8 * clamp((26 - Math.sqrt(second)) / 9);
+    for (const path of paths.get(bucket(x, z)) ?? []) {
+      const a = x - path.x, b = z - path.z, t = clamp((a * path.dx + b * path.dz) / path.length2);
+      const distance = Math.sqrt((a - t * path.dx) ** 2 + (b - t * path.dz) ** 2);
+      weight = Math.max(weight, clamp((8 + path.halfWidth - distance) / 5));
+    }
+    if (weight <= 0) return 0;
+    let nearest = 32 * 32;
+    for (const lamp of lamps) {
+      const d2 = (x - lamp.lampX) ** 2 + (z - lamp.lampZ) ** 2;
+      if (d2 < nearest && !blocked(x, z, lamp, buildings)) nearest = d2;
+    }
+    // Preserve the bright core of the original direct pool.
+    return weight * clamp((32 - Math.sqrt(first)) / 10) *
+      (1 - nearest / (32 * 32)) * (0.45 + 0.55 * clamp(nearest / 49));
+  }
+
+  const ground = terrainMeshData(createTerrainTiles([{
+    x: (minX + maxX) / 2, z: (minZ + maxZ) / 2, w: maxX - minX, d: maxZ - minZ,
+  }], { minX, maxX, minZ, maxZ }));
+  const rows = new Map<number, Map<number, { light: number; index: number }>>();
+  function sample(x: number, z: number) {
+    let row = rows.get(z);
+    if (!row) rows.set(z, row = new Map());
+    let value = row.get(x);
+    if (!value) row.set(x, value = { light: spill(x, z), index: -1 });
+    return value;
+  }
+  const point = (index: number): TerrainCutoutVertex =>
+    [ground.positions[index * 3], ground.positions[index * 3 + 1], ground.positions[index * 3 + 2]];
+  for (let i = 0; i < ground.indices.length; i += 3) {
+    const tri = [point(ground.indices[i]), point(ground.indices[i + 1]), point(ground.indices[i + 2])];
+    if (!tri.some(([x, , z]) => sample(x, z).light > 0)) continue;
+    // The terrain has already subtracted CAD. Also subtract complete OSM
+    // footprints, not just triangle centres, to avoid lighting through walls.
+    for (const piece of subtractTerrainTriangle(tri, cutouts)) {
+      if (!piece.some(([x, , z]) => sample(x, z).light > 0)) continue;
+      for (const [x, y, z] of piece) {
+        const value = sample(x, z);
+        if (value.index < 0) {
+          value.index = positions.length / 3;
+          positions.push(x, y + streetOffset, z);
+          normals.push(0, 1, 0);
+          // Sample the original warm ramp, one texel clear of the halo.
+          uvs.push(127 / 256 - 0.105 * value.light, 0.5);
+        }
+        indices.push(value.index);
+      }
+    }
+  }
+}
+
 /** One world-space batch, partitioned by the caller like the old pools.
  * All geometry and light profiles are immutable across frames. */
 export function streetGlowMesh(scene: Scene, insideBuilding: ContainsBuilding) {
@@ -245,12 +377,15 @@ export function streetGlowMesh(scene: Scene, insideBuilding: ContainsBuilding) {
       indices.push(start, start+1, start+2, start+2, start+1, start+3);
     }
   }
+  const directVertices = positions.length / 3;
+  addWalkLight(sources, insideBuilding, positions, normals, uvs, indices);
   const mesh = new Mesh("mapped-lamp-pools", scene);
   const data = new VertexData();
   Object.assign(data, { positions, normals, uvs, indices });
   data.applyToMesh(mesh);
   mesh.metadata = {
     lightSourceCount: sources.length,
+    directVertices,
     municipalGlow: true,
     source: "Magistrát hl. m. Prahy / THMP 2026-06-30, © OpenStreetMap contributors, datový podklad © IPR Praha",
     lightingProvenance: "simulated-distribution-not-measured-photometry",

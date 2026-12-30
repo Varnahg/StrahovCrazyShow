@@ -2,11 +2,13 @@ import { RACE_HZ, type RaceControl, type TrackPoint } from "./contract";
 import {
   createCar, creditDrift, cutBoost, HALF_BODY, HALF_LENGTH, resolveCars, stepCar, stopCar, type Car,
 } from "./dynamics";
-import { GATES, HALF_WIDTH, TRACK_LENGTH, sampleTrack } from "./track";
+import { raceTrack, type RaceTrack } from "./route-catalog";
+import { HALF_WIDTH } from "./track";
 
 const RAIL_CLEARANCE = HALF_WIDTH - Math.hypot(HALF_LENGTH, HALF_BODY) - 0.1;
 
 export type Run = {
+  course: RaceTrack;
   car: Car;
   previousX: number;
   previousZ: number;
@@ -20,22 +22,24 @@ export type Run = {
   wrongWay: boolean;
 };
 
-function place(s: number, right: number) {
-  const p = sampleTrack(s);
+function place(course: RaceTrack, s: number, right: number) {
+  const p = course.sampleTrack(s);
   return createCar(p.x - right * Math.cos(p.yaw), p.z + right * Math.sin(p.yaw), p.yaw);
 }
 
-export function createRun(slot: number): Run {
+export function createRun(slot: number, trackId?: number): Run {
+  const course = raceTrack(trackId);
   const distance = -5 - 8 * Math.floor(slot / 2);
-  const car = place(distance, slot % 2 ? 2.25 : -2.25);
+  const car = place(course, distance, slot % 2 ? 2.25 : -2.25);
   return {
-    car, distance, previousX: car.x, previousZ: car.z, previousDistance: distance,
+    course, car, distance, previousX: car.x, previousZ: car.z, previousDistance: distance,
     furthest: 0, passed: 0, lapStartMs: 0, bestMs: null, finishMs: null, wrongWay: false,
   };
 }
 
 function targetDistance(run: Run) {
-  return Math.floor(run.passed / GATES.length) * TRACK_LENGTH + GATES[run.passed % GATES.length].s;
+  const { gates, length } = run.course;
+  return Math.floor(run.passed / gates.length) * length + gates[run.passed % gates.length].s;
 }
 
 export function raceDistance(run: Run) {
@@ -43,14 +47,15 @@ export function raceDistance(run: Run) {
 }
 
 export function lapState(run: Run, laps: number) {
-  const lap = Math.min(laps, Math.max(1, Math.ceil(run.passed / GATES.length)));
+  const { gates, length } = run.course;
+  const lap = Math.min(laps, Math.max(1, Math.ceil(run.passed / gates.length)));
   // The renderer samples elevation at the physical position, including the
   // grid and reverse seam crossings. Only raceDistance determines rank.
-  const s = run.distance % TRACK_LENGTH;
+  const s = run.distance % length;
   return {
     lap,
-    nextGate: run.finishMs === null ? run.passed % GATES.length : 0,
-    progress: run.finishMs !== null ? TRACK_LENGTH : s < 0 ? s + TRACK_LENGTH : s,
+    nextGate: run.finishMs === null ? run.passed % gates.length : 0,
+    progress: run.finishMs !== null ? length : s < 0 ? s + length : s,
   };
 }
 
@@ -64,10 +69,10 @@ function across(p: TrackPoint, x: number, z: number) {
 
 // Stay on the same local arc even if another stretch is close by. The
 // previous 60 Hz position seeds the solve; sampleTrack wraps at the seam.
-function project(x: number, z: number, start: number) {
+function project(course: RaceTrack, x: number, z: number, start: number) {
   let s = start;
   for (let i = 0; i < 6; i++) {
-    const delta = along(sampleTrack(s), x, z);
+    const delta = along(course.sampleTrack(s), x, z);
     if (Math.abs(delta) < 0.0001) break;
     s += Math.max(-3, Math.min(3, delta));
   }
@@ -76,9 +81,9 @@ function project(x: number, z: number, start: number) {
 
 // Measure all corners in their own road cross-sections on tight bends.
 function guardRails(run: Run) {
-  const car = run.car;
-  let s = project(car.x, car.z, run.distance);
-  const p = sampleTrack(s);
+  const { car, course } = run;
+  let s = project(course, car.x, car.z, run.distance);
+  const p = course.sampleTrack(s);
   if (Math.abs(across(p, car.x, car.z)) < RAIL_CLEARANCE) return s;
   const fx = Math.sin(car.yaw), fz = Math.cos(car.yaw);
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -87,7 +92,7 @@ function guardRails(run: Run) {
       const length = i < 2 ? HALF_LENGTH : -HALF_LENGTH;
       const side = i % 2 ? HALF_BODY : -HALF_BODY;
       const x = car.x + length * fx - side * fz, z = car.z + length * fz + side * fx;
-      const road = sampleTrack(project(x, z, s));
+      const road = course.sampleTrack(project(course, x, z, s));
       const offset = across(road, x, z);
       const depth = Math.abs(offset) - HALF_WIDTH;
       if (depth <= penetration) continue;
@@ -106,13 +111,14 @@ function guardRails(run: Run) {
     }
     car.contact = true;
     cutBoost(car);
-    s = project(car.x, car.z, s);
+    s = project(course, car.x, car.z, s);
   }
   return s;
 }
 
 function checkGate(run: Run, tick: number, laps: number) {
-  const gate = GATES[run.passed % GATES.length];
+  const { gates, length } = run.course;
+  const gate = gates[run.passed % gates.length];
   if (Math.abs(run.distance - targetDistance(run)) > 4) return;
   const before = along(gate, run.previousX, run.previousZ);
   const after = along(gate, run.car.x, run.car.z);
@@ -122,14 +128,14 @@ function checkGate(run: Run, tick: number, laps: number) {
   const z = run.previousZ + fraction * (run.car.z - run.previousZ);
   if (Math.abs(across(gate, x, z)) > HALF_WIDTH) return;
   const passed = run.passed++;
-  if (!passed || passed % GATES.length) return;
+  if (!passed || passed % gates.length) return;
   const ms = (tick - 1 + fraction) * 1000 / RACE_HZ;
   const lapTime = Math.round(ms - run.lapStartMs);
   run.bestMs = Math.min(run.bestMs ?? Infinity, lapTime);
   run.lapStartMs = ms;
-  if (passed === laps * GATES.length) {
+  if (passed === laps * gates.length) {
     run.finishMs = Math.round(ms);
-    run.distance = laps * TRACK_LENGTH;
+    run.distance = laps * length;
     stopCar(run.car);
   }
 }
@@ -175,7 +181,7 @@ export function settleRace(runs: readonly Run[], tick: number, laps: number) {
       continue;
     }
     checkGate(run, tick, laps);
-    const p = sampleTrack(distance);
+    const p = run.course.sampleTrack(distance);
     const velocity = car.vx * Math.sin(p.yaw) + car.vz * Math.cos(p.yaw);
     run.wrongWay = velocity < -1;
     const progress = raceDistance(run);
@@ -190,7 +196,7 @@ export function recoverRun(run: Run, runs: readonly Run[]) {
   if (run.finishMs !== null) return false;
   const start = raceDistance(run) - 1;
   for (let s = start; s >= start - 84; s -= 6) {
-    const car = place(s, 0);
+    const car = place(run.course, s, 0);
     if (runs.some(other => other !== run && other.finishMs === null &&
         Math.hypot(other.car.x - car.x, other.car.z - car.z) < 5.5)) continue;
     car.charge = run.car.charge;

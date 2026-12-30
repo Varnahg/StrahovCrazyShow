@@ -309,7 +309,9 @@ test("actual Game disposal detaches controllers before scene teardown and is ide
     Object.assign(game, {
       ...doorLifecycleFixture(),
       carFleet: { clear: () => fleetClears++ },
+      raceTelemetry: { close: () => order.push("telemetry") },
       race: { close: () => order.push("race") },
+      signal: { close: () => order.push("signal") },
       disposed: false,
       startupAbort: new AbortController(),
       frameLifecycleProfile: undefined,
@@ -344,8 +346,10 @@ test("actual Game disposal detaches controllers before scene teardown and is ide
   dispose.call(context);
   dispose.call(context);
   assert.equal(context.startupAbort.signal.aborted, true);
-  assert.deepEqual(order, ["race", "health", "stop", "syntax-cache", "stable", "budget", "scene"]);
+  assert.deepEqual(order, ["telemetry", "race", "signal", "health", "stop", "syntax-cache", "stable", "budget", "scene"]);
+  assert.equal(context.raceTelemetry, undefined);
   assert.equal(context.race, undefined);
+  assert.equal(context.signal, undefined);
   assert.equal(panelRemovals, 1);
   assert.equal(fleetClears, 1);
   assert.equal(context.skyDiagnosticPanel, undefined);

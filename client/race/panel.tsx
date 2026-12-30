@@ -1,8 +1,9 @@
 import { useEffect, useId, useRef, useSyncExternalStore, type ReactNode } from "react";
 import { RACE_COLORS, RACE_LIMIT, RACE_MAX_LAPS, type RaceDriver, type RaceFrame, type RaceStyle } from "../../shared/race/contract";
 import { RACE_ENTRY } from "../../shared/race/entry";
-import { TRACK, TRACK_LENGTH, GATES } from "../../shared/race/track";
-import type { RaceSession } from "./session";
+import { RACE_TRACKS, raceTrack, type RaceTrack } from "../../shared/race/route-catalog";
+import { HALF_WIDTH } from "../../shared/race/track";
+import { canSelectTrack, type RaceSession } from "./session";
 
 const styles: RaceStyle[] = ["sport", "stripe", "club"];
 const colors = [
@@ -16,21 +17,29 @@ export function raceTime(ms: number | null) {
   return Math.floor(n / 60000) + ":" + String(Math.floor(n / 1000) % 60).padStart(2, "0") + "." + String(n % 1000).padStart(3, "0");
 }
 
-const route = TRACK.filter((_, i) => i % 4 === 0);
-const xs = route.map(p => p.x), zs = route.map(p => p.z);
-const left = Math.min(...xs) - 32, top = Math.min(...zs) - 32;
-const bounds = [left, top, Math.max(...xs) - left + 32, Math.max(...zs) - top + 32].join(" ");
-const outline = "M" + route.map(p => p.x.toFixed(1) + "," + p.z.toFixed(1)).join(" ") + "Z";
-function CircuitMap({ frame, you }: { frame: RaceFrame; you: number }) {
-  const me = frame.drivers.find(d => d.slot === you)!;
-  const gate = GATES[me.nextGate];
+// The courtyard is a fraction of the full circuit. Keep symbols the same
+// size on screen while drawing markers in the same XZ space as the track.
+const plans = RACE_TRACKS.map(({ track }) => {
+  const xs = track.map(p => p.x), zs = track.map(p => p.z);
+  const left = Math.min(...xs), top = Math.min(...zs);
+  const width = Math.max(...xs) - left, height = Math.max(...zs) - top;
+  const scale = Math.max(width, height) / 800;
+  const pad = HALF_WIDTH + 32 * scale;
+  const bounds = [left - pad, top - pad, width + 2 * pad, height + 2 * pad].join(" ");
+  const outline = "M" + track.map(p => p.x.toFixed(1) + "," + p.z.toFixed(1)).join(" ") + "Z";
+  return { bounds, outline, scale };
+});
+
+function CircuitMap({ course, frame, me }: { course: RaceTrack; frame: RaceFrame; me: RaceDriver }) {
+  const { bounds, outline, scale } = plans[course.id];
+  const gate = course.gates[me.nextGate];
   return <svg className="rc-plan" viewBox={bounds} aria-hidden="true">
-    <path d={outline} fill="none" stroke="var(--jantar-recess)" strokeWidth="26" />
-    <path d={outline} fill="none" stroke="var(--jantar-ink)" strokeWidth="11" />
-    <circle cx={gate.x} cy={gate.z} r="23" stroke="var(--jantar-accent)" strokeWidth="6" fill="none" />
-    {frame.drivers.map(d => d !== me && <circle key={d.slot} cx={d.x} cy={d.z} r="13"
-      stroke="var(--jantar-recess)" strokeWidth="5" fill={RACE_COLORS[d.color]} />)}
-    <path d="M0 26L-18 -16 0 -9 18 -16Z" transform={`translate(${me.x} ${me.z}) rotate(${-me.yaw * 180 / Math.PI})`}
+    <path d={outline} fill="none" stroke="var(--jantar-recess)" strokeWidth={26 * scale} />
+    <path d={outline} fill="none" stroke="var(--jantar-ink)" strokeWidth={11 * scale} />
+    {gate && <circle cx={gate.x} cy={gate.z} r={23 * scale} stroke="var(--jantar-accent)" strokeWidth={6 * scale} fill="none" />}
+    {frame.drivers.map(d => d !== me && <circle key={d.slot} cx={d.x} cy={d.z} r={13 * scale}
+      stroke="var(--jantar-recess)" strokeWidth={5 * scale} fill={RACE_COLORS[d.color]} />)}
+    <path d="M0 26L-18 -16 0 -9 18 -16Z" transform={`translate(${me.x} ${me.z}) rotate(${-me.yaw * 180 / Math.PI}) scale(${scale})`}
       fill="var(--jantar-accent)" stroke="var(--jantar-recess)" strokeWidth="5" />
   </svg>;
 }
@@ -153,9 +162,10 @@ export function confirmRace(session: RaceSession, shown?: RaceFrame) {
   const view = session.snapshot();
   if (!view?.loaded || view.leaving || view.frame.phase !== "lobby") return;
   const { heat, host, lapRevision } = view.frame;
-  // Never reinterpret a click on an old Ready button as Start or consent to new laps.
+  // Never reinterpret a click on an old Ready button as Start or consent to a new course.
   if (lapRevision === undefined || (shown &&
-      (shown.heat !== heat || shown.host !== host || shown.lapRevision !== lapRevision))) return;
+      (shown.heat !== heat || shown.host !== host || shown.lapRevision !== lapRevision ||
+       (shown.trackId ?? 0) !== (view.frame.trackId ?? 0)))) return;
   const me = view.frame.drivers.find(d => d.slot === view.you);
   if (!me) return;
   if (shown && (shown.drivers.find(d => d.slot === view.you)?.ready !== me.ready ||
@@ -169,9 +179,31 @@ export function confirmRace(session: RaceSession, shown?: RaceFrame) {
   session.action({ type: "start", lapRevision });
 }
 
+function TrackPicker({ course, session, editable, t }: {
+  course: RaceTrack; session: RaceSession; editable: boolean; t: Translate;
+}) {
+  const { bounds, outline, scale } = plans[course.id];
+  const start = course.track[0];
+  return <div className="rc-track">
+    <svg viewBox={bounds} aria-hidden="true">
+      <path d={outline} fill="none" stroke="currentColor" strokeLinejoin="round" strokeWidth={21 * scale} />
+      <circle cx={start.x} cy={start.z} r={31 * scale} fill="var(--jantar-ink)"
+        stroke="var(--jantar-recess)" strokeWidth={10 * scale} />
+    </svg>
+    <div>
+      <small>{t("Trať", "Track")} · {Math.round(course.length)} {t("m na kolo", "m per lap")}</small>
+      {editable ? <select aria-label={t("Trať", "Track")} value={course.id}
+        onChange={e => session.action({ type: "track", trackId: Number(e.currentTarget.value) })}>
+        {RACE_TRACKS.map(route => <option key={route.id} value={route.id}>{t(route.name, route.nameEn)}</option>)}
+      </select> : <strong>{t(course.name, course.nameEn)}</strong>}
+    </div>
+  </div>;
+}
+
 function Grid({ session, view, me, t, english }: PanelProps & { english: boolean }) {
   const { frame, you, loaded } = view;
   const { drivers, laps } = frame;
+  const course = raceTrack(frame.trackId);
   const host = frame.host === you;
   const solo = drivers.length === 1;
   const ready = othersReady(view);
@@ -205,9 +237,10 @@ function Grid({ session, view, me, t, english }: PanelProps & { english: boolean
           <i style={{ backgroundColor: color }}/>
         </button>)}
       </div>
+      <TrackPicker course={course} session={session} editable={canSelectTrack(view)} t={t}/>
       <div className="rc-laps">
         <div><strong>{t("Počet kol", "Laps")}</strong>
-          <small>{(TRACK_LENGTH * laps / 1000).toFixed(2).replace(".", t(",", "."))} km</small></div>
+          <small>{(course.length * laps / 1000).toFixed(2).replace(".", t(",", "."))} km</small></div>
         {host && <button type="button" disabled={laps <= 1} aria-label={t("Méně kol", "Fewer laps")}
           onClick={() => session.action({ type: "laps", laps: laps - 1 })}>−</button>}
         <b>{laps}</b>
@@ -238,7 +271,7 @@ function Grid({ session, view, me, t, english }: PanelProps & { english: boolean
       {view.error && <p role="alert">{view.error}</p>}
       <p role="status">{hint}</p>
       {/* Retire a held button if its meaning changes before pointer/key up. */}
-      <button key={[frame.heat, frame.host, frame.lapRevision, me.ready, solo, ready].join("-")}
+      <button key={[frame.heat, frame.host, course.id, frame.lapRevision, me.ready, solo, ready].join("-")}
         type="button" className={host || !me.ready ? "rc-primary" : ""}
         disabled={!loaded || frame.lapRevision === undefined || (host && !ready)}
         onClick={() => confirmRace(session, frame)}>{action}</button>
@@ -249,6 +282,7 @@ function Grid({ session, view, me, t, english }: PanelProps & { english: boolean
 function Dashboard({ session, view, me, t }: PanelProps) {
   const { frame, you } = view;
   const { drivers, laps, phase } = frame;
+  const course = raceTrack(frame.trackId);
   const charge = Math.min(1, Math.max(0, me.charge / 3));
   const hold = (code: string, label: string, description = label) => <button type="button" aria-label={description}
     onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); session.controls.hold(code, true); }}
@@ -269,9 +303,9 @@ function Dashboard({ session, view, me, t }: PanelProps) {
       me.finishMs !== null ? <div className="rc-callout">{t("V cíli", "Finished")} · {me.rank}.</div> :
       me.wrongWay ? <div className="rc-callout">{t("Opačný směr", "Wrong way")}</div> :
       frame.elapsedMs < 900 ? <div className="rc-callout">{t("Jeď!", "Go!")}</div> : null}
-    <div className="rc-map rc-glass"><CircuitMap frame={frame} you={you}/>
+    <div className="rc-map rc-glass"><CircuitMap course={course} frame={frame} me={me}/>
       <span>{me.nextGate === 0 ? t("Start / cíl", "Start / finish")
-        : t("Brána", "Gate") + " " + me.nextGate + " / " + (GATES.length - 1)}</span></div>
+        : t("Brána", "Gate") + " " + me.nextGate + " / " + (course.gates.length - 1)}</span></div>
     <div className="rc-dash rc-glass">
       <div className="drive-speed">
         <strong>{Math.round(Math.abs(me.speed) * 3.6)}</strong><span>km/h</span>

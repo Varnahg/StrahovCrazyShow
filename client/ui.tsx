@@ -3,6 +3,10 @@ import { RacePanel } from "./race/panel";
 import "./race/race.css";
 import { RaceSession } from "./race/session";
 import type { RaceEvent } from "../shared/race/contract";
+import { SignalSession } from "./signal/session";
+import { SignalPanel } from "./signal/panel";
+import type { SignalEvent } from "../shared/signal/contract";
+import "./signal/entry.css";
 import { WelcomeScreen } from "./welcome-screen";
 import { readAccount, saveAccountProfile, type AccountStatus } from "./account";
 import { GraphicsSettingsPanel, GraphicsSettingsDialog, GraphicsApplyingOverlay, graphicsModeLabel } from "./graphics-settings";
@@ -437,7 +441,7 @@ export function App() {
   }, []);
   const cancelGraphicsApply = useCallback(() => graphicsApplyOwner.current?.cancelGraphicsApply(), []);
   const openFeedback = useCallback(() => {
-    if (game.current?.race?.isActive()) return;
+    if (game.current?.race?.isActive() || game.current?.signal?.isActive()) return;
     // Only one modal focus owner may remain active behind the native dialog.
     setGraphicsOpen(false);
     setJournalOpen(false);
@@ -553,30 +557,35 @@ export function App() {
     mapClose,
   );
   const notice = (message: string) => setToast(message);
+  const sendActivity = (kind: "race" | "signal", message: unknown) => {
+    if (!connectedRef.current || modeRef.current !== "multi" || !room.current) return false;
+    room.current.send(kind, message);
+    return true;
+  };
+  const switchActivity = (kind: "race" | "signal", active: boolean) => {
+    if (active) {
+      setFeedbackOpen(false);
+      setPanel("");
+      setEmotesOpen(false);
+      setJournalOpen(false);
+      setShowForm(false);
+    }
+    game.current?.switchMinigame(active, kind);
+    inputBuffer.current?.reset("prediction-reset");
+    authorityBufferRef.current?.reset();
+    bootstrapAuthorityRef.current = null;
+    setWorldSelection(null);
+    if (!active) canvas.current?.focus({ preventScroll: true });
+  };
   const [race] = useState(() => new RaceSession(
-    message => {
-      if (!connectedRef.current || modeRef.current !== "multi" || !room.current) return false;
-      room.current.send("race", message);
-      return true;
-    },
-    active => {
-      if (active) {
-        setFeedbackOpen(false);
-        setPanel("");
-        setEmotesOpen(false);
-        setJournalOpen(false);
-        setShowForm(false);
-      }
-      game.current?.switchRace(active);
-      inputBuffer.current?.reset("prediction-reset");
-      authorityBufferRef.current?.reset();
-      bootstrapAuthorityRef.current = null;
-      setWorldSelection(null);
-      if (!active) canvas.current?.focus({ preventScroll: true });
-    },
-    notice,
+    message => sendActivity("race", message.type === "join" ? { ...message, tracks: true } : message),
+    active => switchActivity("race", active), notice,
+  ));
+  const [signalGame] = useState(() => new SignalSession(
+    message => sendActivity("signal", message), active => switchActivity("signal", active), notice,
   ));
   const racing = useSyncExternalStore(race.subscribe, race.isActive);
+  const searching = useSyncExternalStore(signalGame.subscribe, signalGame.isActive);
   const resetConnectionDiagnostics = () => {
     networkProbeRef.current?.reset();
     game.current?.networkTimeline.resetRttSelection();
@@ -733,13 +742,14 @@ export function App() {
     }
     let active = true;
     const timer = setInterval(() => {
-      if (!active || !connectedRef.current || game.current?.respawnPending || game.current?.race?.isActive()) return;
+      if (!active || !connectedRef.current || game.current?.respawnPending ||
+          game.current?.race?.isActive() || game.current?.signal?.isActive()) return;
       if (room.current && modeRef.current === "multi" && game.current?.network && game.current.ready)
         game.current.serviceNetworkDuringFrameGap(performance.now());
       inputBuffer.current?.flush("timer");
     }, 1000 / 30);
     const probeTimer = setInterval(() => {
-      if (game.current?.race?.isActive()) return;
+      if (game.current?.race?.isActive() || game.current?.signal?.isActive()) return;
       const result = networkProbeRef.current?.poll({
         enabled:
           !!room.current?.connection?.isOpen && connectedRef.current && modeRef.current === "multi",
@@ -803,7 +813,7 @@ export function App() {
       window.removeEventListener("close-world-ui", close);
     };
   }, []);
-  chatOtherUiOpen.current = racing || graphicsState.applying || feedbackOpen || journalOpen || emotesOpen || showForm || !!panel;
+  chatOtherUiOpen.current = racing || searching || graphicsState.applying || feedbackOpen || journalOpen || emotesOpen || showForm || !!panel;
   const changeChatMode = useCallback((next: ChatMode) => {
     if (next === "expanded" && chatModeRef.current !== "expanded")
       chatBeforeExpand.current = chatModeRef.current;
@@ -818,7 +828,7 @@ export function App() {
       setChatMode("idle");
     }
     game.current?.setUiModal(chatOtherUiOpen.current || chatModeRef.current !== "idle");
-  }, [feedbackOpen, journalOpen, emotesOpen, showForm, panel, ready, graphicsState.applying, chatMode, racing]);
+  }, [feedbackOpen, journalOpen, emotesOpen, showForm, panel, ready, graphicsState.applying, chatMode, racing, searching]);
   useEffect(() => {
     const keyboard = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 ||
@@ -940,7 +950,10 @@ export function App() {
           inputBuffer.current?.reset("renderer-failure");
         };
         g.network = mode === "multi";
-        if (g.network) g.attachRace?.(race);
+        if (g.network) {
+          g.attachRace?.(race);
+          g.signal = signalGame;
+        }
         if (import.meta.env.PROD && g.network)
           g.productionPlayback = new ProductionPlayback(CLIENT_BUILD_ID, () =>
             game.current === g && connectedRef.current && !!room.current && modeRef.current === "multi",
@@ -1100,6 +1113,7 @@ export function App() {
     let link: "connected" | "dropped" | "restoring" = "connected";
     callbacks.onDrop((code) => {
       game.current?.race?.close();
+      game.current?.signal?.close();
       game.current?.suspendDrivePresentation?.();
       link = "dropped";
       connectedRef.current = false;
@@ -1189,6 +1203,11 @@ export function App() {
       if (data.type === "left" && game.current?.race?.snapshot()?.frame.heat === data.heat)
         motionDecoder.reset();
       game.current?.race?.receive(data);
+    });
+    callbacks.onMessage("signal", (data: SignalEvent) => {
+      if (data.type === "left" && game.current?.signal?.snapshot()?.frame.heat === data.heat)
+        motionDecoder.reset();
+      game.current?.signal?.receive(data);
     });
     callbacks.onMessage("traffic", (data: unknown) => game.current?.receiveTraffic(data));
     callbacks.onMessage("motion", (wire: unknown) => {
@@ -1295,6 +1314,7 @@ export function App() {
     );
     callbacks.onLeave((code) => {
       game.current?.race?.close();
+      game.current?.signal?.close();
       game.current?.suspendDrivePresentation?.();
       sessionDiagnostics.event("network-disconnected", { code });
       room.current = null;
@@ -1535,7 +1555,7 @@ export function App() {
     if (mode === "menu" || !ready || !chatPreferences.shortcut || panel || journalOpen ||
         emotesOpen || feedbackOpen || showForm || graphicsState.applying) return;
     const keyboard = (event: KeyboardEvent) => {
-      if (event.code !== "KeyT" || event.defaultPrevented || event.repeat || event.isComposing ||
+      if (event.code !== "KeyT" || chatOtherUiOpen.current || event.defaultPrevented || event.repeat || event.isComposing ||
           event.ctrlKey || event.metaKey || event.altKey ||
           (event.target as Element | null)?.closest?.("input,textarea,select,button,a,[contenteditable]")) return;
       event.preventDefault();
@@ -1662,7 +1682,7 @@ export function App() {
       </>
     );
   return (
-    <main className="game-shell" data-chat-mode={chatMode} data-racing={racing} {...overlay}
+    <main className="game-shell" data-chat-mode={chatMode} data-racing={racing} data-signal={searching} {...overlay}
       data-driving={stats?.vehicle ? (stats.driverView ? "cockpit" : "chase") : "foot"}>
       <canvas
         key={rendererGeneration}
@@ -1696,7 +1716,10 @@ export function App() {
           chatReturnClick.current = false;
         }}
       />
-      {ready && mode === "multi" && connected && (
+      {ready && mode === "multi" && connected && searching && (
+        <div className="signal-layer"><SignalPanel session={signalGame} /></div>
+      )}
+      {ready && mode === "multi" && connected && !searching && (
         <RacePanel session={race} stats={stats} showEntry={!chatOtherUiOpen.current && chatMode === "idle"}
           join={() => game.current?.interact()} english={feedbackLocale !== "cs"} />
       )}
@@ -1738,6 +1761,19 @@ export function App() {
                 : t("Odpojeno · obnov spojení")}
           </span>
           <span className="demo-badge">DEMO</span>
+          {ready && mode === "multi" && connected && !racing && !searching && !stats?.vehicle && (
+            <button type="button" className="signal-entry" title="Noční pátrání pro 1 až 3 hráče"
+              onClick={() => {
+                if (game.current?.ready && !chatOtherUiOpen.current && chatMode === "idle")
+                  signalGame.join();
+              }}>
+              <svg width="20" height="16" viewBox="0 0 20 16" aria-hidden="true">
+                <path d="M1 8h3l2-5 3 10 3-12 2 10 2-3h3" stroke="currentColor"
+                  strokeWidth="1.7" fill="none" strokeLinejoin="round" />
+              </svg>
+              Strahov po půlnoci
+            </button>
+          )}
           {rendererCompatibility && <span role="status" title={t("Používá se kompatibilní režim WebGL2.")}>WebGL2</span>}
           {mode === "guest" && game.current?.terrainReview && (
             <span className="demo-badge" data-terrain-review={game.current.terrainReview.id}
