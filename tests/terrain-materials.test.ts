@@ -114,7 +114,7 @@ test("SurfacePack dry/rain/dry updates the actual blended-layer UBO for grass an
       );
       assert.deepEqual(
         values.slice(16, 20),
-        [0.8, 0.55, 3.7 ** 2, 64 ** 2].map(Math.fround),
+        [0.8, 0.72, 3.7 ** 2, 64 ** 2].map(Math.fround),
       );
       const profile = values.slice(16, 20);
       const detailAt = (distance: number) => {
@@ -127,7 +127,8 @@ test("SurfacePack dry/rain/dry updates the actual blended-layer UBO for grass an
       assert.ok(Math.abs(detailAt(0) - 0.8) < 1e-7);
       assert.ok(Math.abs(detailAt(3.7) - 0.8) < 1e-7);
       assert.ok(detailAt(20) > 0.79 && detailAt(20) < 0.8);
-      assert.ok(Math.abs(detailAt(64) - 0.55) < 1e-7);
+      assert.ok(Math.abs(detailAt(64) - 0.72) < 1e-7);
+      assert.ok(Math.abs(detailAt(200) - detailAt(64)) < 1e-7);
       assert.ok(
         material.albedoColor.equalsWithEpsilon(
           dry.scale(1 - wet * (soilBase ? GROUND_SOIL_RESPONSE.darken : 0.05)),

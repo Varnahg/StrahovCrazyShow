@@ -9,6 +9,12 @@ import { STREET_SURFACES } from "../shared/streets";
 import { groundHeight, REALITY_GROUND, TERRAIN, TERRAIN_REFERENCE_BPV } from "../shared/terrain";
 import { TERRAIN_COVERAGE, TREES } from "../shared/world";
 import relief from "../shared/data/clearview-relief.json";
+import {
+  appendRoofUV, flightDeclarations, flightLookup, flightTint, type FlightPoint,
+  MAP_PAD as PAD, MAP_WIDTH as SIZE, GROUND_END as groundEnd, mapX as texelX, mapZ as texelZ,
+} from "./flight-surfaces";
+import { createFlightTexture, groundSpans } from "./flight-atlas";
+import type { Elevation, Panel } from "./block-six-template";
 
 type CampusBlock = (typeof ALL_CAD_BUILDINGS)[number];
 type Point = [number, number];
@@ -18,10 +24,9 @@ const { minX, maxX, minZ, maxZ } = TERRAIN.grid;
 export const WORLD_EXTENT = Math.ceil(Math.hypot(maxX - minX, maxZ - minZ, 250));
 export const CLEAR_BLEND = { start: 68, end: 87 } as const;
 
-const SIZE = 2048, PAD = 8, DETAIL = 7;
-const groundEnd = 1360;
-const texelX = (x: number) => PAD + (x-minX)*2;
-const texelZ = (z: number) => PAD + (z-minZ)*2;
+const DETAIL = 7;
+const DORM_TOP = 18, BASE_ROOM = 10;
+const dormRow = SIZE - (DORM_TOP + BASE_ROOM) * DETAIL - 2 * PAD;
 
 // One immutable R8 atlas for road coverage and real CAD panes. The two
 // layers never overlap. No per-frame path queries or coplanar road draws.
@@ -30,6 +35,10 @@ export class HorizonAtlas {
   readonly uvs: number[] = [];
   readonly stats = { roads: 0, panels: 0, windows: 0, trees: 0, reliefTriangles: 0 };
   private readonly panels = new Map<string, Point>();
+  private readonly dormTiles = new Map<Elevation, Point>();
+  private dormX = PAD;
+  readonly dormStats = { panels: 0, windows: 0 };
+  private readonly roofs: (readonly FlightPoint[])[] = [];
   private x = PAD;
   private y = groundEnd;
   private row = 0;
@@ -43,34 +52,56 @@ export class HorizonAtlas {
   }
 
   private paint({ outer, holes }: Polygon, value: number) {
-    const rings = [outer, ...holes];
-    const rows = new Map<number, number[]>();
-    // Even/odd at pixel centres. Half-open edges count a shared vertex once.
-    for (const ring of rings) for (let i=0; i<ring.length; i++) {
-      const a=ring[i], b=ring[(i+1)%ring.length];
-      const y0=texelZ(a[1]), y1=texelZ(b[1]);
-      const first=Math.max(0, Math.ceil(Math.min(y0,y1)-.5));
-      const last=Math.min(groundEnd-PAD, Math.ceil(Math.max(y0,y1)-.5));
-      for(let y=first; y<last; y++) {
-        const x=texelX(a[0]+(b[0]-a[0])*((y+.5-y0)/(y1-y0)));
-        let row=rows.get(y);
-        if (!row) rows.set(y,row=[]);
-        row.push(x);
-      }
-    }
-    for (const [y,xs] of rows) {
-      xs.sort((a,b)=>a-b);
-      for (let i=0;i+1<xs.length;i+=2) {
-        const start=Math.max(0,Math.ceil(xs[i]-.5));
-        const end=Math.min(SIZE,Math.ceil(xs[i+1]-.5));
-        if (end>start) this.pixels.fill(value,y*SIZE+start,y*SIZE+end);
-      }
-    }
+    groundSpans([outer, ...holes], (start, end) => this.pixels.fill(value, start, end));
     this.stats.roads++;
   }
 
   ground(x: number,z: number) {
     this.uvs.push(texelX(x)/SIZE,texelZ(z)/SIZE);
+  }
+
+  roof(points: readonly FlightPoint[]) {
+    appendRoofUV(this.uvs, points);
+    this.roofs.push(points);
+  }
+
+  flightTexture(scene: Scene) {
+    return createFlightTexture(scene, this.pixels, this.roofs);
+  }
+
+  private pane(tile: Point, left: number, bottom: number, right: number, top: number) {
+    const x0 = Math.round(tile[0] + DETAIL * left), x1 = Math.round(tile[0] + DETAIL * right);
+    const y1 = Math.round(tile[1] + DETAIL * top);
+    for (let y = Math.round(tile[1] + DETAIL * bottom); y < y1; y++)
+      this.pixels.fill(255, y * SIZE + x0, y * SIZE + x1);
+  }
+
+  private wallUV(tile: Point, from: number, to: number, lowA: number, lowB: number, top: number) {
+    const x0 = (tile[0] + from * DETAIL) / SIZE, x1 = (tile[0] + to * DETAIL) / SIZE;
+    const height = (h: number) => (tile[1] + DETAIL * h) / SIZE;
+    this.uvs.push(x0, height(lowA), x1, height(lowB), x1, height(top), x0, height(top));
+  }
+
+  // B2–5 and B7–10 reference the same B6 panel in metres, including when
+  // one OSM wall consists of several edges. Never move an existing CAD tile.
+  dormWall(face: Elevation, panel: Panel, from: number, to: number, lowA: number, lowB: number): void {
+    let tile = this.dormTiles.get(face);
+    if (!tile) {
+      const width = Math.ceil(panel.width * DETAIL) + 2 * PAD;
+      if (this.y + this.row > dormRow || this.dormX + width > SIZE)
+        throw Error("Distant dormitory atlas overflow");
+      tile = [this.dormX + PAD, dormRow + PAD + BASE_ROOM * DETAIL];
+      for (const {left, right, sill, head} of panel.panes) {
+        if (left < 0 || right > panel.width || sill < -BASE_ROOM || head > DORM_TOP)
+          throw Error("Distant dormitory pane outside panel");
+        this.pane(tile, left, sill, right, head);
+      }
+      this.dormTiles.set(face, tile);
+      this.dormX += width;
+      this.dormStats.panels++;
+      this.dormStats.windows += panel.panes.length;
+    }
+    this.wallUV(tile, from, to, lowA, lowB, DORM_TOP);
   }
 
   // UVs in the measured local wall frame. Only panes parallel to and just
@@ -107,24 +138,21 @@ export class HorizonAtlas {
         this.uvs.push(0,0,0,0,0,0,0,0);
         return;
       }
-      const w=Math.ceil(length*DETAIL)+PAD*2,h=Math.ceil((p.y+10)*DETAIL)+PAD*2;
+      const w=Math.ceil(length*DETAIL)+PAD*2,h=Math.ceil((p.y+BASE_ROOM)*DETAIL)+PAD*2;
       if(this.x+w>SIZE){this.x=PAD; this.y+=this.row; this.row=0;}
-      if(this.y+h>SIZE || this.x+w>SIZE)throw Error("Distant CAD atlas overflow");
-      tile=[this.x+PAD,this.y+PAD+10*DETAIL];
+      if(this.y+h>(this.dormTiles.size ? dormRow : SIZE) || this.x+w>SIZE)throw Error("Distant CAD atlas overflow");
+      tile=[this.x+PAD,this.y+PAD+BASE_ROOM*DETAIL];
       this.panels.set(key,tile);
       this.stats.panels++;
       this.x+=w;
       this.row=Math.max(this.row,h);
       for (const [u,bottom,v,upper] of windows){
-        const x0=Math.round(tile[0]+DETAIL*u), x1=Math.round(tile[0]+DETAIL*v);
-        for(let y=Math.round(tile[1]+DETAIL*bottom);y<Math.round(tile[1]+DETAIL*upper);y++)
-          this.pixels.fill(255,y*SIZE+x0,y*SIZE+x1);
+        this.pane(tile,u,bottom,v,upper);
         this.stats.windows++;
       }
     }
-    const x0=tile[0]/SIZE, x1=(tile[0]+length*DETAIL)/SIZE;
-    const height=(h:number)=>(tile[1]+DETAIL*(h-placement.translation.y))/SIZE;
-    this.uvs.push(x0,height(loA),x1,height(loB),x1,height(top),x0,height(top));
+    const y = placement.translation.y;
+    this.wallUV(tile,0,length,loA-y,loB-y,top-y);
   }
 
   texture(scene:Scene) {
@@ -245,7 +273,15 @@ export class HorizonAtlas {
 // A near surface in front of that point always passes first. Behind it,
 // a monotonic depth curve keeps the terrain, trees and facades ordered.
 // No per-object fades, camera buckets or frame-to-frame random seeds.
-export const clearFragment = `
+function horizonSource(lightHaze: boolean, flight: boolean) {
+  // Keep the whole handoff at the same optical distance as the near pass.
+  // Only reduce additional haze in clear air. A model range of 5 km or less
+  // already has density >= 0.00055 and keeps the original EXP response.
+  const fog = lightHaze ? `let clearAir = 1. - smoothstep(0.00030, 0.00055, uniforms.vFogInfos.w);
+  let opticalDistance = d - max(0., d - uniforms.farPlane) * (0.45 * clearAir);
+  let haze = 1. - exp(-opticalDistance * uniforms.vFogInfos.w);` :
+    "let haze = 1. - exp(-d * uniforms.vFogInfos.w);";
+  return `
 varying eyePoint: vec3f;
 varying surface: vec2f;
 varying mapUV: vec2f;
@@ -258,7 +294,7 @@ uniform extent: f32;
 uniform vFogInfos: vec4f;
 #endif
 var campusMapSampler: sampler;
-var campusMap: texture_2d<f32>;
+var campusMap: texture_2d<f32>;${flight ? flightDeclarations : ""}
 @fragment
 fn main(input: FragmentInputs) -> FragmentOutputs {
   let eye = fragmentInputs.eyePoint;
@@ -267,7 +303,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
   let threshold = fract(52.982 * fract(dot(pixel,vec2f(0.06711056,0.00583715))));
   let handoff = mix(uniforms.fogEnd, ${CLEAR_BLEND.end}.0, threshold);
   let coverage = textureSample(campusMap,campusMapSampler,fragmentInputs.mapUV).r;
-  let u = fragmentInputs.surface.x;
+  let u = fragmentInputs.surface.x;${flight ? flightLookup : ""}
   if ((d <= handoff && u > -5.5) || (d > handoff && u < -6.5)) { discard; }
   let r = max(0., d - handoff);
   let radius = min(d, handoff + (uniforms.farPlane - 0.25 - handoff) * r / (r + 92.0));
@@ -276,7 +312,7 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
   let sky = uniforms.horizon;
   let v = fragmentInputs.surface.y;
   var tint: vec3f;
-  if (u < -5.5) {
+${flight ? flightTint : `  if (u < -5.5) {
     tint = vec3f(.36,.44,.32) * v;
   } else if (u < -1.5) {
     let hole = fract(34.918 * fract(dot(pixel,vec2f(.23341,.13423))));
@@ -290,12 +326,23 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
     let shade = (.61 + .55 * u) * mix(.65,1.,smoothstep(.02,.42,v));
     let wall = vec3f(1.05,.95,.82) * shade;
     tint = mix(wall,vec3f(.27,.34,.39),coverage);
-  }
+  }`}
 #ifdef FOG
   // Babylon EXP uses radial metres. The compressed depth is only for occlusion.
-  let haze = 1. - exp(-d * uniforms.vFogInfos.w);
+  ${fog}
 #else
   let haze = .095 * smoothstep(410.,uniforms.extent,d);
 #endif
   fragmentOutputs.color = vec4f(mix(sky*tint,sky,haze),1.);
 }`;
+}
+
+export function horizonFragment(lightHaze: boolean) {
+  return horizonSource(lightHaze, false);
+}
+
+export function flightFragment(lightHaze: boolean) {
+  return horizonSource(lightHaze, true);
+}
+
+export const clearFragment = horizonFragment(false);

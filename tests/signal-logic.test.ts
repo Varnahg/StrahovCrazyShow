@@ -5,11 +5,11 @@ import { SignalHunt, collectorSpeed, type Seeker } from "../server/signal/hunt";
 import { SIGNAL_HZ, SIGNAL_PAGES, type SignalFrame } from "../shared/signal/contract";
 import { signalMap, SIGNAL_MAPS, type SignalPoint } from "../shared/signal/maps";
 import { signalFits, signalSight, signalWatching } from "../shared/signal/geometry";
-import { exploreSignal, simulateSignal } from "../scripts/signal-balance";
+import { exploreSignal, HUNT_SEEDS, simulateSignal } from "../scripts/signal-balance";
 
 const controls = { type: "move", seq: 1, forward: 1, right: 0, yaw: 0, pitch: 0, light: true, sprint: false };
 const toward = (p: SignalPoint, c: SignalPoint) => Math.atan2(c.x - p.x, c.z - p.z);
-function fixture(n = 1) {
+function fixture(n = 1, nextSeed?: () => number) {
   const frames = new Map<string, SignalFrame>();
   const returns: string[] = [];
   let sent = 0;
@@ -22,7 +22,7 @@ function fixture(n = 1) {
     assert.equal(heat, frames.get(id)?.heat);
     assert(reason.length);
     returns.push(id);
-  });
+  }, nextSeed);
   const id = (i: number) => "private-member-" + i;
   const join = (i: number) => manager.join(id(i), "Člen " + i);
   for (let i = 0; i < n; i++) assert(join(i));
@@ -80,7 +80,9 @@ test("foreign generations, stale controls, invalid packets and distant notes can
   const original = frame().players[0];
   for (const invalid of [null, [], {}, 0, { ...controls, yaw: 0 }]) manager.handle(id(0), invalid);
   for (const change of [{ yaw: NaN }, { pitch: Infinity }, { forward: 2 }, { right: 1.1 },
-    { light: 1 }, { seq: 2 ** 31 }, { seq: .5 }, { sprint: "yes" }]) send(0, { ...controls, ...change });
+    { light: 1 }, { seq: 2 ** 31 }, { seq: .5 }, { sprint: "yes" }, { hidden: true },
+    { noise: 0 }, { frozen: true }, { seed: 1 }, { x: 2 }, { collector: {} },
+    { mustMove: true }, { mustMove: false }]) send(0, { ...controls, ...change });
   for (const note of [0, 1, 7, 8, 32, -1, .2, "0"]) send(0, { type: "pickup", note });
   step();
   assert.equal(frame().collected, 0);
@@ -96,6 +98,85 @@ test("foreign generations, stale controls, invalid packets and distant notes can
   assert.equal(frame().players[0].x, moved.x);
 });
 
+function interruptedLook() {
+  const f = fixture(2, () => 49);
+  const { x, z } = f.frame().players[0];
+  // Isolate the publication boundary with a nearby guard on the open spawn lane.
+  Object.assign(f.manager["hunt"].collector, { x, z: z + 4 });
+  const look = (seq: number, yaw: number) => f.send(0, { ...controls, seq, yaw, forward: 0 });
+  f.send(0, { type: "start" });
+  look(1, 0);
+  f.step(15);
+  assert(f.frame().collector.frozen);
+  look(2, Math.PI);
+  f.step(3);
+  assert(!f.frame().collector.frozen && !f.frame().collector.hidden);
+  assert(f.frame().players.every(p => !("mustMove" in p)));
+  look(3, 0);
+  f.step(3);
+  const snapshot = f.frame();
+  assert(snapshot.collector.hidden && !snapshot.collector.frozen);
+  assert.equal(snapshot.players[0].mustMove, true);
+  assert(!("mustMove" in snapshot.players[1]));
+  assert.doesNotMatch(JSON.stringify(snapshot), /watchPosts/);
+  return f;
+}
+
+test("mustMove survives a 15+3+3 interrupted look and clears after three metres of actual movement", () => {
+  const { frame, send, step } = interruptedLook();
+  const before = frame();
+  send(0, { ...controls, seq: 4, mustMove: false, sprint: true });
+  step();
+  assert.equal(frame().players[0].z, before.players[0].z);
+  assert(frame().players[0].mustMove);
+  send(0, { ...controls, seq: 4, sprint: true });
+  step(18);
+  send(0, { ...controls, seq: 5, sprint: true });
+  step(12);
+  assert(frame().players[0].mustMove);
+  step(3);
+  assert(frame().players.every(p => !("mustMove" in p)));
+  assert(before.players[0].mustMove);
+});
+
+test("mustMove stays with its owner during a peer's freeze and disappears on capture", () => {
+  const { frame, send, step, manager } = interruptedLook();
+  for (let i = 0; i < 60 && frame().collector.hidden; i++) step();
+  assert(!frame().collector.hidden);
+  step(SIGNAL_HZ);
+  const [owner, peer] = frame().players;
+  const guard = manager["hunt"].collector;
+  Object.assign(guard, { x: owner.x, z: owner.z + .68 });
+  send(1, { ...controls, forward: 0, yaw: toward(peer, guard) });
+  step();
+  assert(frame().collector.frozen && frame().players[0].mustMove);
+  assert(!("mustMove" in frame().players[1]));
+  send(1, { ...controls, seq: 2, forward: 0, yaw: Math.PI });
+  step();
+  assert(!frame().players[0].alive && frame().players[1].alive);
+  assert(frame().players.every(p => !("mustMove" in p)));
+});
+
+test("mustMove is omitted from the result, the next lobby and the next start", () => {
+  const { frame, send, step, manager } = interruptedLook();
+  const hunt = manager["hunt"];
+  const note = hunt.map.notes[0];
+  hunt.collected = 254;
+  Object.assign(manager["members"][1].player, { x: note.x, z: note.z - 1, yaw: 0 });
+  send(1, { type: "pickup", note: 0 });
+  step();
+  assert.equal(frame().phase, "won");
+  assert(frame().players.every(p => !("mustMove" in p)));
+  send(0, { type: "restart" });
+  step();
+  assert.equal(frame().phase, "lobby");
+  assert(frame().players.every(p => !("mustMove" in p)));
+  send(0, { type: "start" });
+  step();
+  assert.equal(frame().phase, "running");
+  assert(frame().players.every(p => !("mustMove" in p)));
+});
+
 function seeker(x: number, z: number, slot = 0): Seeker {
   return { lastInput: 0, exhausted: false,
     player: { slot, name: "test", x, z, yaw: 0, pitch: 0, light: false, alive: true, stamina: 1, noise: 0 } };
@@ -104,7 +185,7 @@ function seeker(x: number, z: number, slot = 0): Seeker {
 test("a teammate's unoccluded gaze protects everyone, even at contact, until stale", () => {
   const hunt = new SignalHunt(signalMap(0));
   const { x, z } = hunt.collector;
-  const close = seeker(x, z + .95);
+  const close = seeker(x, z + .7);
   const watcher = seeker(x, z + 3, 1);
   watcher.player.yaw = Math.PI;
   hunt.step([close, watcher], 1, 1);
@@ -176,7 +257,7 @@ test("a thin trunk prevents contact only on the obstructed side", () => {
   guard.x = tree.x + .55;
   guard.z = tree.z;
   const hidden = seeker(tree.x - .55, tree.z);
-  const exposed = seeker(guard.x, guard.z + 1.12, 1);
+  const exposed = seeker(guard.x, guard.z + .7, 1);
   assert(signalFits(map, guard) && signalFits(map, hidden.player) && signalFits(map, exposed.player));
   assert(!signalSight(map, hidden.player, guard) && signalSight(map, exposed.player, guard));
   hunt.step([hidden, exposed], 1, 1);
@@ -284,12 +365,17 @@ for (const map of SIGNAL_MAPS) test("standing unguarded loses in solo, duo and t
     assert.equal(result.survivors, 0);
     assert.equal(result.mask, 0);
     assert.equal(result.frozenSamples, 0);
+    const watcher = simulateSignal(map.id, count, "watch");
+    assert.equal(watcher.phase, "lost", JSON.stringify(watcher));
+    assert(watcher.frozenSamples > 0 && watcher.returns.length > 0);
+    assert.equal(watcher.survivors, 0);
   }
 });
 
 for (const map of SIGNAL_MAPS) test("exploration with input gaps and no known notes on " + map.name, () => {
   for (const count of [1, 2, 3]) {
-    const attempts = [exploreSignal(map.id, 1, count), exploreSignal(map.id, -1, count)];
+    const attempts = HUNT_SEEDS.flatMap(seed =>
+      [exploreSignal(map.id, 1, count, seed), exploreSignal(map.id, -1, count, seed)]);
     for (const attempt of attempts) {
       assert(attempt.detections >= attempt.pages && attempt.pauses > 0);
       assert.notEqual(attempt.phase, "running", JSON.stringify(attempt));
@@ -297,9 +383,11 @@ for (const map of SIGNAL_MAPS) test("exploration with input gaps and no known no
       if (count === 1) assert.equal(attempt.alive, attempt.phase !== "lost");
       if (attempt.phase === "won") assert.equal(attempt.mask, 255);
     }
-    const win = attempts.find(a => a.phase === "won");
-    assert(win, JSON.stringify(attempts));
-    assert.equal(win.pages, SIGNAL_PAGES);
-    assert(win.frozen > 0);
+    const wins = attempts.filter(a => a.phase === "won");
+    assert.equal(new Set(wins.map(w => w.turn)).size, 2, JSON.stringify(attempts));
+    for (const win of wins) {
+      assert.equal(win.pages, SIGNAL_PAGES);
+      assert(win.frozen > 0);
+    }
   }
 });

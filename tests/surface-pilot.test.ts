@@ -249,10 +249,10 @@ test("quiet plaster reuses a noise-free shader while retaining normal/roughness 
       uniforms.set(name, values),
   } as unknown as UniformBuffer);
   assert.equal(uniforms.get("campusArtDetail")![3], 0.68);
-  assert.equal(uniforms.get("campusArtResponse")![0], 0.52);
+  assert.equal(uniforms.get("campusArtResponse")![0], 0.63);
   // Source deviation is compressed around its own mean; it is not blurred,
   // inverted, recoloured toward a foreign mean or used as a normal-map level.
-  for (const detail of [0.68, 0.52]) {
+  for (const detail of [art.nearDetail, art.farDetail]) {
     for (const sample of [0.2, 0.6, 0.9]) {
       const mean = art.sourceMean[0];
       const compressed = mean + (sample - mean) * detail;

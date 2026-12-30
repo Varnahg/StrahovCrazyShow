@@ -225,7 +225,21 @@
   gap: 8px;
   text-align: center;
 }
-.sf-reports .sf-frozen {
+.sf-host .sf-cue {
+  position: absolute;
+  left: 50%;
+  top: max(84px, 17%);
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 28px);
+  text-align: center;
+  padding: 7px 12px;
+  color: var(--jantar-accent);
+  background: var(--sf-glass);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius);
+}
+.sf-host .sf-frozen {
   color: #ffe3ce;
   border-color: #b76451;
   background: #281414ed;
@@ -244,26 +258,29 @@
 .sf-note[data-threat=true] { border-left-color: #842921; }
 .sf-note[data-threat=true] :is(b,p) { color: #721a18; font-weight: 700; }
 
-/* Rasterize one tile. Change coverage smoothly and slide the grain without
-   pulsing the brightness or running a JS/Canvas pixel loop. */
+/* A single cached tile. In sRGB, noise below 0.5 maps to black and the
+   remaining tail to cool specks. Constant alpha keeps the dark scene intact.
+   The controls and paper sit above the entire effect. */
 .sf-interference {
   position: absolute;
   inset: 0;
   overflow: hidden;
-  background: radial-gradient(ellipse, transparent 25%, #2417146b 80%, #120a09c9);
-  transition: opacity .22s linear;
+  pointer-events: none;
+  background:
+    repeating-linear-gradient(0deg, #02030738 0 1px, transparent 1px 5px),
+    radial-gradient(ellipse, transparent 26%, #07070b38 62%, #020206bd);
+  transition: opacity .2s linear;
 }
 .sf-interference i {
   position: absolute;
-  inset: -14px;
-  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='128' height='128'%3E%3Cfilter id='grain' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.82' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Cpath d='M0 0h128v128H0z' filter='url(%23grain)'/%3E%3C/svg%3E");
-  opacity: .68;
-  animation: sf-drift 1.1s linear infinite alternate;
+  inset: -10px;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='128' height='128'%3E%3Cfilter id='grain' x='0' y='0' width='100%25' height='100%25' color-interpolation-filters='sRGB'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.53' seed='23' stitchTiles='stitch'/%3E%3CfeColorMatrix values='1.42 0 0 0 -.71 1.52 0 0 0 -.76 1.6 0 0 0 -.8 0 0 0 0 .36'/%3E%3C/filter%3E%3Cpath d='M0 0h128v128H0z' filter='url(%23grain)'/%3E%3C/svg%3E");
+  animation: sf-drift .8s linear infinite alternate;
 }
 .sf-interference[data-idle=true] i { animation-play-state: paused; }
 @keyframes sf-drift {
-  from { transform: translate(-12px, -10px); }
-  to { transform: translate(10px, 12px); }
+  from { transform: translate(-8px, -5px); }
+  to { transform: translate(8px, 5px); }
 }
 @media (max-width: 540px) {
   .sf-book header { padding-right: 48px; }
@@ -281,10 +298,12 @@
 }
 @media (max-height: 540px) {
   .sf-book[open] { gap: 9px; }
+  .sf-host .sf-cue { top: 68px; font-size: var(--ui-meta); }
   .sf-reports { bottom: 8px; left: auto; right: 12px; width: min(390px, 50%); transform: none; }
   .sf-reports p { font-size: var(--ui-meta); }
   .sf-reports > p:has(+ .sf-note) { display: none; }
 }
-@media (prefers-reduced-motion: reduce) {
+.game-shell[data-touch] .sf-interference i { animation: none; }
+@media (prefers-reduced-motion: reduce), (pointer: coarse) {
   .sf-interference i { animation: none; }
 }

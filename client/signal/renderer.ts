@@ -43,7 +43,7 @@ export class SignalRenderer {
   private readonly target=Vector3.Zero();
   private readonly localEye={x:0,z:0};
   private readonly avatars: Array<SignalPlayer & {y:number}> = [];
-  private readonly pursuer={x:0,y:0,z:0,yaw:0,frozen:false};
+  private readonly pursuer={x:0,y:0,z:0,yaw:0,frozen:false,hidden:false};
   constructor(private readonly engine:AbstractEngine) {}
 
   render(frame:SignalFrame,you:number,dt:number,yaw:number,pitch:number,light:boolean) {
@@ -64,7 +64,8 @@ export class SignalRenderer {
     // a dropped burst of packets or a round change.
     const eye=this.localEye;
     const distance=Math.hypot(eye.x-local.x,eye.z-local.z);
-    const snap=frame.heat!==current.heat||you!==current.viewpoint||distance>.8||
+    const newHeat=frame.heat!==current.heat;
+    const snap=newHeat||you!==current.viewpoint||distance>.8||
       (distance>.36&&!signalClear(map,eye,local,.08));
     const k=snap?1:1-Math.exp(-delta*32);
     eye.x=snap?local.x:eye.x+(local.x-eye.x)*k;
@@ -94,12 +95,17 @@ export class SignalRenderer {
     }
     lights.aim(pos,this.dir,light&&local.alive);
     const source=frame.collector, projected=this.pursuer;
-    projected.x=origin.x+source.x;
-    projected.z=origin.z+source.z;
-    projected.y=signalGround(map,source);
-    projected.yaw=source.yaw;
-    projected.frozen=source.frozen;
-    collector.update(projected);
+    // Hidden coordinates still refer to the old location. Only project a
+    // visible pose, always directly into the current map (no travel chord).
+    projected.hidden=source.hidden===true;
+    if(!projected.hidden){
+      projected.x=origin.x+source.x;
+      projected.z=origin.z+source.z;
+      projected.y=signalGround(map,source);
+      projected.yaw=source.yaw;
+      projected.frozen=source.frozen;
+    }
+    collector.update(projected,newHeat);
     scene.render();
   }
 

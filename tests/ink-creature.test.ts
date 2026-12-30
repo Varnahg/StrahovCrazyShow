@@ -94,6 +94,37 @@ test("actual eye geometry, feet and light stay grounded through turns, a step an
   }
 });
 
+test("disappearance hides the full silhouette and extinguishes its separate lamp, return resets stride",t=>{
+  const {scene,actor,light}=fixture(t);
+  const state={x:22,z:31,y:2,yaw:1,frozen:false};
+  const intensity=light.intensity;
+  const meshes=actor.root.getChildMeshes();
+  const stride=scene.getTransformNodeByName("signal:left stride")!;
+  actor.update(state);
+  const rest=stride.position.clone();
+  actor.update({...state,z:31.2});
+  assert.ok(!stride.position.equals(rest));
+  const old=actor.root.position.clone();
+  for(let i=0;i<3;i++){
+    actor.update({...state,hidden:true,frozen:i===2});
+    assert.ok(!actor.root.isEnabled() && meshes.every(m=>!m.isEnabled()));
+    assert.equal(light.intensity,0);
+    assert.ok(actor.root.position.equals(old));
+  }
+  // Even a short discontinuity must not inherit the previous pose.
+  actor.update({...state,y:3,yaw:-1});
+  assert.ok(meshes.every(m=>m.isEnabled()));
+  assert.ok(stride.position.equals(rest));
+  assert.deepEqual(actor.root.position.asArray(),[22,3,31]);
+  assert.equal(light.intensity,intensity);
+  near(light.position.y,3+SIGNAL_TARGET_Y);
+  actor.update({...state,x:22.3});
+  assert.ok(!stride.position.equals(rest));
+  actor.update({...state,x:22.3},true);
+  assert.ok(stride.position.equals(rest));
+  assert.equal(scene.meshes.length,meshes.length);
+});
+
 test("direct gaze freezes every joint, the keyring and light until gaze breaks, while a crate hides both eyes",t=>{
   const {scene,actor,light,p}=fixture(t);
   const map=SIGNAL_MAPS[2];

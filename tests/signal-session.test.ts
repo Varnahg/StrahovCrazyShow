@@ -273,6 +273,34 @@ test("join refusal and scene failure recover without retries per render", async 
   assert.deepEqual(broken.changes, [true, false]);
 });
 
+test("the disappearance never resets held input, accepts stale gaze or carries a cue to another heat", async t => {
+  let now = 100;
+  t.mock.method(performance, "now", () => now);
+  const f = fixture();
+  f.session.join();
+  f.publish();
+  await f.load();
+  const viewed = { x: 0, z: 2, yaw: Math.PI, frozen: true };
+  f.publish({ phase: "running", collector: viewed, tick: 23 });
+  f.session.controls.hold("KeyW", true);
+  f.session.toggleLight();
+  f.render();
+  f.publish({ phase: "running", collector: { ...viewed, frozen: false, hidden: true },
+    players: [{ ...player(), mustMove: true }], tick: 26 });
+  const hidden = f.session.snapshot()!;
+  assert.ok(hidden.me.mustMove && !hidden.inSight);
+  f.publish({ phase: "running", collector: viewed, tick: 23 });
+  assert.equal(f.session.snapshot(), hidden);
+  now += 50;
+  f.render();
+  const move = f.commands.at(-1);
+  assert.ok(move?.type === "move" && move.forward === 1 && !move.light);
+  f.publish({ phase: "won", collected: 255, tick: 29 });
+  f.publish({ heat: 8, tick: 0 });
+  assert.equal(f.session.snapshot()?.me.mustMove, undefined);
+  f.session.close();
+});
+
 test("the Czech guest book follows the three courtyards, team gaze and confirmed messages", async () => {
   const hook = registerHooks({ load: (url, ctx, next) => url.endsWith("/signal/panel.css")
     ? { format: "module", source: "export default {}", shortCircuit: true } : next(url, ctx) });
@@ -286,7 +314,10 @@ test("the Czech guest book follows the three courtyards, team gaze and confirmed
     await f.load();
     const lobby = html();
     assert.match(lobby, /Strahov po půlnoci/);
-    assert.match(lobby, /Noční vrátný/);
+    assert.match(lobby, /Dívej se přímo na Klíčníka, dokud nezmizí/);
+    const rule = "Kdo Klíčníka zahnal, musí před dalším zahnáním popojít aspoň o 3 m.";
+    assert.ok(lobby.includes(rule));
+    assert.match(lobby, /Může být i za tebou/);
     assert.match(lobby, /Začít sám/);
     for (const map of SIGNAL_MAPS) assert.ok(lobby.includes(map.name));
     const dorms = [...lobby.matchAll(/<text [^>]+>(\d+)<\/text>/g)].map(m => Number(m[1]));
@@ -295,19 +326,51 @@ test("the Czech guest book follows the three courtyards, team gaze and confirmed
     const friend = { ...player(1), ...signalMap(0).spawns[1], yaw: Math.atan2(me.x - signalMap(0).spawns[1].x, 3) };
     const gaze = { phase: "running" as const, collector: { x: me.x, z: me.z + 3, yaw: 0, frozen: true } };
     f.publish({ ...gaze, players: [me, friend] });
-    assert.match(html(), /Nemrkni/);
+    assert.match(html(), /Neuhýbej pohledem/);
     f.publish({ ...gaze, players: [{ ...me, yaw: Math.PI }, friend] });
-    assert.match(html(), /Vidí ho někdo z týmu/);
-    assert.doesNotMatch(html(), /Nemrkni/);
+    assert.match(html(), /Spoluhráč zahání Klíčníka/);
+    assert.doesNotMatch(html(), /Neuhýbej pohledem/);
+    const hidden = { ...gaze.collector, hidden: true, frozen: false };
+    const mustMove = /Popojdi aspoň o 3 m/;
+    const marked = { ...me, mustMove: true };
+    // The last published frame can be the break between two short stares.
+    f.publish({ phase: "running", players: [me, friend], elapsedMs: 300 });
+    f.publish({ phase: "running", collector: hidden, players: [marked, friend], elapsedMs: 350 });
+    const absent = html();
+    assert.match(absent, mustMove);
+    assert.match(html(), /data-idle="true" style="opacity:0"/);
+    assert.equal(f.session.snapshot()?.inSight, false);
+    f.publish({ phase: "running", collector: { ...hidden, x: -18.4, z: 32.7 }, players: [marked, friend], elapsedMs: 350 });
+    assert.equal(html(), absent, "hidden position must not change any cue or reveal coordinates");
+    f.publish({ ...gaze, players: [marked, friend], elapsedMs: 6000 });
+    assert.match(html(), mustMove);
+    assert.doesNotMatch(html(), /Neuhýbej pohledem|Spoluhráč zahání/);
+    assert.equal(f.session.snapshot()?.inSight, false);
+    assert.match(html(), /data-idle="false" style="opacity:0.9"/);
+    f.session.toggleMenu();
+    assert.match(html(), mustMove);
+    assert.doesNotMatch(html(), /Dívej se přímo/);
+    f.session.toggleMenu();
+    f.publish({ ...gaze, players: [me, { ...friend, mustMove: true }], elapsedMs: 6050 });
+    assert.doesNotMatch(html(), mustMove);
+    assert.match(html(), /Neuhýbej pohledem/);
+    assert.equal(f.session.snapshot()?.inSight, true);
+    f.publish({ phase: "running", collector: hidden, players: [me, { ...friend, mustMove: true }], elapsedMs: 6100 });
+    assert.doesNotMatch(html(), mustMove);
+    f.publish({ ...gaze, players: [{ ...me, alive: false }, { ...friend, mustMove: true }], elapsedMs: 6150 });
+    assert.match(html(), /Sleduješ hráče/);
+    assert.doesNotMatch(html(), /Popojdi|Neuhýbej pohledem|Spoluhráč zahání/);
+    assert.equal(f.session.snapshot()?.inSight, false);
     f.publish({ phase: "running", collected: 2, elapsedMs: 62000 });
     assert.match(html(), /01:02/);
     assert.match(html(), /role="meter"/);
     assert.ok(html().includes(signalMap(0).notes[1].text));
     f.session.toggleMenu();
+    assert.ok(html().includes(rule));
     assert.ok(html().includes(signalMap(0).notes[1].text));
     assert.ok(!html().includes(signalMap(0).notes[0].text));
     f.publish({ phase: "lost", collected: 2 });
-    assert.match(html(), /Noční vrátný tě dostihl/);
+    assert.match(html(), /Klíčník tě dostihl/);
     for (const map of SIGNAL_MAPS) {
       const heat = 8 + map.id;
       f.publish({ heat, mapIndex: map.id, tick: 0 });

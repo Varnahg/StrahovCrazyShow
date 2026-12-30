@@ -249,7 +249,7 @@ function joint(scene:Scene,parent:TransformNode,name:string,x:number,y:number,z:
   return node;
 }
 
-/** Noční vrátný. Only distance in the server's horizontal plane drives the
+/** Klíčník. Only distance in the server's horizontal plane drives the
  * pose. A new ground height must still place a motionless actor correctly. */
 export class Collector {
   readonly root:TransformNode;
@@ -262,8 +262,10 @@ export class Collector {
   private readonly right:TransformNode;
   private travelled=0;
   private first=true;
+  private readonly visibleIntensity:number;
 
   constructor(scene:Scene,p:Palette,private readonly light:PointLight) {
+    this.visibleIntensity=light.intensity;
     this.root=new TransformNode("signal:collector",scene);
     this.head=joint(scene,this.root,"receiver",0,SIGNAL_TARGET_Y,0);
     this.torso=joint(scene,this.root,"porter coat",0,0,0);
@@ -295,7 +297,22 @@ export class Collector {
     contact(scene,p,this.root,.86);
   }
 
-  update(state:Grounded<SignalFrame["collector"]>) {
+  update(state:Grounded<SignalFrame["collector"]>, newHeat=false) {
+    if(state.hidden){
+      // The lamp is a scene light, not a child of the silhouette. Leave it
+      // in the material's light list but extinguish it along with the mesh.
+      if(this.root.isEnabled()){
+        this.root.setEnabled(false);
+        this.light.intensity=0;
+      }
+      this.first=true;
+      return;
+    }
+    if(newHeat)this.first=true;
+    if(this.first&&!this.root.isEnabled()){
+      this.root.setEnabled(true);
+      this.light.intensity=this.visibleIntensity;
+    }
     const {x,y=0,z,yaw,frozen}=state;
     const pos=this.root.position;
     if(!this.first&&x===pos.x&&z===pos.z&&(frozen||yaw===this.root.rotation.y)){

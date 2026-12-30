@@ -13,6 +13,7 @@ import { groundRotation } from "../shared/terrain-entities";
 import { CAR_SPAWN } from "../shared/world";
 import type { CarModelController } from "./assets";
 import { writeQuaternion } from "./transform-updates";
+import { createWheelLod } from "./pocket-cpu";
 import { nozzleRims } from "./vehicle-jets";
 import { addFinishUV, coat, Finish } from "./vehicle-finish";
 import { apron, deckLip, rocker, sail } from "./vehicle-profiles";
@@ -1131,11 +1132,7 @@ export function createVehicleFleet(
     const rim=new Panels();
     tyre(rim,model);
     const wheel=rim.mesh(scene,model.name+" · alloy",material);
-    const chooseWheel=wheel.getLOD.bind(wheel);
-    wheel.getLOD=(camera,sphere)=>{
-      const owner=sphere && wheelOwners.get(sphere);
-      return chooseWheel(camera,owner ? owner.getBoundingInfo().boundingSphere : sphere);
-    };
+    wheel.getLOD=createWheelLod(wheel,wheelOwners);
     for(const mesh of [body,far,wheel]) {
       mesh.isVisible=false;
       mesh.receiveShadows=true;

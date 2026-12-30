@@ -13,6 +13,7 @@ const SNAPSHOTS_PER_SECOND = 20;
 const DECISION_INTERVAL = SNAPSHOTS_PER_SECOND / 4;
 const PAUSE_PERIOD = 250;
 const PAUSE_START = PAUSE_PERIOD - 3 * DECISION_INTERVAL;
+export const HUNT_SEEDS = [0x61231, 0x71eb55, 0xd73121] as const;
 
 const distance = (a: SignalPoint, b: SignalPoint) => Math.hypot(a.x - b.x, a.z - b.z);
 const direction = (a: SignalPoint, b: SignalPoint) => Math.atan2(b.x - a.x, b.z - a.z);
@@ -36,7 +37,7 @@ function passGuard(map: SignalMap, p: SignalPoint, heading: number, guard: Signa
   if (d >= 4) return heading;
   const bearing = direction(p, guard);
   const offset = delta(heading - bearing);
-  // 1.15 m contact distance plus one 20 Hz sprint step (0.29 m).
+  // Retain the same clearance for both servers (original contact plus one step).
   const tangent = Math.asin(Math.min(1, 1.45 / d));
   if (Math.abs(offset) >= tangent) return heading;
   const turn = offset < 0 ? -tangent : tangent;
@@ -50,41 +51,60 @@ function approach(note: SignalNote): SignalPoint {
   return { x: note.x + Math.sin(note.yaw), z: note.z + Math.cos(note.yaw) };
 }
 
-function aim(map: SignalMap, p: SignalPlayer, note: SignalNote, collector: SignalPoint) {
+function aim(map: SignalMap, p: SignalPlayer, note: SignalNote, collector: SignalFrame["collector"]) {
   const yaw = direction(p, note);
   const pitch = elevation(map, p, note);
   if (signalPickup(map, { ...p, yaw, pitch }, note))
     return { forward: 0 as const, right: 0 as const, yaw, pitch, sprint: false, pickup: true };
-  const waypoint = signalWaypoint(map, p, approach(note));
-  const heading = passGuard(map, p, direction(p, waypoint), collector);
+  return travel(map, p, approach(note), collector);
+}
+
+function travel(map: SignalMap, p: SignalPlayer, destination: SignalPoint, collector: SignalFrame["collector"]) {
+  const waypoint = signalWaypoint(map, p, destination);
+  const heading = collector.hidden ? direction(p, waypoint) : passGuard(map, p, direction(p, waypoint), collector);
   // Hold a real WASD combination, turning in 45-degree increments relative
   // to the route to keep the guard in view whenever there is a sightline.
-  const offset = Math.round((direction(p, collector) - heading) / (Math.PI / 4)) * Math.PI / 4;
+  const offset = collector.hidden ? 0 : Math.round((direction(p, collector) - heading) / (Math.PI / 4)) * Math.PI / 4;
   return {
     forward: axis(Math.cos(offset)), right: axis(Math.sin(offset)), yaw: heading + offset,
     pitch: 0, sprint: distance(p, waypoint) > 1, pickup: false,
   };
 }
 
-function scenario(mapIndex: number, count: number) {
+function scenario(mapIndex: number, count: number, seed: number) {
   assert(Number.isInteger(count) && count > 0 && count <= SIGNAL_LIMIT);
+  assert(Number.isInteger(seed) && seed >= 0 && seed <= 0xffffffff);
   const map = signalMap(mapIndex);
+  const returns: SignalPoint[] = [];
   let latest!: SignalFrame;
   const manager = new SignalManager((_id, e) => {
     if (e.type === "frame") latest = e.frame;
     else assert.fail("Unexpected reply");
-  }, () => assert.fail("Unexpected return before result"));
+  }, () => assert.fail("Unexpected return before result"), () => seed);
   const send = (slot: number, message: SignalCommand) => manager.handle(String(slot), message);
   for (let i = 0; i < count; ++i) assert(manager.join(String(i), "Simulace"));
   const heat = latest.heat;
   send(0, { type: "map", heat, mapIndex });
   send(0, { type: "start", heat });
   const step = () => {
+    const previous = latest.collector;
     for (let t = 0; t < SIGNAL_HZ / SNAPSHOTS_PER_SECOND; ++t) manager.step();
     assert.equal(latest.mapIndex, mapIndex);
     assert.equal(latest.heat, heat);
     assert(signalFits(map, latest.collector));
     for (const player of latest.players) assert(signalFits(map, player));
+    const guard = latest.collector;
+    if (guard.hidden) {
+      assert(!guard.frozen && latest.players.every(p => p.noise === 0));
+      // On entry there can be two normal steps since the prior publication.
+      if (previous.hidden) assert.equal(distance(previous, guard), 0);
+      else assert(distance(previous, guard) < .3);
+    } else if (previous.hidden) {
+      // The first published sample may be up to two simulation ticks after the return.
+      assert(distance(previous, guard) >= 7.7);
+      assert(latest.players.every(p => !p.alive || distance(p, guard) >= 9.5));
+      returns.push({ x: guard.x, z: guard.z });
+    } else assert(distance(previous, guard) < .5 || latest.tick === SIGNAL_HZ / SNAPSHOTS_PER_SECOND);
     return latest;
   };
   const finish = () => {
@@ -99,11 +119,12 @@ function scenario(mapIndex: number, count: number) {
     manager.dispose();
     return result;
   };
-  return { map, heat, step, send, finish };
+  return { map, heat, step, send, finish, returns };
 }
 
-export function simulateSignal(mapIndex: number, count: number, defend = true) {
-  const { map, heat, send, step, finish } = scenario(mapIndex, count);
+export function simulateSignal(mapIndex: number, count: number, defend: boolean | "watch" = true,
+  seed: number = HUNT_SEEDS[0]) {
+  const { map, heat, send, step, finish, returns } = scenario(mapIndex, count, seed);
   let mask = 0, frozen = 0, seq = 0;
   const taken = Array(count).fill(0) as number[];
   const attribution = new Map<number, number>();
@@ -118,11 +139,22 @@ export function simulateSignal(mapIndex: number, count: number, defend = true) {
     seq++;
     for (const p of frame.players) {
       if (!p.alive) continue;
-      const note = defend && map.notes.find(n => !(mask & (1 << n.id)) &&
-        Math.floor(n.id * count / SIGNAL_PAGES) === p.slot);
+      // The next living member in slot order inherits a caught player's pages.
+      const note = defend === true && map.notes.find(n => {
+        if (mask & (1 << n.id)) return false;
+        let owner = Math.floor(n.id * count / SIGNAL_PAGES);
+        while (!frame.players[owner].alive) owner = (owner + 1) % count;
+        return owner === p.slot;
+      });
+      if (!note && defend === true && distance(p, map.spawns[p.slot]) > 1) {
+        const { pickup, ...input } = travel(map, p, map.spawns[p.slot], frame.collector);
+        send(p.slot, { type: "move", heat, seq, ...input, light: true });
+        continue;
+      }
       if (!note) {
+        const yaw = frame.collector.hidden ? p.yaw : direction(p, frame.collector) + (defend ? 0 : Math.PI);
         send(p.slot, { type: "move", heat, seq, forward: 0, right: 0, sprint: false,
-          yaw: direction(p, frame.collector) + (defend ? 0 : Math.PI), pitch: 0, light: true });
+          yaw, pitch: 0, light: true });
         continue;
       }
       const { pickup, ...input } = aim(map, p, note, frame.collector);
@@ -134,7 +166,7 @@ export function simulateSignal(mapIndex: number, count: number, defend = true) {
     }
   }
   const latest = finish();
-  return { mapIndex, count, defend, phase: latest.phase, mask, taken,
+  return { mapIndex, count, defend, seed, phase: latest.phase, mask, taken, returns,
     seconds: latest.elapsedMs / 1000, frozenSamples: frozen,
     survivors: latest.players.filter(p => p.alive).length };
 }
@@ -205,7 +237,8 @@ function explorer(map: SignalMap, slot: number, turn: 1 | -1) {
         detected |= 1 << note.id;
       }
     }
-    const seen = lit(map, p, latest.collector, SIGNAL_TARGET_Y);
+    if (latest.collector.hidden) lastSight = undefined;
+    const seen = !latest.collector.hidden && lit(map, p, latest.collector, SIGNAL_TARGET_Y);
     if (seen) {
       lastSight = latest.collector;
       sightFrame = frame;
@@ -233,13 +266,16 @@ function explorer(map: SignalMap, slot: number, turn: 1 | -1) {
 }
 
 /** Two courtyard sweeps, without global navigation or prior knowledge of notes. */
-export function exploreSignal(mapIndex: number, turn: 1 | -1, count = 1) {
-  const { map, heat, step, send, finish } = scenario(mapIndex, count);
+export function exploreSignal(mapIndex: number, turn: 1 | -1, count = 1, seed: number = HUNT_SEEDS[0],
+  observe?: (snapshot: Readonly<SignalFrame>) => void) {
+  assert(turn === 1 || turn === -1);
+  const { map, heat, step, send, finish, returns } = scenario(mapIndex, count, seed);
   const opposite = turn === 1 ? -1 : 1;
   const team = Array.from({ length: count }, (_, slot) => explorer(map, slot, slot === 1 ? opposite : turn));
   let detected = 0, pauses = 0, frozen = 0;
   for (let frame = 0; frame < 240 * SNAPSHOTS_PER_SECOND; frame++) {
     const latest = step();
+    observe?.(latest);
     assert.equal(latest.collected & detected, latest.collected);
     if (latest.phase !== "running") break;
     if (latest.collector.frozen) frozen++;
@@ -259,7 +295,7 @@ export function exploreSignal(mapIndex: number, turn: 1 | -1, count = 1) {
   }
   const latest = finish();
   const pages = (mask: number) => map.notes.filter(n => mask & (1 << n.id)).length;
-  return { mapIndex, count, turn, phase: latest.phase, detections: pages(detected), pages: pages(latest.collected),
+  return { mapIndex, count, turn, seed, returns, phase: latest.phase, detections: pages(detected), pages: pages(latest.collected),
     mask: latest.collected, seconds: latest.elapsedMs / 1000, pauses, frozen, alive: count === 1 ? latest.players[0].alive : undefined,
     survivors: latest.players.filter(p => p.alive).length };
 }
@@ -267,9 +303,11 @@ export function exploreSignal(mapIndex: number, turn: 1 | -1, count = 1) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   for (const map of SIGNAL_MAPS) for (let team = 1; team <= SIGNAL_LIMIT; team++) {
     if (process.argv[2] === "--explore") {
-      const attempts = ([1, -1] as const).map(turn => exploreSignal(map.id, turn, team));
+      const attempts = HUNT_SEEDS.flatMap(seed => ([1, -1] as const).map(turn => exploreSignal(map.id, turn, team, seed)));
       for (const attempt of attempts) console.log(JSON.stringify(attempt));
-      if (!attempts.some(a => a.phase === "won")) process.exitCode = 1;
+      if (attempts.some(a => a.phase === "running") ||
+          new Set(attempts.filter(a => a.phase === "won").map(a => a.turn)).size < 2)
+        process.exitCode = 1;
       continue;
     }
     for (const defend of [true, false]) {

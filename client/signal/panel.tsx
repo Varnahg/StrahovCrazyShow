@@ -2,11 +2,15 @@ import { useEffect, useId, useRef, useSyncExternalStore, type ReactNode } from "
 import { SIGNAL_LIMIT, SIGNAL_PAGES } from "../../shared/signal/contract";
 import { SIGNAL_MAPS, signalMap } from "../../shared/signal/maps";
 import { isSignalThreat } from "../../shared/signal/messages";
+import { signalInterference } from "./ambience";
 import type { SignalSession, SignalView } from "./session";
 import "./panel.css";
 
 type Props = { session: SignalSession; view: SignalView };
 const two = (n: number) => String(n).padStart(2, "0");
+const moveAdvice = "Popojdi aspoň o 3 m, ať můžeš Klíčníka znovu zahnat.";
+const repelAdvice = "Dívej se přímo na Klíčníka, dokud nezmizí. Vrátí se odjinud. " +
+  "Kdo Klíčníka zahnal, musí před dalším zahnáním popojít aspoň o 3 m.";
 const clock = (ms: number) => two(Math.floor(ms / 60000)) + ":" + two(Math.floor(ms / 1000) % 60);
 function count(mask: number) {
   let total = 0;
@@ -126,8 +130,8 @@ function GuestBook({ session, view }: Props) {
     {lobby ? <>
       <div className="sf-prologue">
         <p>V knize návštěv je tvoje jméno. Písmo ti ale nepatří.</p>
-        <p>Najdi mezi bloky <strong>osm vzkazů</strong> studentů. Noční vrátný se zastaví, když se na něj
-          díváš přímo. Za zdí se zase rozejde.</p>
+        <p>Najdi mezi bloky <strong>osm vzkazů</strong>. Čím víc obraz zrní, tím blíž je Klíčník.
+          Může být i za tebou. {repelAdvice}</p>
       </div>
       <Places session={session} view={view} />
     </> : <>
@@ -136,11 +140,11 @@ function GuestBook({ session, view }: Props) {
         <span>Vzkazy {count(frame.collected)} / {SIGNAL_PAGES}</span>
         <time>{clock(frame.elapsedMs)}</time>
       </div>
-      <p>{menu ? "Hra běží i při otevřené nabídce. Noční vrátný se může přiblížit." :
+      <p>{menu ? "Hra běží i při otevřené nabídce. " + (view.me.mustMove ? moveAdvice : repelAdvice) :
         won ? (solo ? "Vyhráváš. Z pokoje ti někdo mává. Klíč máš přitom v kapse." :
           "Vyhráli jste. V knize návštěv přibylo pod vašimi jmény ještě jedno.") :
-          (solo ? "Noční vrátný tě dostihl. Na vrátnici už visí tvůj klíč." :
-            "Noční vrátný dostihl i posledního z vás. Všechna světla na koleji zhasla.")}</p>
+          (solo ? "Klíčník tě dostihl. Na vrátnici už visí tvůj klíč." :
+            "Klíčník dostihl i posledního z vás. Všechna světla na koleji zhasla.")}</p>
       <Archive view={view} />
     </>}
     <Roster view={view} />
@@ -166,9 +170,10 @@ function Hud({ session, view }: Props) {
   const { frame, me, target, found, light } = view;
   const collected = count(frame.collected);
   const live = frame.players.reduce((n, p) => n + Number(p.alive), 0);
+  const noise = signalInterference(frame, me);
   return <>
-    {me.alive && <div aria-hidden="true" className="sf-interference" data-idle={me.noise <= 0}
-      style={{ opacity: Math.min(1, Math.max(0, me.noise)) }}><i /></div>}
+    {me.alive && <div aria-hidden="true" className="sf-interference" data-idle={noise === 0}
+      style={{ opacity: noise }}><i /></div>}
     <div className="sf-top">
       <div className="sf-meter">
         <time>{clock(frame.elapsedMs)}</time>
@@ -197,14 +202,17 @@ function Hud({ session, view }: Props) {
         </div>
       </div>
     </>}
+    {me.alive && (me.mustMove ? <p className="sf-cue" role="status">{moveAdvice}</p> :
+      !frame.collector.hidden && frame.collector.frozen &&
+      <p className="sf-cue sf-frozen" role="status">
+        {view.inSight ? "Neuhýbej pohledem, dokud nezmizí."
+          : live > 1 ? "Spoluhráč zahání Klíčníka." : "Klíčník se zastavil."}
+      </p>)}
     <div className="sf-reports">
       {view.error && <p role="alert">{view.error}</p>}
-      {!me.alive ? <p role="status">Noční vrátný tě dostihl.{view.watching && <> Sleduješ hráče {view.watching.name}.</>}</p> :
-        frame.collector.frozen ? <p className="sf-frozen" role="status">
-          {view.inSight ? (me.noise > .65 ? "Stojí přímo před tebou. Nemrkni." : "Noční vrátný stojí. Nespouštěj ho z očí.")
-            : live > 1 ? "Noční vrátný stojí. Vidí ho někdo z týmu." : "Noční vrátný stojí."}
-        </p> :
+      {!me.alive ? <p role="status">Klíčník tě dostihl.{view.watching && <> Sleduješ hráče {view.watching.name}.</>}</p> :
           !view.locked && frame.elapsedMs < 12000 && !found && !view.error &&
+            !frame.collector.frozen && !me.mustMove &&
             <p className="sf-mouse">Kliknutím uzamkneš myš. Rozhlížet se můžeš i tažením.</p>}
       {found && <div className="sf-note" data-threat={isSignalThreat(found.text)} role="status"><b>Vzkaz {two(found.id + 1)}</b>
         <p>{found.text}</p></div>}

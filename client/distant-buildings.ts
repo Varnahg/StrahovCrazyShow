@@ -8,10 +8,12 @@ import earcut from "earcut";
 import { buildingRoofGeometry } from "../shared/building-roofs";
 import { ALL_CAD_BUILDINGS, hasCadBuilding } from "../shared/cad-buildings";
 import { cadLocalToWorld } from "../shared/cad-building-geometry";
-import { landmarkEdges, STADIUM_EAST_PAVILION, STADIUM_PLAN } from "../shared/landmark-reality";
+import { entryForFacade, landmarkEdges, STADIUM_EAST_PAVILION, STADIUM_PLAN } from "../shared/landmark-reality";
 import { buildingBaseHeight, groundHeight, TERRAIN } from "../shared/terrain";
-import { BUILDINGS } from "../shared/world";
-import { CLEAR_BLEND, HorizonAtlas, WORLD_EXTENT, clearFragment } from "./clear-horizon";
+import { BUILDINGS, buildingArchitecture } from "../shared/world";
+import { architectureEdges } from "./architecture-reality";
+import { blockSixTemplate, dormitoryWalls, type BlockSixTemplate, type Elevation } from "./block-six-template";
+import { CLEAR_BLEND, HorizonAtlas, WORLD_EXTENT, clearFragment, flightFragment } from "./clear-horizon";
 import { sightProfile } from "./render-options.mjs";
 import { invalidateTreeDrawRange } from "./tree-draw-cache";
 
@@ -28,19 +30,40 @@ export function distantGeometry(atlas?: HorizonAtlas) {
   return buildDistantGeometry(atlas).data;
 }
 
-function buildDistantGeometry(atlas?: HorizonAtlas) {
+// In the ordinary 475-door world B2–B5 and B7–B10 use B6 glazing on
+// their own OSM footprint. Instancing splits long sides at solid piers.
+// Those splits share one linear mapping, so keep one quad per real edge.
+function dormPanels(template: BlockSixTemplate, points: Point[], id: string) {
+  const edges = architectureEdges(points);
+  const entry = edges.findIndex(e => entryForFacade(id, e.a, e.b));
+  const plan = dormitoryWalls(template, edges, entry);
+  if (!plan) return;
+  const panels = new Map<Point, { face: Elevation; from: number; to: number }>();
+  for (const {edge, face, from, to} of plan.walls) {
+    if (!face) continue;
+    const span = panels.get(edge.a);
+    if (span) span.to = to;
+    else panels.set(edge.a, { face, from, to });
+  }
+  return panels;
+}
+
+function buildDistantGeometry(atlas?: HorizonAtlas, textured = false, sharedDorms = false) {
   const positions: number[] = [], indices: number[] = [], uvs: number[] = [];
+  let template: BlockSixTemplate | undefined;
   function vertex([x,z]: Point, y: number, shade: number, height: number) {
     positions.push(x,y,z);
     uvs.push(shade,height);
   }
   function shell(points: Point[], y: number, base: number, roof: number[] | null = earcut(points.flat()),
-    block?: (typeof ALL_CAD_BUILDINGS)[number]) {
+    block?: (typeof ALL_CAD_BUILDINGS)[number], dormId?: string) {
+    const panels = dormId ? dormPanels(template ??= blockSixTemplate(), points, dormId) : undefined;
     if (roof) {
       const start = positions.length / 3;
-      for (const point of points) {
-        vertex(point,y,.26,1);
-        atlas?.uvs.push(0,0);
+      for (const point of points) vertex(point,y,.26,1);
+      if (atlas) {
+        if (textured) atlas.roof(points);
+        else for (let i=0; i<points.length; i++) atlas.uvs.push(0,0);
       }
       for (const index of roof) indices.push(start + index);
     }
@@ -54,7 +77,10 @@ function buildDistantGeometry(atlas?: HorizonAtlas) {
       vertex(b,loB,shade,0);
       vertex(b,y,shade,1);
       vertex(a,y,shade,1);
-      if (atlas && block) atlas.wall(block,a,b,y,loA,loB);
+      const span = panels?.get(a);
+      if (atlas && span && template)
+        atlas.dormWall(span.face,template[span.face],span.from,span.to,loA-base,loB-base);
+      else if (atlas && block) atlas.wall(block,a,b,y,loA,loB);
       else atlas?.uvs.push(0,0,0,0,0,0,0,0);
       indices.push(i,i+1,i+2,i,i+2,i+3);
     }
@@ -71,7 +97,9 @@ function buildDistantGeometry(atlas?: HorizonAtlas) {
     const roof = buildingRoofGeometry(building,base);
     if (!roof) continue;
     const start = indices.length;
-    shell(roof.points,roof.y,base,roof.indices);
+    const number = sharedDorms && building.height === 18 ? buildingArchitecture(building)?.block : undefined;
+    const dormId = number && number >= 2 && number <= 10 && number !== 6 ? building.id : undefined;
+    shell(roof.points,roof.y,base,roof.indices,undefined,dormId);
     if (building.id === "49379059") {
       // Above covered way 1194949915. Keep the vertex/atlas layout and all
       // other triangle order intact. A race skips just this short prefix.
@@ -224,17 +252,17 @@ const shellClip = `
 
 // Keep x,y,w untouched for true perspective and interpolation across long
 // walls. Only this layer bypasses clipping by the main camera's far plane.
-const vertexSource = (clear:boolean, clip:boolean) => `
+const vertexSource = (clear:boolean, clip:boolean, textured:boolean) => `
 attribute position: vec3f;
 attribute uv: vec2f;${clear ? "\nattribute uv2: vec2f;\nvarying mapUV: vec2f;" : ""}
 uniform worldView: mat4x4f;
 uniform worldViewProjection: mat4x4f;${clip ? "\nattribute shellBound: vec4f;" : ""}
-varying eyePoint: vec3f;
+varying eyePoint: vec3f;${textured ? "\nvarying sitePoint: vec3f;" : ""}
 varying surface: vec2f;
 @vertex
 fn main(input: VertexInputs) -> FragmentInputs {
   let worldPoint = vec4f(vertexInputs.position,1.0);
-  vertexOutputs.eyePoint = (uniforms.worldView * worldPoint).xyz;
+  vertexOutputs.eyePoint = (uniforms.worldView * worldPoint).xyz;${textured ? "\n  vertexOutputs.sitePoint = vertexInputs.position;" : ""}
   vertexOutputs.surface = vertexInputs.uv;${clear ? "\n  vertexOutputs.mapUV = vertexInputs.uv2;" : ""}
   vertexOutputs.position = uniforms.worldViewProjection * worldPoint;
   vertexOutputs.position.z = 0.99 * vertexOutputs.position.w;${clip ? shellClip : ""}
@@ -268,12 +296,24 @@ fn main(input: FragmentInputs) -> FragmentOutputs {
   fragmentOutputs.color = vec4f(mix(uniforms.horizon, tint, fade), 1.0);
 }`;
 
+function localOptions(location: Pick<Location, "hostname" | "search">) {
+  if (["localhost", "127.0.0.1", "[::1]", "::1"].includes(location.hostname.toLowerCase()))
+    return new URLSearchParams(location.search);
+}
+
 export function createDistantBuildings(scene: Scene, camera: Camera) {
   // NearView creates this layer for the WebGPU follow camera only. Move both
   // limits together before the shader captures them, keeping the car margin.
   const profile = sightProfile(globalThis.location);
   const horizon = profile === "horizon";
   const weather = profile === "campus";
+  const textured = weather && scene.getEngine().isWebGPU && scene.activeCamera === camera && camera.name === "follow";
+  const options = textured ? localOptions(globalThis.location) : undefined;
+  const hazeTrial = options?.getAll("inkSky");
+  const lightHaze = hazeTrial?.length === 1 && hazeTrial[0] === "1";
+  // Match Game.instanceDormBlocks even when only the trees are instanced.
+  const instances = options?.get("sceneInstances");
+  const sharedDorms = textured && instances !== "off" && instances !== "trees";
   const clip = weather || profile === "clear-clip";
   const clear = clip || profile === "clear";
   if (profile !== "standard") {
@@ -286,16 +326,18 @@ export function createDistantBuildings(scene: Scene, camera: Camera) {
     if (weather) scene.fogMode = Scene.FOGMODE_EXP;
   }
   const atlas=clear ? new HorizonAtlas() : undefined;
-  const {data, passageCount}=buildDistantGeometry(atlas);
+  const {data, passageCount}=buildDistantGeometry(atlas, textured, sharedDorms);
   const mesh = new Mesh("distant campus",scene);
   data.applyToMesh(mesh);
   if (clip) mesh.setVerticesData("shellBound", shellBounds(data), false, 4);
+  const fragment = textured ? flightFragment(lightHaze)
+    : clear ? clearFragment : fragmentSource(horizon ? HORIZON_RISE : 0.04);
   const material = new ShaderMaterial("distant campus tint",scene,{
-    vertexSource:vertexSource(clear,clip),fragmentSource:clear ? clearFragment : fragmentSource(horizon ? HORIZON_RISE : 0.04),
+    vertexSource:vertexSource(clear,clip,textured),fragmentSource:fragment,
   },{
     shaderLanguage:ShaderLanguage.WGSL,
     attributes:clip ? ["position","uv","uv2","shellBound"] : clear ? ["position","uv","uv2"] : ["position","uv"],
-    ...(clear ? {samplers:["campusMap"]} : {}),
+    ...(clear ? {samplers:textured ? ["campusMap","flightMap"] : ["campusMap"]} : {}),
     uniforms:["worldView","worldViewProjection","projection","horizon","fogEnd","farPlane","extent"],
   });
   material.backFaceCulling = false;
@@ -304,12 +346,17 @@ export function createDistantBuildings(scene: Scene, camera: Camera) {
     .setFloat("farPlane",camera.maxZ).setFloat("extent",clear ? WORLD_EXTENT : horizon ? EXTENDED_RANGE : DISTANT_RANGE);
   const map=atlas?.texture(scene);
   if (map) material.setTexture("campusMap",map);
+  const detail = textured ? atlas?.flightTexture(scene) : undefined;
+  if (detail) material.setTexture("flightMap",detail);
   mesh.material = material;
   mesh.applyFog = weather;
   mesh.isPickable = false;
   mesh.metadata = { shadowCaster:false, depthCaster:false };
   if (atlas) mesh.metadata.clearHorizon=atlas.stats;
+  if (detail) mesh.metadata.flightSurfaces = true;
+  if (atlas?.dormStats.panels) mesh.metadata.dormPanels = atlas.dormStats.panels;
   if (clip) mesh.metadata.horizonClip = true;
+  if (lightHaze) mesh.metadata.inkSky = true;
   mesh.alwaysSelectAsActiveMesh = true;
   mesh.freezeWorldMatrix();
   const state = passages.get(scene) ?? {layers: new Map<Mesh, number>(), visits: 0};
@@ -326,6 +373,7 @@ export function createDistantBuildings(scene: Scene, camera: Camera) {
     scene.onBeforeCameraRenderObservable.remove(before);
     material.dispose();
     map?.dispose();
+    detail?.dispose();
   });
   return mesh;
 }
