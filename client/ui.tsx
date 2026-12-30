@@ -1,4 +1,5 @@
 import { HudIcon } from "./hud-icons";
+import { GameFullscreen } from "./game-fullscreen";
 import { RacePanel } from "./race/panel";
 import "./race/race.css";
 import { RaceSession } from "./race/session";
@@ -1835,6 +1836,8 @@ export function App() {
                   t("náhled světla · Praha")}
             </small>
           </span>
+          <GameFullscreen canvas={canvas} game={game}
+            visible={ready && !chatOtherUiOpen.current && chatMode === "idle" && !game.current?.terrainReview} />
           <button
             className="profile-button"
             aria-label={t("Tvoje postava")}
@@ -3240,6 +3243,7 @@ const WEATHER_PREVIEW_DESCRIPTIONS: Record<WeatherScenarioId, string> = {
   "snow-light": "Řídké pomalé vločky bez sněhové pokrývky.",
   snow: "Sněhové vločky unášené větrem.",
   "snow-heavy": "Husté sněžení s velmi krátkou dohledností.",
+  blizzard: "Poryvy západního větru ženou sníh přes cestu. Dohlednost klesá na 180 m.",
   "snow-grains": "Jemné drobné sněhové částice.",
   "snow-showers": "Sněžení pod roztrhanými mraky.",
   mixed: "Déšť a sněhové vločky padají společně.",

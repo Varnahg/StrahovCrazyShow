@@ -1,4 +1,5 @@
 import { AuthoredLightPreparation } from "./authored-light-preparation";
+import { TouchControls } from "./touch/controls";
 import type { RaceSession } from "./race/session";
 import { RaceTelemetry } from "./race/telemetry";
 import type { SignalSession } from "./signal/session";
@@ -520,6 +521,7 @@ export class Game {
   setUiModal(blocked: boolean) {
     this.uiModal = blocked;
     if (blocked) this.blur();
+    this.touch?.refresh();
   }
   selectTarget(selection: WorldSelection | null) {
     this.selectedTarget = selection;
@@ -583,6 +585,7 @@ export class Game {
   private eyeLook?: FirstPersonLook;
   vehicleCameraSnap = false;
   alignVehicleCamera(driverView = false) {
+    this.touch?.refresh();
     if (this.pointerPress || this.orbiting) this.cancelDrag();
     if (this.mouseLook) this.mouseLook.release();
     else if (this.canvas && globalThis.document?.pointerLockElement === this.canvas) document.exitPointerLock();
@@ -607,6 +610,7 @@ export class Game {
   }
   quality: RenderQuality = "medium";
   keys = new Set<string>();
+  private touch?: TouchControls;
   avatars = new Map<string, Avatar>();
   yaw = Math.PI;
   pitch = 0.28;
@@ -1085,6 +1089,8 @@ export class Game {
     attempt("mesh-draw-measurement", () => this.meshDrawProfile?.dispose());
     attempt("benchmark", () => benchmark?.profile.dispose());
     attempt("held-input", () => this.blur());
+    attempt("touch-controls", () => this.touch?.dispose());
+    this.touch = undefined;
     attempt("ui", () => this.onRendererFailure?.(message));
     attempt("notice", () => this.notice(message));
   }
@@ -1484,6 +1490,7 @@ export class Game {
         undefined, this.engine.isWebGPU ? this.compilationProfile : undefined, fixedLightTrial, pipelineOwners);
     }
     limitGameplay(this.engine);
+    if (this.canvas.parentElement) this.touch = TouchControls.attach(this);
     this.engine.runRenderLoop(() => this.frame());
   }
   /** Visible controls for reproducible render isolation in a separate local QA
@@ -2652,6 +2659,7 @@ export class Game {
     if (!this.disposed && !this.rendererFailed) this.engine.resize();
   };
   private clearHeldInput() {
+    this.touch?.reset();
     this.eyeLook?.reset();
     this.mouseLook?.release();
     this.glanceYaw = this.glancePitch = 0;
@@ -2680,6 +2688,7 @@ export class Game {
       this.blur();
   };
   keyDown = (e: KeyboardEvent) => {
+    if (e.code === "F11") return;
     if (this.race?.isActive() || this.signal?.isActive()) return;
     if (textEntryTarget(e.target) || e.defaultPrevented) return;
     if (this.uiModal && (e.target as Element | null)?.closest?.("[data-player-chat]")) return;
@@ -2758,9 +2767,16 @@ export class Game {
   };
   contextMenu = (e: MouseEvent) => e.preventDefault();
   pointerDown = (e: PointerEvent) => {
+    const finger = e.pointerType === "touch";
     if (!this.ready || this.terrainReview || this.uiModal || this.respawnPending ||
-        e.isPrimary === false || (e.button !== 0 && e.button !== 2))
+        (finger ? this.pointerPress : e.isPrimary === false) || (e.button !== 0 && e.button !== 2))
       return;
+    // The primary contact can already be on the movement pad. Only the
+    // first finger on the canvas owns the view, regardless of contact order.
+    if (finger) {
+      e.preventDefault();
+      this.canvas.setPointerCapture(e.pointerId);
+    }
     const mouse = e.pointerType === "mouse";
     if (this.actor.vehicle && this.driverView) {
       if (mouse && e.button === 0) return this.cockpitMouseDown(e);
@@ -2886,6 +2902,7 @@ export class Game {
   };
   moveCamera = (e: MouseEvent) => {
     if (this.terrainReview || this.race?.isActive() || this.signal?.isActive()) return;
+    const finger = "pointerType" in e && e.pointerType === "touch";
     let deltaX = e.movementX,
       deltaY = e.movementY;
     if (this.pointerPress) {
@@ -2901,7 +2918,7 @@ export class Game {
       );
       if (distance > POINTER_CLICK_SLOP) this.pointerPress.moved = true;
       if (
-        !this.footFirstPerson &&
+        (!this.footFirstPerson || finger) &&
         !this.uiModal &&
         pointerOrbits(this.pointerPress.button, distance)
       ) {
@@ -2916,6 +2933,10 @@ export class Game {
       (document.pointerLockElement === this.canvas || this.orbiting)
     ) {
       this.lastCameraInput = performance.now();
+      if (finger && this.touch) {
+        deltaX *= 2.5;
+        deltaY *= 2.5;
+      }
       if (this.footFirstPerson && this.ready && !this.graphicsApplying && !this.respawnPending &&
           document.pointerLockElement === this.canvas) {
         (this.eyeLook ??= new FirstPersonLook()).begin(this.yaw, this.pitch);
@@ -3095,23 +3116,25 @@ export class Game {
     }
     this.accumulator += dt;
     const inputAllowed = !this.graphicsApplying;
+    const keys = this.touch?.keys ?? this.keys;
     const forward =
-        (inputAllowed && (this.keys.has("KeyW") || this.keys.has("ArrowUp")) ? 1 : 0) -
-        (inputAllowed && (this.keys.has("KeyS") || this.keys.has("ArrowDown")) ? 1 : 0),
+        (inputAllowed && (keys.has("KeyW") || keys.has("ArrowUp")) ? 1 : 0) -
+        (inputAllowed && (keys.has("KeyS") || keys.has("ArrowDown")) ? 1 : 0),
       side =
-        (inputAllowed && (this.keys.has("KeyD") || this.keys.has("ArrowRight")) ? 1 : 0) -
-        (inputAllowed && (this.keys.has("KeyA") || this.keys.has("ArrowLeft")) ? 1 : 0);
+        (inputAllowed && (keys.has("KeyD") || keys.has("ArrowRight")) ? 1 : 0) -
+        (inputAllowed && (keys.has("KeyA") || keys.has("ArrowLeft")) ? 1 : 0);
     const makeInput = (seq: number): Input => {
-      const jumpDown = inputAllowed && this.keys.has("Space");
+      const jumpDown = inputAllowed && keys.has("Space");
+      const jumpTap = inputAllowed && this.touch?.input.takeJump();
       const input = canonicalInput({
         ...movementFromKeys(forward, side, this.yaw, this.actor.vehicle),
         yaw: this.yaw,
         roll: inputAllowed && this.actor.vehicle
-          ? this.keys.has("KeyQ") ? -1 : this.keys.has("KeyX") ? 1 : undefined
+          ? keys.has("KeyQ") ? -1 : keys.has("KeyX") ? 1 : undefined
           : undefined,
-        jump: this.actor.vehicle ? jumpDown : jumpDown && !this.jumpWasDown,
+        jump: this.actor.vehicle ? jumpDown : !!jumpTap || (jumpDown && !this.jumpWasDown),
         seq,
-        run: inputAllowed && (this.keys.has("ShiftLeft") || this.keys.has("ShiftRight")),
+        run: inputAllowed && (keys.has("ShiftLeft") || keys.has("ShiftRight")),
         vehicle: this.actor.vehicle,
       })!;
       this.jumpWasDown = jumpDown;
@@ -3383,9 +3406,10 @@ export class Game {
     if (!raceCar && this.carFleet?.updateLights) {
       let braking: boolean | undefined;
       if (this.actor.vehicle) {
-        const pedal = Number(this.keys.has("KeyW") || this.keys.has("ArrowUp")) -
-          Number(this.keys.has("KeyS") || this.keys.has("ArrowDown"));
-        braking = driverBrakeLight(this.actor.speed, pedal, this.keys.has("Space"), !!this.actor.car?.flying);
+        const keys = this.touch?.keys ?? this.keys;
+        const pedal = Number(keys.has("KeyW") || keys.has("ArrowUp")) -
+          Number(keys.has("KeyS") || keys.has("ArrowDown"));
+        braking = driverBrakeLight(this.actor.speed, pedal, keys.has("Space"), !!this.actor.car?.flying);
       }
       this.carFleet.updateLights(lighting.night, this.camera.position, time * 1000, braking);
     }
@@ -4021,7 +4045,7 @@ export class Game {
     this.audio?.update(dt, {
       player: this.localPlayer, renderPosition, grounded: this.actor.grounded,
       car: this.actor.vehicle ? this.actor.car : undefined,
-      camera: this.camera, cockpit: this.actor.vehicle && this.driverView, keys: this.keys,
+      camera: this.camera, cockpit: this.actor.vehicle && this.driverView, keys: this.touch?.keys ?? this.keys,
       traffic: this.sim.trafficCache, velocities: this.sim.trafficVelocities,
       doors: this.doorSnapshot, doorDefinitions: CAD_DOOR_DEFINITIONS,
       rain: this.effectiveWeather?.rain,
@@ -4422,6 +4446,7 @@ export class Game {
     }
     if (performance.now() - this.lastStats > 200) {
       this.lastStats = performance.now();
+      this.touch?.refresh();
       const driven = this.actor.vehicle ? this.actor.car : undefined;
       const nearby = this.actor.vehicle ? undefined : this.sim.nearestCar?.(pos);
       let hint = this.actor.vehicle
@@ -4465,7 +4490,7 @@ export class Game {
         driveSuspended: this.driveSuspended,
         flashlight: this.flashlightOn,
         zone,
-        hint: localizeText(hint),
+        hint: this.touch?.keys ? localizeText(hint).replace(/^(E|Mezerník|Space) · | · E$/u, "") : localizeText(hint),
         rendering: this.renderingSnapshot,
         gpu: this.gpu,
         cpuFrameMs: this.lastCpuFrameMs ?? null,
@@ -4494,6 +4519,8 @@ export class Game {
   }
   dispose() {
     if (this.disposed) return;
+    this.touch?.dispose();
+    this.touch = undefined;
     // The UI can detach the Game before RaceSession.close calls switchWorld.
     this.raceTelemetry?.close();
     this.raceTelemetry = undefined;

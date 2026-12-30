@@ -10,8 +10,14 @@ export class SignalControls {
   pitch = 0;
   light = true;
   private keys = new Set<string>();
+  private touch?: Set<string>;
   private dirty = true;
   private sentAt = -Infinity;
+
+  setTouch(keys?: Set<string>) {
+    this.touch = keys;
+    this.dirty = true;
+  }
 
   reset(player: SignalPlayer) {
     this.clear();
@@ -23,6 +29,7 @@ export class SignalControls {
 
   clear() {
     this.keys.clear();
+    this.touch?.clear();
     this.dirty = true;
   }
 
@@ -52,11 +59,11 @@ export class SignalControls {
 
   /** Force only for an immediate stop or to establish the pose before E. */
   read(nowMs: number, force = false): SignalControl | undefined {
-    const interval = this.dirty || this.keys.size ? 40 : 150;
+    const k = this.touch ?? this.keys;
+    const interval = this.dirty || k.size ? 40 : 150;
     if (!force && nowMs - this.sentAt < interval - 1e-6) return;
     this.sentAt = nowMs;
     this.dirty = false;
-    const k = this.keys;
     return {
       forward: axis(k.has("KeyW") || k.has("ArrowUp"), k.has("KeyS") || k.has("ArrowDown")),
       right: axis(k.has("KeyD") || k.has("ArrowRight"), k.has("KeyA") || k.has("ArrowLeft")),
@@ -93,7 +100,8 @@ export class SignalPointer {
   get locked() { return this.canvas.ownerDocument.pointerLockElement === this.canvas; }
 
   private down = (e: PointerEvent) => {
-    if (!this.allowed() || e.isPrimary === false || (e.button !== 0 && e.button !== 2)) return;
+    if (!this.allowed() || (e.isPrimary === false && e.pointerType !== "touch") ||
+        (e.button !== 0 && e.button !== 2)) return;
     e.preventDefault();
     e.stopPropagation();
     this.gesture();
@@ -111,7 +119,8 @@ export class SignalPointer {
     drag.distance += Math.abs(dx) + Math.abs(dy);
     drag.x = e.clientX;
     drag.y = e.clientY;
-    this.controls.look(dx, dy);
+    const gain = e.pointerType === "touch" ? 2.5 : 1;
+    this.controls.look(dx * gain, dy * gain);
   };
 
   private lockedMove = (e: MouseEvent) => {

@@ -66,7 +66,7 @@ void main(void) {
   vSkyRay=(world*vec4(position,1.0)).xyz-skyObserver;
   gl_Position=worldViewProjection*vec4(position,1.0);
   // Celestial geometry sets angular size only: every piece of scenery, even
-  // beyond the 420m placement sphere, must be able to occlude a distant body.
+  // beyond the placement sphere, must be able to occlude a distant body.
   gl_Position.z=farDepth*gl_Position.w;
 }`;
 Effect.ShadersStore.strahovSunFragmentShader = `
@@ -245,9 +245,9 @@ export class SkyWeatherController {
     mesh: Mesh,
     body: { x: number; y: number; z: number; angularDiameter: number },
     observer: { x: number; y: number; z: number },
+    distance: number,
     scale = 1,
   ) {
-    const distance = 420;
     this.direction.set(body.x, body.y, body.z);
     Vector3.CrossToRef(this.direction, this.worldUp, this.right);
     if (this.right.lengthSquared() < 1e-8) this.right.set(1, 0, 0);
@@ -297,10 +297,14 @@ export class SkyWeatherController {
     this.state.instant = input.instant;
     const { sun, moon } = this.state;
     // Update the camera matrix now: yesterday's globalPosition would create parallax while walking.
-    this.scene.activeCamera?.getWorldMatrix();
-    const observer = this.scene.activeCamera?.globalPosition ?? input.player;
-    const sunUp = this.placeDisc(this.sunDisc, sun, observer, 6),
-      moonUp = this.placeDisc(this.moonDisc, moon, observer);
+    const camera = this.scene.activeCamera;
+    camera?.getWorldMatrix();
+    const observer = camera?.globalPosition ?? input.player;
+    // Babylon culls geometry before the sky shader assigns far depth. Keep
+    // the planes in the active frustum and scale their angular sizes with it.
+    const distance = camera && camera.maxZ > 0 ? Math.min(420, camera.maxZ * .5) : 420;
+    const sunUp = this.placeDisc(this.sunDisc, sun, observer, distance, 6),
+      moonUp = this.placeDisc(this.moonDisc, moon, observer, distance);
     this.observer.set(observer.x, observer.y, observer.z);
     this.sunDisc.setEnabled(sun.altitude > -sun.angularDiameter / 2);
     this.moonDisc.setEnabled(

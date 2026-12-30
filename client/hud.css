@@ -9,8 +9,9 @@
   --hud-above: calc(var(--hud-bottom) + 64px);
   font-family: var(--jantar-font);
 }
+.game-shell:fullscreen { width: 100%; height: 100%; }
 .game-shell :is(h1, h2, h3) { font-family: inherit; }
-.game-shell :is(.world-status, .game-top .weather, .game-top .clock, .profile-button,
+.game-shell :is(.world-status, .game-top .weather, .game-top .clock, .profile-button, .game-fullscreen,
     .dock.world-dock, .controls.world-keybar, .hud-flashlight, .location-pill,
     .drive-hud, .player-chat-idle),
 .game-shell[data-driving] :is(.interaction, .toast) {
@@ -30,7 +31,7 @@
     .hud-flashlight, .location-pill, .drive-hud, .interaction, .toast, .player-chat-idle) {
   text-shadow: var(--hud-outline);
 }
-.game-shell[data-hud-background="light"] :is(.world-dock, .hud-flashlight) .hud-icon {
+.game-shell[data-hud-background="light"] :is(.world-dock, .hud-flashlight, .game-fullscreen) .hud-icon {
   filter: drop-shadow(0 1px 1px black) drop-shadow(0 0 2px black);
 }
 .game-shell .game-top {
@@ -59,13 +60,25 @@
   background: transparent;
 }
 .game-shell .top-right { gap: 8px; min-width: 0; }
-.game-shell .top-right .profile-button {
+.game-shell .top-right :is(.profile-button, .game-fullscreen) {
   flex: none;
   width: 40px;
   height: 40px;
-  border-radius: 50%;
   font-size: var(--ui-control);
 }
+.game-shell .top-right .profile-button { border-radius: 50%; }
+.game-shell .game-fullscreen {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  touch-action: manipulation;
+}
+.game-shell .game-fullscreen:is(:hover, :focus-visible, [aria-pressed="true"]) {
+  color: var(--jantar-accent);
+  border-color: currentColor;
+  background: #482b19dc;
+}
+.game-shell .game-fullscreen:focus-visible { outline: 2px solid var(--jantar-accent); outline-offset: 2px; }
 .game-shell .top-right :is(.weather, .clock) {
   padding: 5px 10px;
   font-size: var(--ui-control);
@@ -184,7 +197,7 @@
   gap: 2px;
 }
 .game-shell[data-hud-details="essential"] .hud-flashlight { right: calc(var(--hud-edge) + 110px); }
-.game-shell[data-hud-details="essential"] .top-right > :not(.profile-button),
+.game-shell[data-hud-details="essential"] .top-right > :not(.profile-button, .game-fullscreen),
 .game-shell:not([data-driving="foot"]) .hud-flashlight { display: none; }
 .game-shell[data-driving] .interaction {
   left: 50%;
@@ -397,6 +410,8 @@
     justify-self: start;
   }
   .game-shell .top-right { display: contents; }
+  .game-shell .game-top:has(.game-fullscreen) { grid-template-columns: minmax(0, 1fr) 40px 40px; }
+  .game-shell .top-right .game-fullscreen { grid-column: 2; grid-row: 1; }
   .game-shell .top-right .profile-button { grid-column: 3; grid-row: 1; }
   .game-shell .top-right .clock {
     grid-column: 1 / -1;

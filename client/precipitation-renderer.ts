@@ -23,9 +23,11 @@ export const PRECIPITATION_BUDGET = Object.freeze({
   high: 2048,
 });
 const CAPACITY = PRECIPITATION_BUDGET.high;
+// Spend the existing budget near the eye line. The anchor is the actor,
+// not the camera, so the top still covers the raised chase view.
 const RADIUS = 10,
-  BOTTOM = -2,
-  TOP = 10,
+  BOTTOM = -1,
+  TOP = 6,
   HEIGHT = TOP - BOTTOM;
 // All flutter/rotation frequencies are multiples of .05, so this wrap is continuous.
 const MOTION_PERIOD = Math.PI * 40;
@@ -39,7 +41,21 @@ const clamp = (n: number, low = 0, high = 1) =>
 const wrap = (n: number, low: number, size: number) =>
   ((((n - low) % size) + size) % size) + low;
 type PrecipitationWeather = Parameters<typeof precipitationAppearance>[0] &
-  Pick<Partial<Weather>, "visibility">;
+  Pick<Partial<Weather>, "visibility" | "preview" | "wind" | "windGust">;
+
+// Only the authored storm supplies a waveform. Live gust reports are maxima
+// over a period, not the current instantaneous wind. Both frequencies tile
+// MOTION_PERIOD. Compute once per frame for the CPU drift and shader streak.
+function gustScale(weather: PrecipitationWeather, time: number, wind: PrecipitationFrame["wind"]) {
+  const mean = finite(weather.wind);
+  const peak = finite(weather.windGust, mean);
+  if (mean <= 0 || peak <= mean) return 1;
+  const pulse = 0.5 + 0.5 * Math.sin(1.35 * time + 0.9 * Math.sin(2.1 * time));
+  const scale = 1 + clamp(peak / mean - 1) * pulse * pulse;
+  // The smoothed vector may still carry a stronger previous weather state.
+  const speed = Math.hypot(wind.x, wind.z);
+  return speed * scale > peak ? peak / speed : scale;
+}
 
 export type PrecipitationFrame = Readonly<{
   dt: number;
@@ -86,6 +102,10 @@ export function projectedPrecipitationVelocityToRef(
   return true;
 }
 
+// Limit the apparent half-size in fractions of the half-height of the view.
+// One unit in view space projects to projection[1][1] / clip.w in NDC.
+// The distant floor keeps subpixel drops legible. The near cap keeps flakes
+// and rain out of the driver's face. Neither changes center, depth or count.
 const glslVertex = `
 precision highp float;
 attribute vec3 position;
@@ -96,6 +116,7 @@ uniform mat4 view;
 uniform mat4 projection;
 uniform vec2 wind;
 uniform float motionTime;
+uniform float rainFootprint;
 varying vec2 vCorner;
 varying float vKind;
 varying float vFade;
@@ -105,13 +126,18 @@ void main() {
   vec4 center = worldView * vec4(position, 1.0);
   vec4 clipCenter = projection * center;
   float projectionFade = clipCenter.w > ${MIN_CLIP_W} && clipCenter.w < 1000000.0 ? 1.0 : 0.0;
+  float span = clamp(clipCenter.w / max(abs(projection[1][1]), .00001), .001, 18.0);
   vec2 offset = corner * shape.xy;
-  if (shape.z == 1.0) {
+  bool flake = shape.z == 1.0;
+  if (flake) {
+    offset *= min(.021*span/shape.x, max(1.7, .62*span));
     float phase = motionTime * .35 + shape.x * 991.0 + shape.w;
-    offset.x *= .65 + .35 * abs(cos(motionTime * .65 + shape.w * 3.0));
+    offset.x *= .78 + .22 * abs(cos(motionTime * .65 + shape.w * 3.0));
     offset = vec2(offset.x*cos(phase)-offset.y*sin(phase), offset.x*sin(phase)+offset.y*cos(phase));
-  } else if (shape.z == 0.0 || shape.z == 3.0) {
-    vec3 velocity = vec3(wind.x*.55, -shape.w, wind.y*.55);
+  }
+  if (shape.z == 0.0 || shape.z == 3.0 || (flake && dot(wind,wind) > 36.0)) {
+    vec2 drift = wind * (flake ? .8 : .55);
+    vec3 velocity = vec3(drift.x, -shape.w, drift.y);
     vec4 clipVelocity = projection * (view * vec4(velocity, 0.0));
     vec2 projectionScale = vec2(projection[0][0], projection[1][1]);
     vec2 flow = vec2(0.0);
@@ -121,12 +147,19 @@ void main() {
     float projected = length(flow);
     if (!(projected >= 0.0 && projected < ${MAX_PROJECTED_FLOW}.0)) { flow = vec2(0.0); projected = 0.0; projectionFade = 0.0; }
     vec2 tangent = projected > .0001 ? flow/projected : vec2(0.0, -1.0);
-    float extent = min(${MAX_STREAK_EXTENT},max(shape.x, shape.y * projected / max(length(velocity), .0001)));
-    offset = vec2(-tangent.y, tangent.x) * corner.x * shape.x + tangent * corner.y * extent;
+    if (flake) {
+      float sweep = smoothstep(6.0,17.0,length(wind)) * smoothstep(1.0,10.0,projected);
+      offset += tangent * dot(offset,tangent) * (1.8*sweep);
+    } else {
+      float floorWidth = shape.z == 0.0 ? rainFootprint : .50;
+      float width = min(.006*span,shape.x*max(1.15,floorWidth*span));
+      float extent = min(min(${MAX_STREAK_EXTENT},.14*span),max(width, shape.y * projected / max(length(velocity), .0001)));
+      offset = vec2(-tangent.y, tangent.x) * corner.x * width + tangent * corner.y * extent;
+    }
   }
   float edge = min(min(${RADIUS}.0-abs(position.x), ${RADIUS}.0-abs(position.z)), min(position.y-(${BOTTOM}.0), ${TOP}.0-position.y));
   vDistance = length(center.xyz);
-  vFade = projectionFade * smoothstep(0.0, 2.0, edge) * smoothstep(.6, 1.8, vDistance) * (1.0-smoothstep(18.0, 28.0, vDistance));
+  vFade = projectionFade * smoothstep(0.0, 1.4, edge) * smoothstep(1.1, 2.1, vDistance) * (1.0-smoothstep(18.0, 28.0, vDistance));
   vCorner = corner;
   vKind = shape.z;
   center.xy += offset;
@@ -142,23 +175,27 @@ varying float vFade;
 varying float vDistance;
 void main() {
   float r2 = dot(vCorner, vCorner);
+  // Recover the discrete family after floating-point raster interpolation.
+  float kind = floor(vKind + .5);
   float mask;
   float opacity;
   vec3 color;
-  if (vKind == 1.0) {
+  if (kind == 1.0) {
     float contour = r2 + .16 * vCorner.x * (vCorner.x*vCorner.x-3.0*vCorner.y*vCorner.y);
-    mask = 1.0-smoothstep(.10, 1.0, contour);
-    opacity = .32 + .42*illumination;
-    color = mix(vec3(.42,.45,.51), vec3(.96,.97,.99), illumination);
-  } else if (vKind == 2.0) {
+    mask = 1.0-smoothstep(.27, 1.0, contour);
+    opacity = .53 + .40*illumination;
+    color = mix(vec3(.39,.45,.56), vec3(.98,.99,1.0), min(1.0,illumination*1.9));
+    color *= 1.0-.55*smoothstep(.28,.80,contour+.18*vCorner.y);
+  } else if (kind == 2.0) {
     mask = 1.0-smoothstep(.40, 1.0, r2);
     opacity = .38 + .42*illumination;
     float sheen = .72 + .28*max(0.0, 1.0-length(vCorner-vec2(-.25,.35)));
     color = mix(vec3(.40,.44,.49), vec3(.88,.94,1.0), illumination)*sheen;
   } else {
-    mask = (1.0-smoothstep(.15,1.0,abs(vCorner.x))) * (1.0-smoothstep(.5,1.0,abs(vCorner.y)));
-    opacity = .13 + .31*illumination;
-    color = mix(vec3(.27,.32,.39), vec3(.65,.76,.87), illumination);
+    mask = (1.0-smoothstep(.35,1.0,abs(vCorner.x))) * smoothstep(-1.0,.62,vCorner.y) * (1.0-smoothstep(.68,1.0,vCorner.y));
+    opacity = .28 + .36*illumination;
+    color = mix(vec3(.31,.38,.50), vec3(.85,.92,1.0), min(1.0,illumination*1.7));
+    color *= 1.0-.80*smoothstep(.06,.45,vCorner.x);
   }
   float alpha = mask * opacity * vFade * exp(-extinction*vDistance);
   if (alpha < .003) discard;
@@ -173,6 +210,7 @@ uniform view: mat4x4f;
 uniform projection: mat4x4f;
 uniform wind: vec2f;
 uniform motionTime: f32;
+uniform rainFootprint: f32;
 varying vCorner: vec2f;
 varying vKind: f32;
 varying vFade: f32;
@@ -186,13 +224,18 @@ fn main(input: VertexInputs) -> FragmentInputs {
   let clipCenter = uniforms.projection * center;
   var projectionFade = 0.0;
   if (clipCenter.w > ${MIN_CLIP_W} && clipCenter.w < 1000000.0) { projectionFade = 1.0; }
+  let span = clamp(clipCenter.w / max(abs(uniforms.projection[1][1]), .00001), .001, 18.0);
   var offset = corner * shape.xy;
-  if (shape.z == 1.0) {
+  let flake = shape.z == 1.0;
+  if (flake) {
+    offset *= min(.021*span/shape.x, max(1.7, .62*span));
     let phase = uniforms.motionTime * .35 + shape.x * 991.0 + shape.w;
-    offset.x *= .65 + .35 * abs(cos(uniforms.motionTime * .65 + shape.w * 3.0));
+    offset.x *= .78 + .22 * abs(cos(uniforms.motionTime * .65 + shape.w * 3.0));
     offset = vec2f(offset.x*cos(phase)-offset.y*sin(phase), offset.x*sin(phase)+offset.y*cos(phase));
-  } else if (shape.z == 0.0 || shape.z == 3.0) {
-    let velocity = vec3f(uniforms.wind.x*.55, -shape.w, uniforms.wind.y*.55);
+  }
+  if (shape.z == 0.0 || shape.z == 3.0 || (flake && dot(uniforms.wind,uniforms.wind) > 36.0)) {
+    let drift = uniforms.wind * select(.55,.8,flake);
+    let velocity = vec3f(drift.x, -shape.w, drift.y);
     let clipVelocity = uniforms.projection * (uniforms.view * vec4f(velocity, 0.0));
     let projectionScale = vec2f(uniforms.projection[0][0],uniforms.projection[1][1]);
     var flow = vec2f(0.0);
@@ -203,13 +246,20 @@ fn main(input: VertexInputs) -> FragmentInputs {
     if (!(projected >= 0.0 && projected < ${MAX_PROJECTED_FLOW}.0)) { flow = vec2f(0.0); projected = 0.0; projectionFade = 0.0; }
     var tangent = vec2f(0.0,-1.0);
     if (projected > .0001) { tangent = flow/projected; }
-    let extent = min(${MAX_STREAK_EXTENT},max(shape.x, shape.y * projected / max(length(velocity), .0001)));
-    offset = vec2f(-tangent.y,tangent.x) * corner.x * shape.x + tangent * corner.y * extent;
+    if (flake) {
+      let sweep = smoothstep(6.0,17.0,length(uniforms.wind)) * smoothstep(1.0,10.0,projected);
+      offset += tangent * dot(offset,tangent) * (1.8*sweep);
+    } else {
+      let floorWidth = select(.50,uniforms.rainFootprint,shape.z == 0.0);
+      let width = min(.006*span,shape.x*max(1.15,floorWidth*span));
+      let extent = min(min(${MAX_STREAK_EXTENT},.14*span),max(width, shape.y * projected / max(length(velocity), .0001)));
+      offset = vec2f(-tangent.y,tangent.x) * corner.x * width + tangent * corner.y * extent;
+    }
   }
   let edge = min(min(${RADIUS}.0-abs(position.x), ${RADIUS}.0-abs(position.z)), min(position.y-(${BOTTOM}.0), ${TOP}.0-position.y));
   let distance = length(center.xyz);
   vertexOutputs.vDistance = distance;
-  vertexOutputs.vFade = projectionFade * smoothstep(0.0,2.0,edge) * smoothstep(.6,1.8,distance) * (1.0-smoothstep(18.0,28.0,distance));
+  vertexOutputs.vFade = projectionFade * smoothstep(0.0,1.4,edge) * smoothstep(1.1,2.1,distance) * (1.0-smoothstep(18.0,28.0,distance));
   vertexOutputs.vCorner = corner;
   vertexOutputs.vKind = shape.z;
   center = vec4f(center.xy + offset, center.zw);
@@ -225,25 +275,27 @@ varying vDistance: f32;
 @fragment
 fn main(input: FragmentInputs) -> FragmentOutputs {
   let corner = fragmentInputs.vCorner;
-  let kind = fragmentInputs.vKind;
+  let kind = floor(fragmentInputs.vKind + .5);
   let r2 = dot(corner,corner);
   var mask: f32;
   var opacity: f32;
   var color: vec3f;
   if (kind == 1.0) {
     let contour = r2 + .16*corner.x*(corner.x*corner.x-3.0*corner.y*corner.y);
-    mask = 1.0-smoothstep(.10,1.0,contour);
-    opacity = .32 + .42*uniforms.illumination;
-    color = mix(vec3f(.42,.45,.51),vec3f(.96,.97,.99),uniforms.illumination);
+    mask = 1.0-smoothstep(.27,1.0,contour);
+    opacity = .53 + .40*uniforms.illumination;
+    color = mix(vec3f(.39,.45,.56),vec3f(.98,.99,1.0),min(1.0,uniforms.illumination*1.9));
+    color *= 1.0-.55*smoothstep(.28,.80,contour+.18*corner.y);
   } else if (kind == 2.0) {
     mask = 1.0-smoothstep(.40,1.0,r2);
     opacity = .38 + .42*uniforms.illumination;
     let sheen = .72 + .28*max(0.0,1.0-length(corner-vec2f(-.25,.35)));
     color = mix(vec3f(.40,.44,.49),vec3f(.88,.94,1.0),uniforms.illumination)*sheen;
   } else {
-    mask = (1.0-smoothstep(.15,1.0,abs(corner.x))) * (1.0-smoothstep(.5,1.0,abs(corner.y)));
-    opacity = .13 + .31*uniforms.illumination;
-    color = mix(vec3f(.27,.32,.39),vec3f(.65,.76,.87),uniforms.illumination);
+    mask = (1.0-smoothstep(.35,1.0,abs(corner.x))) * smoothstep(-1.0,.62,corner.y) * (1.0-smoothstep(.68,1.0,corner.y));
+    opacity = .28 + .36*uniforms.illumination;
+    color = mix(vec3f(.31,.38,.50),vec3f(.85,.92,1.0),min(1.0,uniforms.illumination*1.7));
+    color *= 1.0-.80*smoothstep(.06,.45,corner.x);
   }
   let alpha = mask*opacity*fragmentInputs.vFade*exp(-uniforms.extinction*fragmentInputs.vDistance);
   if (alpha < .003) { discard; }
@@ -320,6 +372,7 @@ export class PrecipitationRenderer {
           "projection",
           "wind",
           "motionTime",
+          "rainFootprint",
           "illumination",
           "extinction",
         ],
@@ -334,6 +387,7 @@ export class PrecipitationRenderer {
     this.material.setVector2("wind", this.wind);
     this.material
       .setFloat("motionTime", 0)
+      .setFloat("rainFootprint", 0.5)
       .setFloat("illumination", 0)
       .setFloat("extinction", 0);
     this.mesh = new Mesh("weather:precipitation-batch", scene);
@@ -430,7 +484,8 @@ export class PrecipitationRenderer {
     }
     const dt = clamp(input.dt, 0, 0.1);
     this.motionTime = (this.motionTime + dt) % MOTION_PERIOD;
-    this.wind.set(clamp(input.wind.x, -80, 80), clamp(input.wind.z, -80, 80));
+    const gust = source?.preview?.id === "blizzard" ? gustScale(source, this.motionTime, input.wind) : 1;
+    this.wind.set(clamp(input.wind.x * gust, -80, 80), clamp(input.wind.z * gust, -80, 80));
     const dx = position.x - this.mesh.position.x,
       dy = position.y - this.mesh.position.y,
       dz = position.z - this.mesh.position.z;
@@ -469,6 +524,12 @@ export class PrecipitationRenderer {
     this.mesh.position.copyFromFloats(position.x, position.y, position.z);
     this.mesh.subMeshes[0].indexCount = this.count * 6;
     this.material.setFloat("motionTime", this.motionTime);
+    // At low resolution the narrow side of a distant droplet can disappear
+    // between adjacent pixels. Only raise its angular floor, never the cap.
+    const scale = input.quality === "low" && this.appearance.snowFraction < 1
+      ? clamp(700 / this.scene.getEngine().getRenderHeight(true), 1, 1.3)
+      : 1;
+    this.material.setFloat("rainFootprint", 0.5 * scale);
     this.material.setFloat("illumination", clamp(input.illumination));
     const visibility = source?.visibility;
     this.material.setFloat(

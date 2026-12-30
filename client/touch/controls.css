@@ -1,0 +1,334 @@
+/* Game owns the extra layer for the lifetime of the live canvas. Only the
+   stick, action buttons and the canvas consume gestures. */
+.game-shell[data-touch] {
+  --edge: clamp(8px, 1.8vmin, 18px);
+  --pad-t: calc(var(--edge) + env(safe-area-inset-top, 0px));
+  --pad-l: calc(var(--edge) + env(safe-area-inset-left, 0px));
+  --pad-r: calc(var(--edge) + env(safe-area-inset-right, 0px));
+  --pad-b: calc(var(--edge) + env(safe-area-inset-bottom, 0px));
+  --stick: clamp(108px, 32vmin, 156px);
+  --key: clamp(55px, 16vmin, 74px);
+  --gap: clamp(6px, 1.7vmin, 10px);
+  --base: var(--pad-b);
+  --middle: calc(100% - var(--pad-l) - var(--pad-r) - 6 * (var(--key) + var(--gap)));
+  height: var(--play-height, 100dvh);
+  top: var(--play-top, 0px);
+}
+.touch-pad {
+  position: absolute;
+  inset: var(--pad-t) var(--pad-r) var(--base) var(--pad-l);
+  z-index: 32;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.touch-pad:empty { display: none; }
+.touch-pad :is(button, .touch-stick) {
+  pointer-events: auto;
+  touch-action: none;
+  display: grid;
+  place-items: center;
+  align-content: center;
+  padding: 0;
+  color: #fff6ea;
+  background: linear-gradient(145deg, #342928bb, #181213da);
+  border: 1px solid #fff3e464;
+  box-shadow: inset 0 1px #fff3e426, 0 2px 6px #160c0c3d;
+  text-shadow: 0 1px 3px #100908;
+  font: 700 clamp(11px, 2vmin, 13px)/1.2 var(--jantar-font);
+  transition: none;
+}
+.touch-pad button { width: var(--key); height: var(--key); border-radius: 30%; gap: 3px; }
+.touch-pad button > svg {
+  pointer-events: none;
+  width: clamp(21px, 5vmin, 27px);
+  height: auto;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.touch-actions {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  display: grid;
+  gap: var(--gap);
+  grid-template-columns: repeat(2, var(--key));
+}
+[data-touch="signal"] [data-action="pickup"] { grid-column: 1 / 3; width: 100%; border-radius: 18px; }
+:is([data-touch="roadster"], [data-touch="car"]) .touch-actions { grid-template-columns: repeat(3, var(--key)); }
+:is([data-touch="roadster"], [data-touch="car"]) [data-action="brake"] { grid-column: 2; }
+[data-touch="roadster"] [data-action="rollLeft"] { grid-column: 1; }
+.touch-pad :is([data-action="use"], [data-action="throttle"], .available, [aria-pressed="true"]) {
+  border-color: var(--jantar-accent);
+  color: var(--jantar-accent);
+  background: #482b19dc;
+}
+.touch-pad button[data-held] {
+  background: var(--jantar-accent);
+  color: var(--jantar-accent-ink);
+  text-shadow: none;
+  transform: scale(.96);
+}
+.touch-pad .touch-stick {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: var(--stick);
+  height: var(--stick);
+  border-radius: 50%;
+  background: radial-gradient(circle, #180e0c58 45%, #160e0c9e);
+}
+.touch-stick::before, .touch-stick::after {
+  content: "‹　　 ›";
+  display: grid;
+  place-items: center;
+  font: 600 calc(var(--stick) * .22)/1 system-ui;
+  letter-spacing: .04em;
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.touch-stick::after { transform: rotate(90deg); }
+.touch-stick i {
+  display: block;
+  width: 43%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  border: 1px solid #fff2ddc7;
+  background: radial-gradient(circle at 35% 20%, #fff8ebc7, #e5ac7c94);
+  box-shadow: 0 3px 8px #170e0e57;
+}
+.touch-stick[data-held] i { background: var(--jantar-accent); }
+:is([data-touch="car"], [data-touch="roadster"], [data-touch="race"]) .touch-stick {
+  height: calc(var(--stick) * .65);
+  border-radius: 100px;
+}
+:is([data-touch="car"], [data-touch="roadster"], [data-touch="race"]) .touch-stick::after { display: none; }
+
+/* Permanent HUD stays outside the two thumb areas. */
+.game-shell[data-touch] .game-top {
+  inset: var(--pad-t) var(--pad-r) auto var(--pad-l);
+  grid-row: auto;
+  position: absolute;
+  display: flex;
+  gap: 6px;
+}
+.game-shell[data-touch] .top-right { margin-left: auto; display: flex; }
+.game-shell[data-touch] .top-right > :not(.profile-button, .game-fullscreen) { display: none; }
+.game-shell[data-touch] .game-top :is(.brand, .profile-button, .game-fullscreen) {
+  display: grid;
+  grid-auto-flow: column;
+  place-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+}
+.game-shell[data-touch] .world-status {
+  min-width: 0;
+  max-width: calc(100% - 155px);
+  align-items: center;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+  padding: 0;
+  border: none;
+}
+.game-shell[data-touch] .world-status > i { margin-left: 8px; }
+.game-shell[data-touch] .world-status .signal-entry { flex: none; order: -1; }
+.game-shell[data-touch] .world-status button { min-height: 44px; }
+@media (min-width: 791px) {
+  .game-shell[data-touch]:has(.rc-entry) .world-status { max-width: calc(50% - 180px); }
+}
+.game-shell[data-touch] .dock.world-dock {
+  bottom: var(--pad-b);
+  max-width: var(--middle);
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 3px;
+  gap: 0;
+}
+.game-shell[data-touch] .world-dock button { flex: 0 0 44px; }
+.game-shell[data-touch] :is(.player-chat-idle, .hud-flashlight, .drive-help,
+  .location-pill, .drive-scale, .drive-model) { display: none; }
+.game-shell[data-touch] .controls.world-keybar {
+  display: flex;
+  top: calc(var(--pad-t) + 52px);
+  right: var(--pad-r);
+  bottom: auto;
+  padding: 0;
+  gap: 2px;
+}
+.game-shell[data-touch] .world-keybar .fps { display: none; }
+.game-shell[data-touch][data-chat-mode="idle"] .minimap {
+  top: calc(var(--pad-t) + 52px);
+  left: var(--pad-l);
+  bottom: auto;
+  width: clamp(108px, 16vw, 154px);
+}
+.game-shell[data-touch] .minimap-frame .map-widget-mini svg.map { height: clamp(68px, 17dvh, 105px); }
+.game-shell[data-touch] .minimap-frame > .minimap-attribution { font-size: 10px; white-space: nowrap; }
+.game-shell[data-touch] .minimap-frame .map-cluster-list {
+  position: fixed;
+  inset: calc(var(--pad-t) + 52px) auto auto var(--pad-l);
+  width: min(250px, 60vw);
+  max-height: calc(var(--play-height, 100dvh) - var(--stick) - var(--base) - var(--pad-t) - 66px);
+  border-radius: 12px;
+}
+.game-shell[data-touch] .map-cluster-list button { min-width: 44px; min-height: 44px; }
+.game-shell[data-touch][data-driving] .drive-hud {
+  top: var(--pad-t);
+  bottom: auto;
+  left: calc(var(--pad-l) + 52px);
+  width: 157px;
+  padding: 5px 8px;
+}
+.game-shell[data-touch] .drive-direction span, .game-shell[data-touch] .drive-energy span { display: none; }
+.game-shell[data-touch] .drive-readout .drive-speed { display: flex; gap: 4px; }
+.game-shell[data-touch] .drive-readout .drive-speed strong { font-size: 24px; }
+.game-shell[data-touch] .drive-jets { margin-top: 2px; }
+.game-shell[data-touch] .drive-energy { font-size: 11px; }
+.game-shell[data-touch] .drive-energy svg { height: 12px; }
+.game-shell[data-touch] .drive-charge { margin-top: 2px; }
+.game-shell[data-touch]:not([data-driving="foot"]) .world-status { visibility: hidden; }
+.game-shell[data-touch]:not([data-driving="foot"]) .minimap { margin-top: 14px; }
+.game-shell[data-touch][data-driving] .interaction {
+  bottom: calc(var(--pad-b) + 59px);
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: var(--middle);
+  line-height: 1.25;
+  pointer-events: none;
+}
+.game-shell[data-touch] .rc-entry {
+  align-items: flex-start;
+  padding: var(--pad-t) 0 0;
+}
+.game-shell[data-touch] .rc-entry button { min-height: 44px; gap: 6px; padding: 6px 9px; }
+.game-shell[data-touch] .rc-entry kbd { display: none; }
+.game-shell[data-touch] .toast { top: calc(var(--pad-t) + 56px); bottom: auto; pointer-events: none; }
+.game-shell[data-touch] .target-card {
+  position: absolute;
+  top: calc(var(--pad-t) + 52px);
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 2 * var(--stick) - 32px);
+  max-height: calc(100% - var(--pad-t) - var(--pad-b) - 112px);
+  overflow: auto;
+}
+.game-shell[data-touch] .panel-container > .side-panel { top: var(--pad-t); bottom: calc(var(--pad-b) + 58px); }
+.game-shell[data-touch] .map-overlay { padding: var(--pad-t) var(--pad-r) var(--pad-b) var(--pad-l); }
+.game-shell[data-touch] .map-panel { height: min(760px, var(--play-height, 100dvh) - var(--pad-t) - var(--pad-b)); }
+.game-shell[data-touch] .map-content { overflow: auto; }
+.game-shell[data-touch] .panel-heading button { min-width: 44px; min-height: 44px; }
+.game-shell[data-touch][data-chat-mode="composing"] .minimap {
+  left: var(--pad-l);
+  bottom: var(--pad-b);
+  z-index: 9;
+}
+.game-shell[data-touch][data-chat-mode="composing"] .player-chat {
+  max-height: calc(var(--play-height, 100dvh) - 75px);
+  overflow-y: auto;
+}
+.game-shell[data-touch][data-chat-mode="composing"] .minimap-frame { display: none; }
+.game-shell[data-touch][data-chat-mode="composing"] .dock { visibility: hidden; }
+.game-shell[data-touch] :is(.sf-book, .rc-card) {
+  max-height: calc(var(--play-height, 100dvh) - var(--pad-t) - var(--pad-b));
+}
+.game-shell[data-touch] :is(.sf-book, .rc-card) :is(button, select) { min-width: 44px; min-height: 44px; }
+.game-shell[data-touch] .rc-paint { display: grid; grid-template-columns: repeat(4, 1fr); justify-items: center; }
+.game-shell[data-touch] .rc-paint button { width: 44px; max-width: none; }
+
+/* Keep the middle of the race and the signal reticle free. */
+.game-shell[data-touch] :is(.rc-keys, .rc-tools kbd, .sf-mouse, .sf-keys > :not(.sf-touch),
+  .sf-pickup, .sf-bottom button, .sf-host kbd) { display: none; }
+.game-shell[data-touch] :is(.rc-fingers, .sf-touch) { display: inline; }
+.game-shell[data-touch] .rc-tools {
+  top: var(--pad-t);
+  right: var(--pad-r);
+  flex-direction: row;
+}
+.game-shell[data-touch] :is(.rc-tools, .sf-top) button { min-height: 44px; padding: 6px 10px; }
+.game-shell[data-touch] .rc-standing { top: var(--pad-t); left: var(--pad-l); }
+.game-shell[data-touch] .rc-timing { top: var(--pad-t); }
+.game-shell[data-touch] .rc-map {
+  left: calc(var(--pad-l) + var(--stick) + 12px);
+  bottom: var(--pad-b);
+  width: clamp(115px, 15vw, 164px);
+}
+.game-shell[data-touch] .rc-dash {
+  right: calc(var(--pad-r) + 2 * var(--key) + var(--gap) + 12px);
+  bottom: var(--pad-b);
+}
+.game-shell[data-touch] .sf-top { inset: var(--pad-t) var(--pad-r) auto var(--pad-l); }
+.game-shell[data-touch] .sf-bottom { bottom: var(--pad-b); justify-content: center; }
+.game-shell[data-touch] .sf-reports {
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%);
+  width: min(415px, 100% - 2 * var(--stick) - 48px);
+  bottom: calc(var(--pad-b) + 64px);
+}
+
+@media (min-width: 1050px) and (min-height: 570px) {
+  .game-shell[data-touch][data-hud-details="all"] .top-right :is(.clock,.weather) { display: block; }
+}
+@media (max-width: 1049px) {
+  .game-shell[data-touch] .world-status > :not(button) { display: none; }
+}
+@media (max-width: 790px) {
+  .game-shell[data-touch] .rc-entry { padding-top: calc(var(--pad-t) + 52px); }
+}
+@media (max-height: 338px), (max-width: 620px) and (max-height: 480px) {
+  .game-shell[data-touch][data-chat-mode="idle"] .minimap { display: none; }
+}
+@media (max-width: 760px) and (orientation: landscape) {
+  .game-shell[data-touch] .dock.world-dock {
+    display: grid;
+    grid-template-columns: repeat(4, 44px);
+    max-width: 184px;
+    left: calc((100% + var(--pad-l) - var(--pad-r) + var(--stick) - 3 * var(--key) - 2 * var(--gap)) / 2);
+  }
+  .game-shell[data-touch][data-driving] .interaction {
+    bottom: calc(var(--pad-b) + 101px);
+    max-width: max(172px, var(--middle));
+  }
+  .game-shell[data-touch] .rc-dash { width: 116px; }
+  .game-shell[data-touch] .rc-timing { left: 40%; }
+}
+@media (max-width: 620px) and (orientation: portrait) {
+  .game-shell[data-touch] {
+    --base: calc(var(--pad-b) + 64px);
+    --key: clamp(52px, 16vw, 68px);
+    --stick: clamp(100px, 32vw, 144px);
+  }
+  .game-shell[data-touch] .dock.world-dock { max-width: calc(100% - var(--pad-l) - var(--pad-r)); }
+  .game-shell[data-touch] .controls.world-keybar { top: calc(var(--pad-t) + 112px); }
+  .game-shell[data-touch][data-driving] .interaction {
+    bottom: calc(var(--base) + 3 * var(--key) + 32px);
+    max-width: 90%;
+  }
+  .game-shell[data-touch] .rc-entry {
+    justify-content: flex-end;
+    padding: calc(var(--pad-t) + 52px) var(--pad-r) 0 calc(var(--pad-l) + 116px);
+  }
+  .game-shell[data-touch] .rc-entry button { flex-wrap: wrap; max-width: 100%; }
+  .game-shell[data-touch] .target-card { max-width: 92%; max-height: 40%; }
+  .game-shell[data-touch] .rc-tools {
+    top: calc(var(--pad-t) + 66px);
+    left: var(--pad-l);
+    justify-content: center;
+  }
+  .game-shell[data-touch] .rc-timing { right: var(--pad-r); left: auto; transform: none; }
+  .game-shell[data-touch] .rc-map { left: var(--pad-l); bottom: calc(var(--base) + 2 * var(--key) + 16px); }
+  .game-shell[data-touch] .rc-dash { bottom: calc(var(--base) + 2 * var(--key) + 16px); right: var(--pad-r); }
+  .game-shell[data-touch] .sf-reports { width: 94%; bottom: calc(var(--base) + 2 * var(--key) + 16px); }
+}
+@media (max-height: 312px) and (orientation: landscape) {
+  .game-shell[data-touch] .controls.world-keybar { display: none; }
+  .game-shell[data-touch] { --key: 48px; --gap: 4px; }
+}

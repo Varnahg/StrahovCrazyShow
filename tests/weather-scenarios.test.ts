@@ -46,6 +46,29 @@ test("all supported model condition families have a labelled render-only preview
   }
 });
 
+test("rain and snow keep graduated visual density and the blizzard is a separate wind-driven DEMO", () => {
+  for (const family of [
+    ["drizzle", "rain-light", "rain", "rain-heavy"],
+    ["snow-light", "snow", "snow-heavy", "blizzard"],
+  ] as const) {
+    let previous = 0;
+    for (const id of family) {
+      const { density } = precipitationAppearance(createWeatherScenario(id, 0));
+      assert.ok(density > previous && density <= 1, id);
+      previous = density;
+    }
+  }
+  const snow = createWeatherScenario("snow-heavy", 0);
+  const storm = createWeatherScenario("blizzard", 0);
+  assert.equal(storm.preview?.label, "DEMO · Vánice");
+  assert.deepEqual([snow.snowfall, snow.wind, snow.visibility], [3, 3, 800]);
+  assert.equal(precipitationAppearance(storm).snowFraction, 1);
+  assert.ok(storm.windGust! > storm.wind && storm.wind > snow.wind);
+  assert.ok(storm.visibility! < snow.visibility!);
+  const ranges = ["clear", "haze", "fog", "rime-fog"] as const;
+  assert.deepEqual(ranges.map(id => createWeatherScenario(id, 0).visibility), [40000, 5000, 250, 150]);
+});
+
 test("preview nested values never mutate future selections or the actual snapshot", () => {
   const a = createWeatherScenario("wind", 1000);
   a.cloudWinds!.low.speed = 99;

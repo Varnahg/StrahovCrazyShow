@@ -1,4 +1,4 @@
-.game-shell[data-signal="true"] > :not(canvas):not(.signal-layer) {
+.game-shell[data-signal="true"] > :not(canvas):not(.signal-layer):not(.touch-pad) {
   display: none !important;
 }
 .game-shell .signal-layer {
