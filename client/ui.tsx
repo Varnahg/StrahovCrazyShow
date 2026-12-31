@@ -60,6 +60,7 @@ import {
   type SeasonPreviewMode,
 } from "./season-preview";
 import { currentRoomCallbacks } from "./room-callbacks";
+import { AutoReconnect, disableSdkReconnect, RecoveryClient, terminalRoomError } from "./auto-reconnect";
 import { DoorConnection } from "./door-connection";
 import { CAD_DOOR_DEFINITIONS, CAD_DOOR_DEFINITION_HASH } from "../shared/cad-buildings";
 import { WEATHER_SCENARIOS, isWeatherScenarioId, type WeatherScenarioId } from "../shared/weather-scenarios";
@@ -300,6 +301,7 @@ export function App() {
   const accountDraft = useRef<Profile | null>(null);
   const profileWrite = useRef(Promise.resolve());
   const accountRef = useRef(accountStatus);
+  const loggingOut = useRef(false);
   accountRef.current = accountStatus;
   useEffect(() => {
     const request = new AbortController();
@@ -374,7 +376,8 @@ export function App() {
     [now, setNow] = useState(Date.now()),
     [weather, setWeather] = useState<Weather | null>(null),
     [toast, setToast] = useState(""),
-    [connected, setConnected] = useState(false);
+    // null keeps the manual return visible but disabled during a fresh join.
+    [connected, setConnected] = useState<boolean | null>(false);
   const [stats, setStats] = useReducer(hudFrame, null);
   const [hud, updateHud] = useHudSettings();
   const overlay = useMemo(() => hudAttributes(hud), [hud]);
@@ -593,16 +596,7 @@ export function App() {
     game.current?.networkTimeline.resetRttSelection();
     game.current?.resetDiagnosticContext();
   };
-  const disconnectRoom = (
-    reason: "leave" | "startup-failure",
-    expected?: { room: Room | null; attempt: number },
-  ) => {
-    if (expected && room.current !== expected.room) return false;
-    // A newer pending join owns its own attempt, even while the failed Game
-    // still owns the old Room. Retire that Room without cancelling the join.
-    if (!expected || connectionAttempt.current === expected.attempt)
-      connectionAttempt.current++;
-    const previousRoom = room.current;
+  const clearRoomState = (reason: "leave" | "startup-failure" | "room-left") => {
     // The SDK retains listeners until its leave handshake finishes. Retire this
     // owner first so synchronous or delayed callbacks cannot mutate a new one.
     room.current = null;
@@ -612,28 +606,43 @@ export function App() {
     doorConnectionRef.current = null;
     connectedRef.current = false;
     inputBuffer.current?.reset(reason);
+    socketReceipts.current = null;
     bootstrapAuthorityRef.current = null;
     authorityBufferRef.current?.reset();
     resetConnectionDiagnostics();
     playersRef.current = [];
     playersById.current.clear();
     carState.current = null;
-    setConnected(false);
+    setConnected(reason === "room-left" && recovery.signal ? null : false);
     setPlayers([]);
+    setWorldSelection(null);
+  };
+  const disconnectRoom = (
+    reason: "leave" | "startup-failure",
+    expected?: { room: Room | null; attempt: number },
+  ) => {
+    if (expected && room.current !== expected.room) return false;
+    // A newer pending join owns its own attempt, even while the failed Game
+    // still owns the old Room. Retire that Room without cancelling the join.
+    if (!expected || connectionAttempt.current === expected.attempt) {
+      connectionAttempt.current++;
+      recovery.cancel();
+    }
+    const previousRoom = room.current;
+    clearRoomState(reason);
     chat.reset();
     chatModeRef.current = "idle";
     setChatMode("idle");
     setSocial({ attendance: [], contacts: [], requests: [], blocked: [] });
-    setWorldSelection(null);
     try { void previousRoom?.leave().catch(() => {}); }
     catch { /* A transport teardown cannot replace the original startup error. */ }
     return true;
   };
-  const applyReceivedAuthority = (delivery: ReceivedAuthority) => {
+  const applyReceivedAuthority = (delivery: ReceivedAuthority, restoring = false) => {
     const { packet, receivedAt } = delivery;
     if (
       modeRef.current !== "multi" ||
-      !connectedRef.current ||
+      (!connectedRef.current && !restoring) ||
       !game.current?.network ||
       !game.current.ready
     )
@@ -704,10 +713,6 @@ export function App() {
     setWeatherPreview(selection);
     game.current?.setWeatherPreview(selection);
   };
-  useEffect(() => () => {
-    doorConnectionRef.current?.dispose();
-    doorConnectionRef.current = null;
-  }, []);
   const reward = (name: string) => {
     setRewards((previous) => {
       const next = [...new Set([...previous, name])];
@@ -737,11 +742,7 @@ export function App() {
     return () => clearTimeout(timeout);
   }, [activeProfile, multiplayerProfile]);
   useEffect(() => {
-    connectedRef.current = connected;
-    if (!connected) {
-      inputBuffer.current?.reset("disconnected");
-      return;
-    }
+    if (!connected) return;
     let active = true;
     const timer = setInterval(() => {
       if (!active || !connectedRef.current || game.current?.respawnPending ||
@@ -1099,18 +1100,22 @@ export function App() {
       disposeOwnedGame();
     };
   }, [mode, rendererGeneration]);
-  const bind = (r: Room) => {
+  const bind = (r: Room, recoverySignal?: AbortSignal) => {
+    disableSdkReconnect(r);
     const inputSocket = () => {
       const ws=(r.connection as unknown as {transport?:{ws?:DriveWireSocket}} | undefined)?.transport?.ws;
       return ws?.workerRelay ? ws : undefined;
     };
-    sessionDiagnostics.event("network-connected", {});
+    if (!recoverySignal) sessionDiagnostics.event("network-connected", {});
     // Each connection owns its dictionary and baseline; reconnect never reuses it.
     const motionDecoder = new MotionDecoder();
     let lastMotionRecovery = -Infinity;
-    doorConnectionRef.current?.dispose();
     room.current = r;
+    doorConnectionRef.current?.dispose();
+    game.current?.resetRoomPrediction();
     game.current?.resetRoomCars?.();
+    inputBuffer.current?.reset("room-joined");
+    socketReceipts.current = null;
     wireTraceRef.current?.dispose();
     wireTraceRef.current = import.meta.env.VITE_WIRE_TRACE === "1" ? observeBrowserWire(
       () => (r.connection as unknown as { transport?: { ws?: WebSocket } }).transport?.ws,
@@ -1120,27 +1125,38 @@ export function App() {
     authorityBufferRef.current?.reset();
     bootstrapAuthorityRef.current = null;
     resetConnectionDiagnostics();
-    connectedRef.current = true;
+    connectedRef.current = !recoverySignal;
     setPlayerChatSupported(false);
-    setConnected(true);
+    setConnected(recoverySignal ? null : true);
     const callbacks = currentRoomCallbacks(r, () => room.current === r);
-    let link: "connected" | "dropped" | "restoring" = "connected";
-    callbacks.onDrop((code) => {
+    // Keep ownership of the attempt through the first fresh authority. The
+    // socket alone must neither unlock input nor reset the retry budget.
+    let finishRecovery: ((closeCode?: number) => void) | undefined;
+    const restored = recoverySignal && new Promise<boolean>((resolve, reject) => {
+      const aborted = () => {
+        if (room.current === r) clearRoomState("room-left");
+        resolve(false);
+      };
+      recoverySignal.addEventListener("abort", aborted, { once: true });
+      finishRecovery = code => {
+        recoverySignal.removeEventListener("abort", aborted);
+        finishRecovery = undefined;
+        if (code === undefined) resolve(true);
+        else reject(Object.assign(new Error(t("Chyba spojení.")), { code }));
+      };
+    });
+    let welcomed = false;
+    let denied = false;
+    const suspend = () => {
+      game.current?.suspendDrivePresentation?.();
+      connectedRef.current = false;
       game.current?.race?.close();
       game.current?.signal?.close();
-      game.current?.suspendDrivePresentation?.();
-      link = "dropped";
-      connectedRef.current = false;
-      setConnected(false);
+    };
+    callbacks.onDrop((code) => {
+      suspend();
       inputBuffer.current?.reset("room-drop");
-      bootstrapAuthorityRef.current = null;
-      authorityBufferRef.current?.reset();
-      socketReceipts.current = null;
-      resetConnectionDiagnostics();
       sessionDiagnostics.event("network-drop", { code });
-    });
-    callbacks.onReconnect(() => {
-      if (link === "dropped") link = "restoring";
     });
     let deferredDoorResync = false;
     const doors: DoorConnection = new DoorConnection({
@@ -1192,6 +1208,13 @@ export function App() {
       });
     });
     callbacks.onMessage("welcome", (data: any) => {
+      if (finishRecovery && data.id !== idRef.current) {
+        clearRoomState("room-left");
+        void r.leave(false).catch(() => {});
+        finishRecovery(1008);
+        return;
+      }
+      welcomed = true;
       setPlayerChatSupported(data.playerChatVersion === 1);
       if (Array.isArray(data.rewards)) setAccountRewards(data.rewards);
       idRef.current = data.id;
@@ -1271,7 +1294,6 @@ export function App() {
       wireTraceRef.current?.record("browser-motion-dispatched", { tick: packet.tick, receivedAtMs, gamePresent: !!game.current });
     });
     callbacks.onMessage("authoritative", (data: Authority) => {
-      if (link === "dropped") return;
       const receivedAt = performance.now();
       const socketAt = inputSocket()?.receiptMs;
       const result = authorityBufferRef.current?.offer(data, receivedAt);
@@ -1290,14 +1312,23 @@ export function App() {
       if (!result || result.kind === "rejected") return;
       if (socketAt !== undefined)
         (socketReceipts.current ??= new WeakMap()).set(data, socketAt);
-      if (link === "restoring") {
-        link = "connected";
-        connectedRef.current = true;
-        setConnected(true);
-      }
       if (deferredDoorResync) {
         deferredDoorResync = false;
         doors.requestResync();
+      }
+      if (finishRecovery) {
+        const fresh = result.kind === "barrier" ? result.authority : authorityBufferRef.current?.takeLatest();
+        if (!welcomed || !fresh) return;
+        if ((CAD_DOOR_DEFINITIONS.length && !doors.timeline) || !applyReceivedAuthority(fresh, true)) {
+          doors.requestResync();
+          return;
+        }
+        finishRecovery();
+        connectedRef.current = true;
+        setConnected(true);
+        sessionDiagnostics.event("network-connected", {});
+        if (game.current) syncNetworkStage(game.current);
+        return;
       }
       if (result.kind !== "barrier") return;
       if (
@@ -1344,25 +1375,10 @@ export function App() {
       },
     );
     callbacks.onLeave((code) => {
-      game.current?.race?.close();
-      game.current?.signal?.close();
-      game.current?.suspendDrivePresentation?.();
+      if (!callbacks.dropped) suspend();
       sessionDiagnostics.event("network-disconnected", { code });
-      room.current = null;
-      wireTraceRef.current?.dispose();
-      wireTraceRef.current = null;
-      doors.dispose();
-      if (doorConnectionRef.current === doors) doorConnectionRef.current = null;
       motionDecoder.reset();
-      connectedRef.current = false;
-      inputBuffer.current?.reset("room-left");
-      bootstrapAuthorityRef.current = null;
-      authorityBufferRef.current?.reset();
-      resetConnectionDiagnostics();
-      playersRef.current = [];
-      playersById.current.clear();
-      setPlayers([]);
-      setWorldSelection(null);
+      clearRoomState("room-left");
       const currentGame = game.current;
       if (currentGame) {
         currentGame.cancelRespawn();
@@ -1370,54 +1386,77 @@ export function App() {
         currentGame.selectTarget(null);
         currentGame.updatePlayers([currentGame.localPlayer]);
       }
-      setConnected(false);
       chat.fail("Chat je odpojený. Rozepsaný text zůstává v poli.");
       if (code === 4401) {
         expireAccount();
         return;
       }
+      if (finishRecovery) {
+        if (currentGame) syncNetworkStage(currentGame);
+        finishRecovery(denied ? 1008 : code);
+        return;
+      }
+      if (!denied && canReconnect() && recovery.onLeave(code)) return;
       notice(t("Spojení přerušeno. Použij Obnovit spojení."));
     });
     callbacks.onError((code: number, text?: string) => {
       sessionDiagnostics.event("network-error", { code, message: text });
-      notice(text || t("Chyba spojení."));
+      if (terminalRoomError(code, text)) denied = true;
+      notice(text === "login-required" ? authMessage(text) : text || t("Chyba spojení."));
     });
+    return restored;
+  };
+  const canReconnect = () => {
+    const account = accountRef.current;
+    return modeRef.current === "multi" && !room.current && !loggingOut.current &&
+      (account.mode === "local" || (account.mode === "google" && account.account?.id === idRef.current));
   };
   const connect = async (attempt = ++connectionAttempt.current) => {
+    const signal = recovery.signal;
+    const account = accountRef.current;
+    const expected = account.account?.id;
+    if (account.mode !== "local" && !(account.mode === "google" && expected))
+      throw new Error(authMessage("unavailable"));
+    if (signal && !canReconnect()) return false;
+    const stale = () => attempt !== connectionAttempt.current ||
+      (signal && (signal.aborted || !canReconnect() || accountRef.current.mode !== account.mode));
     sessionDiagnostics.event("network-connecting", { attempt });
     let joinedRoom: Room | null = null;
     try {
-      const expected = accountRef.current.account?.id;
-      const response = await fetch("/api/session", accountRef.current.mode === "google" ? {
-        method: "POST", headers: expected ? { "X-Strahov-Account": expected } : undefined,
+      const response = await fetch("/api/session", account.mode === "google" ? {
+        method: "POST", signal, headers: expected ? { "X-Strahov-Account": expected } : undefined,
       } : {
-        method: "POST", headers: { "Content-Type": "application/json" },
+        method: "POST", signal, headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           mode: "multiplayer",
           profile: profileRef.current,
           resumeToken: sessionStorage.getItem("strahov.session"),
         }),
       });
-      if (attempt !== connectionAttempt.current) return false;
+      if (stale()) return false;
+      if (response.status === 503 || response.status === 502 || response.status === 504)
+        throw Object.assign(new Error(account.mode === "google" ? authMessage("unavailable") : t("Server není dostupný.")),
+          { code: response.status });
       const data = await response.json();
-      if (attempt !== connectionAttempt.current) return false;
-      if (accountRef.current.mode === "google" && (response.status === 401 || data.error === "account-changed")) {
+      if (stale()) return false;
+      if (account.mode === "google" && (response.status === 401 || data.error === "account-changed")) {
         expireAccount();
         return false;
       }
-      if (accountRef.current.mode === "google" && response.status === 503)
-        throw Error(authMessage("unavailable"));
       if (!response.ok)
-        throw new Error(data.error || t("Server není dostupný."));
-      const client = new Client(
-        import.meta.env.VITE_MULTIPLAYER_URL || `${location.origin}/realtime`,
-      );
+        throw Object.assign(new Error(data.error || t("Server není dostupný.")), { code: response.status });
+      if ((account.mode === "google" && (!data.ticket || data.id !== expected)) ||
+          (recovery.automatic && data.id !== idRef.current))
+        throw new Error(t("Spojení přerušeno. Použij Obnovit spojení."));
+      const endpoint = import.meta.env.VITE_MULTIPLAYER_URL || `${location.origin}/realtime`;
+      const client = signal ? new RecoveryClient(endpoint) : new Client(endpoint);
+      if (signal) client.http.options.signal = signal;
       joinedRoom = await client.joinById(data.worldId, {
         ...(data.ticket ? { ticket: data.ticket } : { token: data.token }),
         protocol: PROTOCOL_VERSION,
         authorityFlow: 1,
       });
-      if (attempt !== connectionAttempt.current) return false;
+      if (stale()) return false;
       const identityChanged =
         (game.current?.localId ?? idRef.current) !== data.id;
       if (data.token) sessionStorage.setItem("strahov.session", data.token);
@@ -1438,30 +1477,27 @@ export function App() {
       // Install identity before accepting the new connection's messages.
       game.current?.setLocalId(data.id);
       const previousRoom = room.current;
-      bind(joinedRoom);
+      const restored = bind(joinedRoom, signal);
       if (previousRoom && previousRoom !== joinedRoom)
         void previousRoom.leave(false).catch(() => {});
-      return true;
+      return restored ?? true;
     } catch (error) {
-      if (attempt !== connectionAttempt.current) return false;
+      if (stale()) return false;
       sessionDiagnostics.event("network-connect-error", {
         message: String(error),
       });
       throw error;
     } finally {
       // A cancelled join still owns a live socket, but never UI listeners.
-      if (joinedRoom && room.current !== joinedRoom)
+      if (joinedRoom && room.current !== joinedRoom) {
+        disableSdkReconnect(joinedRoom);
         void joinedRoom.leave(false).catch(() => {});
+      }
     }
   };
   const reconnect = async () => {
-    if (!game.current?.ready) return;
-    const attempt = ++connectionAttempt.current;
-    try {
-      await connect(attempt);
-    } catch (error) {
-      if (attempt === connectionAttempt.current) notice(String(error));
-    }
+    if (!game.current?.ready) return false;
+    return connect(++connectionAttempt.current);
   };
   const enter = async (next: "guest" | "multi") => {
     if (next === "guest") { leave(); setEditAccount(false); }
@@ -1545,7 +1581,51 @@ export function App() {
     setAccountStatus({ mode: "google", account: null });
     setError(authMessage("expired"));
   };
+  const recovery = useMemo(() => new AutoReconnect({
+    connect: reconnect,
+    paused: () => !game.current?.ready || document.hidden || !navigator.onLine,
+    onPending: pending => {
+      if (room.current) return;
+      setConnected(pending ? null : false);
+      const canvas = game.current?.canvas;
+      if (canvas) canvas.dataset.networkStage = pending ? "connecting" : "disconnected";
+    },
+    onFailure: error => {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message === "login-required" && accountRef.current.mode === "google") {
+        expireAccount();
+        return;
+      }
+      notice(message === "account-already-playing" ? authMessage(message) :
+        t("Spojení přerušeno. Použij Obnovit spojení."));
+    },
+  }), []);
+  useEffect(() => {
+    const refresh = () => recovery.refresh();
+    const retire = () => disconnectRoom("leave");
+    const pageHide = (event: PageTransitionEvent) => {
+      if (!event.persisted) retire();
+    };
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("online", refresh);
+    window.addEventListener("offline", refresh);
+    window.addEventListener("pageshow", refresh);
+    window.addEventListener("pagehide", pageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("online", refresh);
+      window.removeEventListener("offline", refresh);
+      window.removeEventListener("pageshow", refresh);
+      window.removeEventListener("pagehide", pageHide);
+      retire();
+    };
+  }, [recovery]);
+  useEffect(() => {
+    if (ready) recovery.refresh();
+  }, [ready, recovery]);
   const logout = async () => {
+    loggingOut.current = true;
+    recovery.cancel();
     setBusy(true);
     let profileFailed = false;
     try {
@@ -1561,10 +1641,13 @@ export function App() {
     } catch {
       setError(authMessage("unavailable"));
       notice(authMessage("unavailable"));
-    } finally { setBusy(false); }
+    } finally {
+      loggingOut.current = false;
+      setBusy(false);
+    }
   };
   const send = (action: string, data?: unknown) => {
-    if (mode !== "multi" || !connected) {
+    if (modeRef.current !== "multi" || !connectedRef.current) {
       notice(t("Tato funkce je dostupná v připojeném multiplayeru."));
       return;
     }
@@ -1797,7 +1880,7 @@ export function App() {
                 ? t("{count} na kopci · společný svět", {
                     count: formatNumber(players.length),
                   })
-                : t("Odpojeno · obnov spojení")}
+                : connected === null ? t("Připojuji…") : t("Odpojeno · obnov spojení")}
           </span>
           <span className="demo-badge">DEMO</span>
           {ready && mode === "multi" && connected && !racing && !searching && !stats?.vehicle && (
@@ -1897,8 +1980,9 @@ export function App() {
         <FootContext zone={stats.zone} car={stats.vehicleName} />
       )}
       {ready && mode === "multi" && !connected && (
-        <button className="reconnect primary" onClick={reconnect}>
-          {t("Obnovit spojení")}
+        <button className="reconnect primary" disabled={connected === null}
+          onClick={() => void recovery.manual()}>
+          {connected === null ? t("Připojuji…") : t("Obnovit spojení")}
         </button>
       )}
       <WorldDock
@@ -1920,7 +2004,7 @@ export function App() {
             }),
             ...events.filter(event => attendance(event.id)).map(event => ({ key: "event:" + event.id, label: demoEventText(event, "title") })),
           ] : []}
-          connected={connected} supported={playerChatSupported} guest={mode === "guest"}
+          connected={connected === true} supported={playerChatSupported} guest={mode === "guest"}
           aiActive={aiChatActive} showAi={setAiChatActive}
           aiActions={aiChatActive && chatSurfaceVisible ? <CrazyTypkaChatActions state={ai} locale={feedbackLocale} /> : null}
           aiContent={<CrazyTypkaChat state={ai} locale={feedbackLocale} variant="embedded"

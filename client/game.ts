@@ -1827,24 +1827,39 @@ export class Game {
     this.carSnapshots.length=0;
     this.previousCarPose=undefined;
   }
+  private clearPredictionEpoch() {
+    this.resetPredictionHistory();
+    this.networkTimeline = new NetworkTimeline();
+    this.networkPresentation = undefined;
+    this.lastAuthorityTick = this.minimumMotionTick = -1;
+    this.lastTimelineRecoveryAt = -Infinity;
+    this.lastNetworkFrameEndMs = undefined;
+    this.seq = 0;
+    this.respawnPending = false;
+    this.visualOffset.setAll(0);
+    this.snapshots.entities.clear();
+    this.snapshots.offset = undefined;
+  }
+  /** Called by bind only after retiring the old room callbacks and before
+   * subscribing to the replacement. Its clock can restart even for the same
+   * account. A transient drop or a repeated welcome is not such a boundary. */
+  resetRoomPrediction() {
+    if (!this.network || this.disposed) return;
+    this.clearHeldInput();
+    this.jumpWasDown = false;
+    this.attachDoorTimeline(null);
+    this.doorInputTickBase = 0;
+    this.lastDoorResync = -Infinity;
+    this.clearPredictionEpoch();
+  }
   setLocalId(id: string) {
     const old = this.localId;
     if (old === id) return;
     if (this.network)
       sessionDiagnostics.event("network-left", { reason: "identity-change" });
     this.resetDiagnosticContext();
-    // A newly issued session belongs to a new network epoch. Resuming the same
-    // identity keeps its frontiers so delayed packets cannot rewind it.
-    this.resetPredictionHistory();
-    this.networkTimeline = new NetworkTimeline();
-    this.networkPresentation = undefined;
-    this.lastAuthorityTick = this.minimumMotionTick = -1;
-    this.seq = 0;
-    this.respawnPending = false;
+    this.clearPredictionEpoch();
     this.resetRoomCars();
-    this.visualOffset.setAll(0);
-    this.snapshots.entities.clear();
-    this.snapshots.offset = undefined;
     this.contactShadows.remove(old);
     this.localId = id;
     const a = this.avatars.get(old);
@@ -3093,6 +3108,9 @@ export class Game {
   /** The existing input sender timer can still run when Chromium defers rendering.
    * Keep the same authoritative clock/sequence and leave render dt to the actual frame. */
   serviceNetworkDuringFrameGap(now: number) {
+    // Even an early return tells us the page was able to run JavaScript.
+    // The timer already supplies this timestamp, independent of render dt.
+    this.productionPlayback?.recordGapTimer(now);
     if (this.lastNetworkFrameEndMs === undefined || now - this.lastNetworkFrameEndMs < 2 * INPUT_SEND_INTERVAL_MS) return;
     if (!this.canServiceNetworkGap() || document.hidden || !document.hasFocus()) {
       this.lastNetworkFrameEndMs = undefined;

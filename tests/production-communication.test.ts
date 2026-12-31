@@ -3,6 +3,7 @@ import { EventEmitter, once } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Writable } from "node:stream";
 import test from "node:test";
+import { ProductionPlayback } from "../client/production-playback";
 import type { PlaybackSummary } from "../shared/production-playback";
 import { classifyHttpRoute, ProductionCommunication } from "../server/production-communication";
 
@@ -207,6 +208,48 @@ test("only the joined peer's valid playback can carry aggregate arrival timing",
   assert.equal(entries.at(-1).omitted.playback, 1);
   assert.equal(entries.at(-1).omitted.invalidPlayback, 1);
   assert.doesNotMatch(lines.join(""), /never-log-this/);
+});
+
+test("only a joined, admitted probe logs projected gaps and invalid siblings fail independently", t => {
+  const client = new ProductionPlayback("test", () => true);
+  client.frame(0, true);
+  client.finishFrame(0, 1, 12, 12, 50, 50);
+  client.recordGapTimer(32);
+  client.recordGapTimer(1810);
+  for (let at = 2177; at < 15_000; at += 16) client.frame(at, true);
+  client.frame(15_000, true);
+  const report = client.takeProbe(15_000);
+  assert.ok(report?.frameGaps && report.joinTiming);
+  const { playback, joinTiming, frameGaps } = report;
+  const { log, lines, records, advance } = setup();
+  log.start();
+  t.after(() => log.stop());
+  const ws = peer();
+  log.open(ws, { bytesRead: 0, bytesWritten: 0 });
+  log.playback(ws, 1, playback, joinTiming, frameGaps);
+  log.playerJoin(ws);
+  log.playback(ws, 2, undefined, undefined, frameGaps);
+  log.playback(ws, 3, { ...playback, frames: -1 }, joinTiming, frameGaps);
+  log.playback(ws, 4, playback, joinTiming, frameGaps);
+  log.playback(ws, 5, playback, joinTiming, frameGaps);
+  advance(15_000);
+  log.playback(ws, 6, playback, joinTiming, { ...frameGaps, from500: { ...frameGaps.from500, name: "private" } });
+  advance(15_000);
+  log.playback(ws, 7, playback, { ...joinTiming, location: "private" }, frameGaps);
+  advance(15_000);
+  log.playback(ws, 8, playback, joinTiming); // previous server call shape
+  log.flush();
+  const entries = records();
+  const rows = entries.filter(row => row.event === "client.playback");
+  assert.deepEqual(rows.map(row => row.tick), [4, 6, 7, 8]);
+  for (const row of rows) assert.deepEqual(row.playback, playback);
+  assert.deepEqual(rows.map(row => row.frameGaps), [frameGaps, undefined, frameGaps, undefined]);
+  assert.deepEqual(rows.map(row => row.joinTiming), [joinTiming, joinTiming, undefined, joinTiming]);
+  assert.equal(rows[0].frameGaps.from500.outsideUs, 2_165_000);
+  assert.equal(rows[0].frameGaps.maxGapTimerCalls, 2);
+  assert.equal(entries.at(-1).omitted.playback, 1);
+  assert.equal(entries.at(-1).omitted.invalidPlayback, 1);
+  assert.doesNotMatch(lines.join(""), /private/);
 });
 
 test("a stalled output skips logs without queuing or interrupting measurements", async t => {

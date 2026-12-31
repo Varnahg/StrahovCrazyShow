@@ -22,6 +22,10 @@ const MAX_LEAD_TICKS = MAX_FUTURE_INPUT_TICKS - 4;
 // Cover a 15FPS producer plus one-way transport; future bound still leaves four
 // extra server ticks. Lead alone cannot repair an indefinitely stalled renderer.
 const DELIVERY_MARGIN_TICKS = 5;
+// After two misses, hold the extra lead for half a second of server progress
+// unless the queue refills sooner. Give back one tick at a time.
+const LEAD_HOLD_TICKS = INPUT_TIMELINE_HZ / 2;
+const LEAD_DECAY_TICKS = INPUT_TIMELINE_HZ / 4;
 const RTT_CONFIRMATION_MS = 2500;
 // 1050ms reply cooldown + up to 1000ms UI timer phase + a ~534ms spike.
 const RTT_BASELINE_MAX_AGE_MS = 3000;
@@ -73,6 +77,11 @@ export class NetworkTimeline {
   private receivedAt = 0;
   private predictedSeq = 0;
   private inputs = new Map<number, TimelineInput>();
+  private feedbackAfterSeq = 0;
+  private missedDeadline = false;
+  private leadFloor = 0;
+  private feedbackLimit = MAX_LEAD_TICKS;
+  private decayAtSeq = 0;
   private rttMs = 0;
   private rawRttMs: number | null = null;
   private rttMeasuredAt: number | null = null;
@@ -141,6 +150,7 @@ export class NetworkTimeline {
    * A pending high sample becomes conservative evidence when its owner leaves. */
   resetRttSelection(): void {
     this.observePlan?.({kind:"reset"});
+    this.resetDeliveryFeedback(this.predictedSeq);
     if (this.pendingRtt) this.applyRtt(this.pendingRtt.rttMs);
     this.pendingRtt = null;
     this.rttMeasuredAt = null;
@@ -161,11 +171,43 @@ export class NetworkTimeline {
     this.hasTimingSample = true;
   }
 
-  get leadTicks() {
+  private get baseLeadTicks() {
     return Math.min(
       MAX_LEAD_TICKS,
       Math.max(DEFAULT_INPUT_LEAD_TICKS, requiredLeadTicks(this.rttMs)),
     );
+  }
+
+  get leadTicks() {
+    return Math.max(this.baseLeadTicks, this.leadFloor);
+  }
+
+  private resetDeliveryFeedback(seq: number) {
+    this.feedbackAfterSeq = seq;
+    this.missedDeadline = false;
+    this.leadFloor = 0;
+  }
+
+  private observeDelivery({ ack, receivedSeq }: TimelineAuthority) {
+    // ack advances even through holes. A lower highest accepted sequence proves
+    // this produced command missed its deadline, not where it was delayed.
+    // Ignore neutral catch-up, forgotten inputs and epochs without feedback.
+    const missed =
+      receivedSeq !== undefined && receivedSeq > 0 && receivedSeq < ack &&
+      ack > this.feedbackAfterSeq && this.inputs.has(ack);
+    if (missed && this.missedDeadline) {
+      this.leadFloor = Math.min(this.feedbackLimit, this.leadTicks + 1);
+      this.decayAtSeq = ack + LEAD_HOLD_TICKS;
+      this.missedDeadline = false;
+      return;
+    }
+    this.missedDeadline = missed;
+    const replenished = receivedSeq !== undefined && receivedSeq - ack >= DELIVERY_MARGIN_TICKS;
+    if (this.leadFloor && (replenished || ack >= this.decayAtSeq)) {
+      this.leadFloor--;
+      if (this.leadFloor <= this.baseLeadTicks) this.leadFloor = 0;
+      this.decayAtSeq = ack + LEAD_DECAY_TICKS;
+    }
   }
 
   get deliveryBudgetExceeded() {
@@ -200,10 +242,21 @@ export class NetworkTimeline {
       epochChanged ||
       authority.ack > this.predictedSeq ||
       this.predictedSeq - authority.ack > MAX_TIMELINE_REPLAY_TICKS;
+    const overBudget = this.deliveryBudgetExceeded;
+    if (rebase || overBudget)
+      this.resetDeliveryFeedback(rebase ? authority.ack : this.predictedSeq);
+    else this.observeDelivery(authority);
     // Clock and delivery lead use the same selected estimate, including the
     // bounded baseline during an unconfirmed spike. Raw high never calibrates.
     // A confirmed/expired over-budget sample still leaves calibration pending.
-    const canCalibrate = this.hasTimingSample && !this.deliveryBudgetExceeded;
+    const canCalibrate = this.hasTimingSample && !overBudget;
+    // On an asymmetric link all the calibration offset could be outbound.
+    // Keep room for it even after RTT falls, without changing the base lead.
+    if (epochChanged || (this.clockNeedsCalibration && canCalibrate)) {
+      const offset = canCalibrate ? Math.ceil(this.rttMs / 2 / STEP_MS) : 0;
+      this.feedbackLimit = Math.min(MAX_LEAD_TICKS, MAX_FUTURE_INPUT_TICKS - offset);
+      this.leadFloor = Math.min(this.leadFloor, this.feedbackLimit);
+    }
     if (epochChanged) {
       this.clockSeq =
         authority.ack + (canCalibrate ? this.rttMs / 2 / STEP_MS : 0);
@@ -272,10 +325,14 @@ export class NetworkTimeline {
     if (!Number.isFinite(now) || ageMs < 0 || ageMs > MAX_AUTHORITY_AGE_MS)
       return { status: "waiting", reason: "stale-authority" };
     const estimatedServerSeq = this.estimateServerSeq(now);
-    const leadTicks = this.leadTicks;
-    const targetSeq = Math.floor(estimatedServerSeq + 1e-8) + leadTicks;
-    if (targetSeq - this.anchor.ack > MAX_TIMELINE_REPLAY_TICKS)
+    const serverSeq = Math.floor(estimatedServerSeq + 1e-8);
+    const availableLead = MAX_TIMELINE_REPLAY_TICKS - (serverSeq - this.anchor.ack);
+    const baseLead = this.baseLeadTicks;
+    if (baseLead > availableLead)
       return { status: "waiting", reason: "prediction-budget" };
+    // Optional feedback must never trigger (or suppress) an epoch recovery.
+    const leadTicks = Math.min(availableLead, Math.max(baseLead, this.leadFloor));
+    const targetSeq = serverSeq + leadTicks;
     let steps = 0;
     // Catch-up time already resolved (or about to be resolved before a packet
     // can arrive) uses neutral controls. Do not consume a fresh jump edge there.
@@ -300,6 +357,10 @@ export class NetworkTimeline {
         time: this.stepTime(seq),
       });
       this.inputs.set(seq, input);
+      if (!deliverable) {
+        this.feedbackAfterSeq = seq;
+        this.missedDeadline = false;
+      }
       this.predictedSeq = seq;
       steps++;
     }

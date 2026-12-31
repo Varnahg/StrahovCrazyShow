@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  PLAYBACK_MAX_ADDITIONS, PLAYBACK_MAX_FRAMES, readPlaybackJoinTiming, readPlaybackSummary, type PlaybackSummary,
+  PLAYBACK_MAX_ADDITIONS, PLAYBACK_MAX_FRAMES, readPlaybackFrameGaps, readPlaybackJoinTiming, readPlaybackSummary,
+  type PlaybackSummary,
 } from "../shared/production-playback";
 import { networkProbeNonce, networkProbeReply } from "../shared/network-diagnostics";
 
@@ -90,4 +91,67 @@ test("arrival projection rejects content, unsafe numbers and impossible interval
   const previous = { additions: 0, maxIndex: 1, atMax: 0, firstMs: null, beforeFrames: 1, afterFrames: null };
   assert.deepEqual(readPlaybackJoinTiming(previous, sample), previous);
   assert.equal(readPlaybackJoinTiming(previous, { ...sample, maxFrameMs: 99 }), null);
+});
+
+const withPhases = {
+  ...sample, maxFramePhases: { beforeRenderMs: 1, renderMs: 10, afterRenderMs: 1, pipelineCacheMisses: 0 },
+};
+const severe = {
+  totalUs: 530_100, callbackUs: 12_500, outsideUs: 517_600, callbackMajority: 0, outsideMajority: 1, unmeasured: 0,
+};
+const all = { ...severe, totalUs: 630_100, callbackUs: 112_500, callbackMajority: 1 };
+const frameGaps = {
+  from100: all, from500: severe, maxGapTimerCalls: 9, pipelineN3: 0, pipelineN2: 2, pipelineN1: null, pipelineN: 0,
+};
+
+test("gap projection keeps the v1 envelope independent, bounded and detached", () => {
+  const probe = { nonce: 10, playback: withPhases, frameGaps };
+  assert.equal(networkProbeNonce(probe), 10);
+  assert.deepEqual(networkProbeReply(10, 11, 12), { nonce: 10, serverTick: 11, serverTimeMs: 12 });
+  assert.deepEqual(readPlaybackSummary(probe.playback), withPhases);
+  assert.equal(readPlaybackSummary({ ...withPhases, frameGaps }), null);
+  const parsed = readPlaybackFrameGaps(probe.frameGaps, probe.playback);
+  assert.deepEqual(parsed, frameGaps);
+  assert.notEqual(parsed, frameGaps);
+  assert.notEqual(parsed.from100, all);
+  assert.notEqual(parsed.from500, severe);
+  const noCounter = { ...frameGaps, pipelineN: null };
+  assert.deepEqual(readPlaybackFrameGaps(noCounter, {
+    ...sample, maxFramePhases: { ...withPhases.maxFramePhases, pipelineCacheMisses: null },
+  }), noCounter);
+  const missingEnd = {
+    ...noCounter, maxGapTimerCalls: null,
+    from100: { ...all, callbackUs: 100_000, outsideUs: 0, outsideMajority: 0, unmeasured: 1 },
+    from500: { ...severe, callbackUs: 0, outsideUs: 0, outsideMajority: 0, unmeasured: 1 },
+  };
+  assert.deepEqual(readPlaybackFrameGaps(missingEnd, sample), missingEnd);
+  assert.equal(readPlaybackFrameGaps({ ...missingEnd, maxGapTimerCalls: 0 }, sample), null);
+});
+
+test("gap projection rejects content, wrong counts, impossible splits, threshold or maximum conflicts", () => {
+  const { pipelineN2: _, ...missing } = frameGaps;
+  for (const raw of [
+    null, undefined, missing, [frameGaps], { ...frameGaps, ["__proto__"]: {} },
+    { ...frameGaps, pipelineN3: -1 }, { ...frameGaps, pipelineN2: NaN }, { ...frameGaps, pipelineN: null },
+    { ...frameGaps, pipelineN1: "private" }, { ...frameGaps, pipelineN1: Number.MAX_SAFE_INTEGER + 1 },
+    { ...frameGaps, maxGapTimerCalls: -1 }, { ...frameGaps, maxGapTimerCalls: 520 },
+    { ...frameGaps, maxGapTimerCalls: 0.1 }, { ...frameGaps, maxGapTimerCalls: "private" },
+    { ...frameGaps, from500: { ...severe, raw: "private" } }, { ...frameGaps, from100: [all] },
+    { ...frameGaps, from100: { ...all, callbackUs: Infinity } },
+    { ...frameGaps, from100: { ...all, callbackMajority: 0.1 } },
+    { ...frameGaps, from100: { ...all, callbackMajority: 2 } },
+    { ...frameGaps, from100: { ...all, outsideMajority: 0 } },
+    { ...frameGaps, from100: { ...all, totalUs: 630_099, callbackUs: 112_499 } },
+    { ...frameGaps, from100: { ...all, totalUs: 1_030_100, callbackUs: 512_500 } },
+    { ...frameGaps, from100: { ...all, totalUs: 15_001_000 } },
+    { ...frameGaps, from500: { ...severe, callbackUs: 11_999, outsideUs: 518_101 } },
+    { ...frameGaps, from500: { ...severe, callbackUs: 13_000, outsideUs: 517_100 } },
+    { ...frameGaps, from500: { ...severe, totalUs: 529_999, outsideUs: 517_499 } },
+    { ...frameGaps, from500: { ...severe, outsideUs: 517_599 } },
+    { ...frameGaps, from500: { ...severe, unmeasured: 1, outsideMajority: 0 } },
+  ]) assert.equal(readPlaybackFrameGaps(raw, withPhases), null, JSON.stringify(raw));
+  assert.equal(readPlaybackFrameGaps({ ...frameGaps, pipelineN: null }, sample), null);
+  assert.equal(readPlaybackFrameGaps(frameGaps, { ...withPhases, frames: 2 }), null);
+  assert.equal(readPlaybackFrameGaps(frameGaps, { ...withPhases, hitch500: 2 }), null);
+  assert.equal(readPlaybackFrameGaps(frameGaps, { ...sample, hitch100: 0, hitch500: 0, maxFrameMs: 16 }), null);
 });
