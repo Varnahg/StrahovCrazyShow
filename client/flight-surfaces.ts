@@ -86,10 +86,12 @@ export const flightTint = `  let fibre = materialField.a - .5;
     let bare = u < -4.5;
     let trunk = u > -2.5;
     let broad = u > -3.5 && u < -2.5;
-    if (bare && hole > .18) { discard; }
-    if (broad && hole > .85) { discard; }
+    if (broad && hole > .85 * uv.y) { discard; }
+    if (!trunk && !bare && !broad && hole > uv.y) { discard; }
     let foliage = select(vec3f(.202,.315,.216),vec3f(.285,.398,.175),broad);
-    let crown = mix(foliage * vec3f(.68,.77,.83),foliage * vec3f(1.37,1.26,1.07),
+    let crownAutumn = smoothstep(.08,.98,uv.x);
+    let seasonal = mix(foliage,vec3f(.47,.245,.068),crownAutumn);
+    let crown = mix(seasonal * vec3f(.68,.77,.83),seasonal * vec3f(1.37,1.26,1.07),
       smoothstep(.16,.84,materialField.a));
     tint = select(crown,vec3f(.29,.215,.16) * (1. + .43 * fibre),trunk || bare) * v;
   } else if (u < 0.) {

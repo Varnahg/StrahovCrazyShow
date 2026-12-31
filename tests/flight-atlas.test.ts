@@ -203,6 +203,16 @@ test("roof coordinates preserve physical lengths, outline and the linear texture
 test("flight WGSL keeps the historical mask, fixed depth and fog, gradients before discard", () => {
   assert.equal(
     hash(clearFragment),
+    "3f4cc921058a6c28c2b02002737ffdbcf20934f2d9c763a632a02885ac63547f",
+  );
+  // Keep the entire old projection, handoff, terrain and building shader
+  // pinned even though bare trees now draw actual wood instead of holes.
+  const previous = clearFragment.replace(/    let wood = u > -2\.5[\s\S]*?,wood\) \* v;/,
+    `    if (u < -4.5 && hole > .18) { discard; }
+    if (u > -3.5 && u < -2.5 && hole > .85) { discard; }
+    tint = select(vec3f(.21,.32,.20),vec3f(.29,.215,.16),u > -2.5 || u < -4.5) * v;`);
+  assert.equal(
+    hash(previous),
     "32a2af17879ca39480199998aff5ef93d336d744a68242613e6d275094bce0b9",
   );
   for (const haze of [false, true]) {
