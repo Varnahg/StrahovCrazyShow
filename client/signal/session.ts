@@ -126,9 +126,10 @@ export class SignalSession {
     if (fresh) this.foundUntil = frame.elapsedMs + 5500;
     // Frozen is shared by the team. Only claim eye contact from our own pose.
     const active = running && me.alive && !this.background && !menu;
-    const inSight = active && frame.collector.frozen &&
+    const inSight = active && !me.mustMove && !frame.collector.hidden && frame.collector.frozen &&
       (frame.players.length === 1 || signalWatching(map, me, frame.collector));
     if (active && v?.loaded) this.ambience.update(frame, me, !!fresh, inSight);
+    else if (frame.collector.hidden && !v?.frame.collector.hidden) this.ambience.hidePursuit();
     this.update({
       frame, you, me, menu, inSight, loaded: !!v?.loaded, leaving: false,
       muted: this.ambience.muted, light: me.alive && this.controls.light,

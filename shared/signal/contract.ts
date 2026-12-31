@@ -22,14 +22,16 @@ export type SignalPlayer = {
   x: number; z: number; yaw: number; pitch: number;
   alive: boolean; light: boolean;
   stamina: number; // 0..1
-  noise: number; // 0..1 screen interference
+  noise: number; // 0..1 proximity, zero while hidden or caught
+  mustMove?: boolean; // true only while this player must leave their last watch post
 };
 export type SignalFrame = {
   heat: number; tick: number; phase: SignalPhase;
   host: number; mapIndex: number; elapsedMs: number;
   collected: number; // bit mask, shared by the whole team
   players: SignalPlayer[];
-  collector: { x: number; z: number; yaw: number; frozen: boolean };
+  // During an absence XZ is the last visible pose, never the next hiding place.
+  collector: { x: number; z: number; yaw: number; frozen: boolean; hidden?: boolean };
 };
 export type SignalEvent =
   | { type: "frame"; you: number; frame: SignalFrame }

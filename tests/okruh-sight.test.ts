@@ -96,14 +96,20 @@ test("the public follow camera selects detail to 92 m, then a single clipped ter
   scene.onBeforeCameraRenderObservable.notifyObservers(camera);
   assert(layer.isVisible);
 
-  const material = layer.material, texture = material.getActiveTextures()[0];
+  const material = layer.material, maps = material.getActiveTextures();
+  assert.equal(maps.length, 2);
+  assert.equal(layer.metadata.flightSurfaces, true);
+  const [texture, surfaceMap] = maps;
   const atlas = texture.getInternalTexture()!;
   assert.equal(atlas.width * atlas.height, 2048 * 2048);
   atlas.isReady = true; // NullEngine has no upload completion.
+  surfaceMap.getInternalTexture()!.isReady = true;
   if (!layer.isReady(true)) await setImmediate();
   assert(layer.isReady(true));
   const part = layer.subMeshes[0], effect = part.effect!;
   assert.match(effect.vertexSourceCode, /nearShell/);
+  assert.match(effect.vertexSourceCode, /sitePoint/);
+  assert.match(effect.fragmentSourceCode, /flightMap/);
   assert.match(effect.fragmentSourceCode, /exp\(-d \* uniforms\.vFogInfos\.w\)/);
   const densities: number[] = [];
   const write = effect.setFloat4.bind(effect);
@@ -121,6 +127,7 @@ test("the public follow camera selects detail to 92 m, then a single clipped ter
   assert(Math.abs(Math.exp(-150 * densities[1]) - .05) < 1e-9);
   layer.dispose();
   assert(!scene.textures.includes(texture));
+  assert(!scene.textures.includes(surfaceMap));
 });
 
 test("loopback applies the same horizon only in WebGPU, keeping normal WebGL2 weather", async t => {

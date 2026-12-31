@@ -118,6 +118,28 @@ test("all three yards share authoritative page faces, eye direction, lamp and ac
   const frozen=pose();
   draw(.236);draw(.117);
   assert.deepEqual(pose(),frozen);
+  const glow=scene.getLightByName("signal:collector lens")!;
+  const intensity=glow.intensity;
+  const torch=scene.getLightByName("signal:torch")!;
+  const current=scene.activeCamera!.position.clone();
+  const meshes=scene.meshes.length;
+  frame.collector={...frame.collector,hidden:true,frozen:false};
+  draw();
+  assert.ok(!collector.isEnabled() && collector.getChildMeshes().every(m=>!m.isEnabled()));
+  assert.equal(glow.intensity,0);
+  assert.equal(torch.intensity,2.25);
+  draw(0,0,false);
+  assert.equal(torch.intensity,0);
+  assert.equal(glow.intensity,0);
+  frame.collector={...map.collector,yaw:1,frozen:false};
+  draw(0,0,false);
+  const returned=signalToWorld(map,map.collector);
+  assert.ok(collector.isEnabled());
+  assert.deepEqual(collector.position.asArray(),[returned.x,signalGround(map,map.collector),returned.z]);
+  assert.equal(glow.intensity,intensity);
+  assert.equal(torch.intensity,0);
+  assert.equal(scene.meshes.length,meshes);
+  assert.ok(scene.activeCamera!.position.equals(current));
   const tree=map.solids.find(o=>o.kind==="tree" &&
     signalFits(map,{x:o.x-o.w/2-.365,z:o.z}) && signalFits(map,{x:o.x+o.w/2+.365,z:o.z}));
   assert(tree);

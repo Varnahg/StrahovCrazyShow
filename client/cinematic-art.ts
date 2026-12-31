@@ -25,6 +25,8 @@ export type CampusSurfaceArt = Readonly<{
   farDetail: number;
 }>;
 
+// Preserve roughly two thirds of the contrast previously lost to distance.
+// Only the far endpoint changes. Mips still control the available frequencies.
 const ART: Readonly<Record<string, CampusSurfaceArt>> = {
   // Cool the olive bias of the generic source. Keep pavement clearly darker
   // than concrete; do not paste aerial shadows, vehicles or road repairs here.
@@ -39,7 +41,7 @@ const ART: Readonly<Record<string, CampusSurfaceArt>> = {
     specularIntensity: 0.67,
     sourceMean: [0.092028, 0.082484, 0.06154],
     nearDetail: 0.9,
-    farDetail: 0.64,
+    farDetail: 0.81,
   },
   concrete: {
     tint: [0.83, 0.84, 0.79],
@@ -52,7 +54,7 @@ const ART: Readonly<Record<string, CampusSurfaceArt>> = {
     specularIntensity: 0.52,
     sourceMean: [0.490326, 0.490326, 0.490326],
     nearDetail: 0.94,
-    farDetail: 0.82,
+    farDetail: 0.9,
   },
   plaster: {
     tint: [0.98, 0.965, 0.91],
@@ -67,7 +69,7 @@ const ART: Readonly<Record<string, CampusSurfaceArt>> = {
     specularIntensity: 0.43,
     sourceMean: [0.687218, 0.661026, 0.638101],
     nearDetail: 0.68,
-    farDetail: 0.52,
+    farDetail: 0.63,
   },
   grass: {
     tint: [0.94, 0.9, 0.76],
@@ -80,7 +82,7 @@ const ART: Readonly<Record<string, CampusSurfaceArt>> = {
     specularIntensity: 0.27,
     sourceMean: [0.057231, 0.10811, 0.018593],
     nearDetail: 0.8,
-    farDetail: 0.55,
+    farDetail: 0.72,
   },
   paving: {
     tint: [0.96, 0.95, 0.9],
@@ -93,7 +95,7 @@ const ART: Readonly<Record<string, CampusSurfaceArt>> = {
     specularIntensity: 0.53,
     sourceMean: [0.216666, 0.219948, 0.200163],
     nearDetail: 0.88,
-    farDetail: 0.76,
+    farDetail: 0.84,
   },
   sett: {
     tint: [0.94, 0.95, 0.93],
@@ -106,7 +108,7 @@ const ART: Readonly<Record<string, CampusSurfaceArt>> = {
     specularIntensity: 0.58,
     sourceMean: [0.299795, 0.31009, 0.247003],
     nearDetail: 0.88,
-    farDetail: 0.76,
+    farDetail: 0.84,
   },
   gravel: {
     tint: [0.95, 0.93, 0.86],
@@ -119,7 +121,7 @@ const ART: Readonly<Record<string, CampusSurfaceArt>> = {
     specularIntensity: 0.35,
     sourceMean: [0.262178, 0.240306, 0.19394],
     nearDetail: 0.82,
-    farDetail: 0.64,
+    farDetail: 0.76,
   },
 };
 

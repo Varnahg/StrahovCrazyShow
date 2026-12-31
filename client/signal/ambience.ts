@@ -2,6 +2,12 @@ import type { SignalFrame, SignalPlayer } from "../../shared/signal/contract";
 import { getAudioSettings } from "../audio/settings";
 import { contact, noiseBuffer } from "../audio/timbre";
 
+/** A per-player warning, including danger behind us and in the dark. */
+export function signalInterference(frame: SignalFrame, me: SignalPlayer) {
+  if (frame.phase !== "running" || !me.alive || frame.collector.hidden || !Number.isFinite(me.noise)) return 0;
+  return Math.min(1, Math.max(0, me.noise));
+}
+
 /** Original wind, rustle, breath and impacts. All voices share one output.
  * Server snapshots drive the sounds, including the distance of each step. */
 class CourtyardSounds {
@@ -9,6 +15,10 @@ class CourtyardSounds {
   private readonly noise: AudioBuffer;
   private readonly wind: AudioBufferSourceNode;
   private readonly draught: GainNode;
+  private readonly pursuit: GainNode;
+  private hidden = false;
+  private readonly breaths: AudioBufferSourceNode[] = [];
+  private fadeEnd = 0;
   private readonly soles: AudioBuffer[] = [];
   private lastNoise = -1;
   private lastVolume = 0;
@@ -25,6 +35,9 @@ class CourtyardSounds {
     this.master = context.createGain();
     this.master.gain.value = 0;
     this.master.connect(context.destination);
+    this.pursuit = context.createGain();
+    this.pursuit.gain.value = 1;
+    this.pursuit.connect(this.master);
     this.noise = noiseBuffer(context);
     this.wind = context.createBufferSource();
     this.wind.buffer = this.noise;
@@ -35,35 +48,36 @@ class CourtyardSounds {
     this.wind.start();
   }
 
-  private route(source: AudioNode, pan: number) {
+  private route(source: AudioNode, pan: number, output = this.master) {
     const gain = this.context.createGain();
     source.connect(gain);
     if (pan && this.context.createStereoPanner) {
       const ears = this.context.createStereoPanner();
       ears.pan.value = pan;
-      gain.connect(ears).connect(this.master);
-    } else gain.connect(this.master);
+      gain.connect(ears).connect(output);
+    } else gain.connect(output);
     return gain;
   }
 
-  private band(source: AudioBufferSourceNode, hz: number, q: number, pan = 0) {
+  private band(source: AudioBufferSourceNode, hz: number, q: number, pan = 0, output = this.master) {
     const filter = this.context.createBiquadFilter();
     filter.type = "bandpass";
     filter.frequency.value = hz;
     filter.Q.value = q;
     source.connect(filter);
-    return this.route(filter, pan);
+    return this.route(filter, pan, output);
   }
 
-  private gust(hz: number, level: number, duration: number, pan = 0, delay = 0, attack = .008) {
+  private gust(output: GainNode, hz: number, level: number, duration: number, pan = 0, delay = 0, attack = .008) {
     const at = this.context.currentTime + delay;
     const source = this.context.createBufferSource();
     source.buffer = this.noise;
-    const envelope = this.band(source, hz, hz < 180 ? 3.5 : 1.2, pan).gain;
+    const envelope = this.band(source, hz, hz < 180 ? 3.5 : 1.2, pan, output).gain;
     envelope.setValueAtTime(0, at);
     envelope.linearRampToValueAtTime(level, at + attack);
     envelope.exponentialRampToValueAtTime(.0001, at + duration);
     source.start(at, .1, duration);
+    return source;
   }
 
   private walk(ms: number, me: SignalPlayer) {
@@ -88,7 +102,23 @@ class CourtyardSounds {
     source.start();
   }
 
+  hidePursuit() {
+    if (this.hidden) return;
+    this.hidden = true;
+    this.watching = false;
+    const now = this.context.currentTime;
+    this.fadeEnd = now + .04;
+    this.pursuit.gain.cancelScheduledValues(now);
+    this.pursuit.gain.setTargetAtTime(0, now, .008);
+    // Both layers may still be playing or scheduled when the hunter vanishes.
+    // Never let reopening the shared gain bring the old bearing back.
+    for (const source of this.breaths) source.stop(this.fadeEnd);
+    this.breaths.length = 0;
+    this.nextBreath = this.fadeEnd;
+  }
+
   update(volume: number, frame: SignalFrame, me: SignalPlayer, paper: boolean, inSight: boolean) {
+    if (frame.collector.hidden) this.hidePursuit();
     if (!volume) return this.silence();
     const now = this.context.currentTime;
     if (volume !== this.lastVolume) {
@@ -96,27 +126,33 @@ class CourtyardSounds {
       this.lastVolume = volume;
     }
     this.walk(frame.elapsedMs, me);
-    const { noise } = me;
+    const noise = signalInterference(frame, me);
     if (noise !== this.lastNoise) {
       this.draught.gain.setTargetAtTime(.055 + .19 * noise * noise, now, .12);
       this.lastNoise = noise;
     }
     if (paper) {
-      this.gust(4100, .14, .3);
-      this.gust(2100, .2, .37, 0, .1);
+      this.gust(this.master, 4100, .14, .3);
+      this.gust(this.master, 2100, .2, .37, 0, .1);
+    }
+    if (frame.collector.hidden) return;
+    if (this.hidden) {
+      this.hidden = false;
+      this.pursuit.gain.setTargetAtTime(1, Math.max(now, this.fadeEnd), .025);
     }
     // A hollow double knock only on first eye contact, never on every frame.
     if (inSight && !this.watching && now >= this.nextKnock) {
-      this.gust(113, .48 + .36 * noise, .52);
-      this.gust(90, .32 + .3 * noise, .64, 0, .19);
+      this.gust(this.pursuit, 113, .48 + .36 * noise, .52);
+      this.gust(this.pursuit, 90, .32 + .3 * noise, .64, 0, .19);
       this.nextKnock = now + 3;
     }
     this.watching = inSight;
     if (!frame.collector.frozen && noise > .1 && now >= this.nextBreath) {
       const dx = frame.collector.x - me.x, dz = frame.collector.z - me.z;
       const right = (dz * Math.sin(me.yaw) - dx * Math.cos(me.yaw)) / Math.max(1, Math.hypot(dx, dz));
-      this.gust(870, .24 * noise, 1.1, right * .8, 0, .32);
-      this.gust(2250, .1 * noise, .85, right * .6, .18, .16);
+      // The shortest interval is 1.25 s, longer than both layers.
+      this.breaths[0] = this.gust(this.pursuit, 870, .24 * noise, 1.1, right * .8, 0, .32);
+      this.breaths[1] = this.gust(this.pursuit, 2250, .1 * noise, .85, right * .6, .18, .16);
       this.nextBreath = now + 2.8 - 1.55 * noise;
     }
   }
@@ -163,6 +199,10 @@ export class SignalAmbience {
 
   silence() {
     this.sounds?.silence();
+  }
+
+  hidePursuit() {
+    this.sounds?.hidePursuit();
   }
 
   close() {

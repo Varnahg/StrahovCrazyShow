@@ -17,6 +17,15 @@ function valid(value: unknown, heat: number): value is Command {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const command = value as Record<string, unknown>;
   if (command.heat !== heat) return false;
+  // A move cannot also supply server state, a target position or a random seed.
+  for (const key in command) {
+    if (key === "type" || key === "heat") continue;
+    if (command.type === "pickup" && key === "note") continue;
+    if (command.type === "map" && key === "mapIndex") continue;
+    if (command.type === "move" && (key === "seq" || key === "forward" || key === "right" ||
+      key === "sprint" || key === "light" || key === "yaw" || key === "pitch")) continue;
+    return false;
+  }
   switch (command.type) {
     case "map": return index(command.mapIndex, SIGNAL_MAPS.length);
     case "pickup": return index(command.note, SIGNAL_PAGES);
@@ -51,6 +60,7 @@ export class SignalManager implements Activity {
   constructor(
     private readonly send: (id: string, event: SignalEvent) => void,
     private readonly onReturn: (id: string, heat: number, reason: string) => void,
+    private readonly nextSeed?: () => number,
   ) {}
 
   has(id: string) { return this.members.some(m => m.id === id); }
@@ -65,7 +75,7 @@ export class SignalManager implements Activity {
   }
 
   private selectMap(map: SignalMap) {
-    this.hunt = new SignalHunt(map);
+    this.hunt = new SignalHunt(map, this.nextSeed?.());
     for (const m of this.members) {
       m.player = spawn(map, m.player.slot, m.player.name);
       m.input = undefined;
@@ -172,7 +182,11 @@ export class SignalManager implements Activity {
       heat: this.heat, tick: this.tick, phase: this.phase, mapIndex: this.hunt.map.id,
       host: this.members[0].player.slot, elapsedMs: Math.round(this.elapsed * 1000 / SIGNAL_HZ),
       collected: this.hunt.collected, collector: { ...this.hunt.collector },
-      players: this.members.map(m => ({ ...m.player })),
+      players: this.members.map(({ player }) => {
+        const snapshot = { ...player };
+        if (this.phase === "running" && this.hunt.mustMove(player)) snapshot.mustMove = true;
+        return snapshot;
+      }),
     };
   }
 
