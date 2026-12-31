@@ -1455,6 +1455,7 @@ export function App() {
     }
   };
   const reconnect = async () => {
+    if (!game.current?.ready) return;
     const attempt = ++connectionAttempt.current;
     try {
       await connect(attempt);
@@ -1895,7 +1896,7 @@ export function App() {
       {ready && hud.details && stats && !stats.vehicle && (
         <FootContext zone={stats.zone} car={stats.vehicleName} />
       )}
-      {mode === "multi" && !connected && (
+      {ready && mode === "multi" && !connected && (
         <button className="reconnect primary" onClick={reconnect}>
           {t("Obnovit spojení")}
         </button>

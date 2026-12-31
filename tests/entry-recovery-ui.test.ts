@@ -30,6 +30,23 @@ function compile(code:string) {
 }
 const call=compile("("+effect.replaceAll("import(","load(").replaceAll("import.meta.env","flags")+")()");
 const render=compile("("+screen+")");
+
+test("reconnect is unreachable during module failure and cannot invalidate the update probe",async()=>{
+  assert.match(input,/\{ready && mode === "multi" && !connected && \(\s*<button className="reconnect primary"/);
+  const start=input.indexOf("const reconnect = async () =>");
+  const end=input.indexOf("const enter = async",start);
+  assert.ok(start>0 && end>start);
+  const js=compile("(()=>{"+input.slice(start,end)+"return reconnect;})()");
+  const connectionAttempt={current:7};
+  const calls:number[]=[];
+  for (const current of [null,{ready:false},{ready:true}]) {
+    const ready=!!current?.ready;
+    const execute=js.runInNewContext({game:{current},connectionAttempt,connect:async(n:number)=>calls.push(n)});
+    await execute();
+    assert.equal(connectionAttempt.current,ready?8:7);
+    assert.deepEqual(calls,ready?[8]:[]);
+  }
+});
 const tick=()=>new Promise<void>(resolve=>setImmediate(resolve));
 const failure=new TypeError("Failed to fetch dynamically imported module: https://strahov.reomnik.com/assets/game-BRwXDyHb.js");
 const update={href:"https://strahov.reomnik.com/?renderBackend=webgpu&revive=d39-8hsi"};

@@ -67,10 +67,21 @@ export async function prepareCadDelivery(
 // Only offer compression for valid weights on the two matching selectors.
 const validChoice = /^(?:br|\*)(?:\s*;\s*q\s*=\s*(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?$/i;
 function canCompress(req: Request) {
-  if (req.headers.range !== undefined || req.headers["if-range"] !== undefined) return false;
+  if (req.method === "GET" && /^bytes=/i.test(req.headers.range ?? "")) return false;
   const choices = req.headers["accept-encoding"]?.split(",") ?? [];
   return choices.every(value => !/^\s*(?:br|\*)\s*;/i.test(value) || validChoice.test(value.trim()));
 }
+
+// Only our exact SHA-256 tags can match. A force-validation request with a
+// matching entity tag still needs a response, not another copy of the model.
+function matches(value: string, etag: string, weak: boolean) {
+  return value.trim() === "*" || value.split(",").some(item => {
+    const tag = item.trim();
+    return tag === etag || (weak && tag === "W/" + etag);
+  });
+}
+
+const cacheControl = "public, max-age=31536000, immutable, no-transform";
 
 export async function sendCad(
   pair: Pair, req: Request, res: Response, fail: (error: { status?: number }) => void,
@@ -88,13 +99,30 @@ export async function sendCad(
     if (!req.acceptsEncodings("identity")) return fail({ status: 406 });
     return fallback();
   }
-  const ifRange = req.headers["if-range"];
+  const required = req.headers["if-match"];
+  if (required !== undefined) {
+    if (!matches(required, selected.etag, false)) return fail({ status: 412 });
+  } else {
+    const since = req.headers["if-unmodified-since"];
+    if (since && Math.floor(selected.stamp.mtimeMs / 1000) * 1000 > Date.parse(since))
+      return fail({ status: 412 });
+  }
+  const cached = req.headers["if-none-match"];
+  if (cached && matches(cached, selected.etag, true)) {
+    res.setHeader("ETag", selected.etag);
+    res.setHeader("Cache-Control", cacheControl);
+    res.status(304).end();
+    return;
+  }
+  const ifRange = req.headers.range === undefined ? undefined : req.headers["if-range"];
   res.sendFile(selected.name, {
     root: selected.root,
-    lastModified: false,
-    acceptRanges: !compressed && (ifRange === undefined || ifRange === selected.etag),
+    // These URLs include the verified content hash. Unlike the entry HTML,
+    // the same URL can safely honour dates for the original file.
+    lastModified: true,
+    acceptRanges: !compressed && req.method === "GET" && (ifRange === undefined || ifRange === selected.etag),
     headers: {
-      "Cache-Control": "public, max-age=31536000, immutable, no-transform",
+      "Cache-Control": cacheControl,
       "Content-Type": "model/gltf-binary",
       ETag: selected.etag,
       ...(compressed ? { "Content-Encoding": "br" } : {}),

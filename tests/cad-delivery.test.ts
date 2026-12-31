@@ -95,7 +95,7 @@ test("only exact versioned CAD URLs get long-lived variant-aware responses", asy
     assert.match(variant.headers["cache-control"]!, /max-age=31536000, immutable/);
     assert.equal(variant.headers.vary, "Accept-Encoding");
     assert.equal(variant.headers["content-type"], "model/gltf-binary");
-    assert.equal(variant.headers["last-modified"], undefined);
+    assert.ok(Number.isFinite(Date.parse(variant.headers["last-modified"]!)));
     assert.equal(variant.headers.etag, `"sha256-${digest(variant.body)}"`);
     const head = await get(url, headers, "HEAD");
     assert.equal(head.status, 200);
@@ -124,6 +124,56 @@ test("only exact versioned CAD URLs get long-lived variant-aware responses", asy
     assert.equal(response.headers["cache-control"], "no-store");
   }
   assert.equal((await get(url, br, "POST")).status, 405);
+});
+
+test("a forced validation can avoid the body, but weak validators cannot satisfy If-Match",async t=>{
+  const { dist, transfer, pin, url } = await fixture(t);
+  const get=await listen(t, dist, () => prepareCadDelivery(dist, transfer, [pin]));
+  for(const encoding of ["br","identity"]){
+    const request={"Accept-Encoding":encoding,"Cache-Control":"no-cache"};
+    const first=await get(url,request);
+    const tag=first.headers.etag!;
+    assert.equal(first.status,200);
+    const weak=await get(url,{...request,"If-Match":"W/"+tag});
+    assert.equal(weak.status,412);
+    for (const cond of [tag,"W/"+tag,'"previous", W/'+tag,"*"]) {
+      const current=await get(url,{...request,"If-None-Match":cond});
+      assert.equal(current.status,304);
+      assert.equal(current.headers.etag,tag);
+      assert.equal(current.headers.vary,"Accept-Encoding");
+      assert.equal(current.body.length,0);
+    }
+    assert.equal((await get(url,{...request,"If-None-Match":'"other"'})).status,200);
+    assert.equal((await get(url,{...request,"If-Match":'"old", '+tag})).status,200);
+    assert.equal((await get(url,{...request,"If-Match":"*"})).status,200);
+    assert.equal((await get(url,{...request,"If-None-Match":tag,"If-Match":'"other"'})).status,412);
+    assert.equal((await get(url,{...request,"If-None-Match":tag,"If-Unmodified-Since":"Fri, 02 Jan 1970 00:00:00 GMT"})).status,412);
+  }
+});
+
+test("If-Range alone and HEAD do not force a byte range or rule out an available representation", async t => {
+  const { dist, transfer, pin, url } = await fixture(t);
+  const get = await listen(t, dist, () => prepareCadDelivery(dist, transfer, [pin]));
+  const full = await get(url, br);
+  const brOnly = { "Accept-Encoding": "br, identity;q=0" };
+  for (const [headers, method] of [
+    [{ ...brOnly, "If-Range": '"stale"' }, "GET"],
+    [{ ...brOnly, Range: "bytes=0-3" }, "HEAD"],
+    [{ ...brOnly, "If-Range": full.headers.etag!, Range: "bytes=0-3" }, "HEAD"],
+  ] as const) {
+    const r = await get(url, headers, method);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers["content-encoding"], "br");
+    assert.equal(r.headers["content-range"], undefined);
+    assert.equal(r.headers["content-length"], full.headers["content-length"]);
+  }
+  const head = await get(url, { Range:"bytes=0-3" }, "HEAD");
+  assert.equal(head.status,200);
+  assert.equal(head.headers["content-range"],undefined);
+  const same = await get(url, { ...br, "If-Unmodified-Since":full.headers["last-modified"]! });
+  assert.equal(same.status,200);
+  assert.deepEqual(same.body,full.body);
+  assert.equal((await get(url, { ...br, "If-Unmodified-Since":"Fri, 02 Jan 1970 00:00:00 GMT" })).status,412);
 });
 
 test("ranges are always original GLB bytes, and errors cannot be cached as Brotli", async t => {
