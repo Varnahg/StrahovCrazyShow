@@ -23,6 +23,25 @@ export type PlaybackFramePhases = {
   pipelineCacheMisses: number | null;
 };
 
+/** Counts are playback.hitch100 / hitch500. The remainder is unmeasured time. */
+export type PlaybackGapTotals = {
+  totalUs: number;
+  callbackUs: number;
+  outsideUs: number;
+  unmeasured: number;
+};
+
+/** Separate from strict v1 playback. N opened the longest interval. */
+export type PlaybackFrameGaps = {
+  from100: PlaybackGapTotals;
+  from500: PlaybackGapTotals;
+  maxGapTimerCalls: number | null;
+  pipelineN3: number | null;
+  pipelineN2: number | null;
+  pipelineN1: number | null;
+  pipelineN: number | null;
+};
+
 export type PlaybackSummary = {
   v: 1;
   windowMs: number;
@@ -55,6 +74,15 @@ const joinFields: Record<keyof PlaybackJoinTiming, true> = {
   additions: true, maxIndex: true, atMax: true, firstMs: true, beforeFrames: true, afterFrames: true,
 };
 const joinFieldCount = Object.keys(joinFields).length;
+const gapFields: Record<keyof PlaybackFrameGaps, true> = {
+  from100: true, from500: true, maxGapTimerCalls: true,
+  pipelineN3: true, pipelineN2: true, pipelineN1: true, pipelineN: true,
+};
+const totalFields: Record<keyof PlaybackGapTotals, true> = {
+  totalUs: true, callbackUs: true, outsideUs: true, unmeasured: true,
+};
+const gapFieldCount = Object.keys(gapFields).length;
+const totalFieldCount = Object.keys(totalFields).length;
 
 function hasFields(value: unknown, allowed: object, requiredCount: number): value is object {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
@@ -69,6 +97,80 @@ function hasFields(value: unknown, allowed: object, requiredCount: number): valu
 function isCount(value: unknown, min: number, max: number): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) &&
     value >= min && value <= max;
+}
+
+function isPipelineDelta(value: unknown): value is number | null {
+  return value === null || isCount(value, 0, Number.MAX_SAFE_INTEGER);
+}
+
+function readGapTotals(value: unknown, count: number, windowUs: number): PlaybackGapTotals | null {
+  if (!hasFields(value, totalFields, totalFieldCount)) return null;
+  const { totalUs, callbackUs, outsideUs, unmeasured } =
+    value as Partial<Record<keyof PlaybackGapTotals, unknown>>;
+  if (!isCount(totalUs, 0, windowUs) || !isCount(callbackUs, 0, totalUs) ||
+      !isCount(outsideUs, 0, totalUs - callbackUs) || !isCount(unmeasured, 0, count)) return null;
+  return { totalUs, callbackUs, outsideUs, unmeasured };
+}
+
+// Check the disjoint bands, including each component after subtracting the 500 ms subset.
+function validBand(totals: PlaybackGapTotals, count: number, min: number, max: number): boolean {
+  const { totalUs, callbackUs, outsideUs, unmeasured } = totals;
+  const measured = count - unmeasured;
+  const measuredUs = callbackUs + outsideUs;
+  const unknownUs = totalUs - measuredUs;
+  return callbackUs >= 0 && outsideUs >= 0 && unmeasured >= 0 && measured >= 0 &&
+    measuredUs >= measured * min && measuredUs <= measured * max &&
+    unknownUs >= unmeasured * min && unknownUs <= unmeasured * max;
+}
+
+function validPeakBand(totals: PlaybackGapTotals, count: number, min: number, playback: PlaybackSummary): boolean {
+  const { maxFrameMs, maxFramePhases: phases } = playback;
+  const { totalUs, callbackUs, outsideUs, unmeasured } = totals;
+  const measuredUs = callbackUs + outsideUs;
+  // Find the longest possible peak after reserving the minimum for its peers.
+  // v1 floors the interval and callback end independently, each by 0..999 µs.
+  const floor = maxFrameMs * 1000;
+  let peak = floor + 999;
+  if (phases) {
+    const measured = count - unmeasured;
+    const callbackFloor = (phases.beforeRenderMs + phases.renderMs + phases.afterRenderMs) * 1000;
+    if (!measured || callbackUs < callbackFloor) return false;
+    peak = Math.min(peak, measuredUs - (measured - 1) * min, callbackFloor + 999 + outsideUs);
+  } else {
+    if (!unmeasured) return false;
+    peak = Math.min(peak, totalUs - measuredUs - (unmeasured - 1) * min);
+  }
+  // Both groups must fit under this same peak. Shortening it cannot help either.
+  return peak >= floor && validBand(totals, count, min, peak);
+}
+
+export function readPlaybackFrameGaps(value: unknown, playback: PlaybackSummary): PlaybackFrameGaps | null {
+  if (!playback.hitch100 || !hasFields(value, gapFields, gapFieldCount)) return null;
+  const { from100: raw100, from500: raw500, maxGapTimerCalls, pipelineN3, pipelineN2, pipelineN1, pipelineN } =
+    value as Partial<Record<keyof PlaybackFrameGaps, unknown>>;
+  if (!isPipelineDelta(pipelineN3) || !isPipelineDelta(pipelineN2) || !isPipelineDelta(pipelineN1) ||
+      !isPipelineDelta(pipelineN) || pipelineN !== (playback.maxFramePhases?.pipelineCacheMisses ?? null)) return null;
+  const { windowMs, frames, hitch100, hitch500, maxFrameMs, maxFramePhases: phases } = playback;
+  // Allow the 30 Hz timer to straddle either rounded boundary, without assuming regular cadence.
+  if (maxGapTimerCalls !== null && (!phases || !isCount(maxGapTimerCalls, 0,
+    maxFrameMs - phases.beforeRenderMs - phases.renderMs - phases.afterRenderMs + 1))) return null;
+  const windowUs = Math.min(PLAYBACK_MAX_WINDOW_MS * 1000, windowMs * 1000 + 999);
+  const from100 = readGapTotals(raw100, hitch100, windowUs);
+  const from500 = readGapTotals(raw500, hitch500, windowUs);
+  // Each measured duration loses less than 1 µs. Every remaining interval was below 100 ms.
+  if (!from100 || !from500 || from100.totalUs + hitch100 + (frames - hitch100) * 100_000 <= windowMs * 1000)
+    return null;
+  const smaller = {
+    totalUs: from100.totalUs - from500.totalUs,
+    callbackUs: from100.callbackUs - from500.callbackUs,
+    outsideUs: from100.outsideUs - from500.outsideUs,
+    unmeasured: from100.unmeasured - from500.unmeasured,
+  };
+  if (hitch500) {
+    if (!validBand(smaller, hitch100 - hitch500, 100_000, 499_999) ||
+        !validPeakBand(from500, hitch500, 500_000, playback)) return null;
+  } else if (from500.totalUs || !validPeakBand(from100, hitch100, 100_000, playback)) return null;
+  return { from100, from500, maxGapTimerCalls, pipelineN3, pipelineN2, pipelineN1, pipelineN };
 }
 
 export function readPlaybackJoinTiming(value: unknown, playback: PlaybackSummary): PlaybackJoinTiming | null {
@@ -96,7 +198,7 @@ function readFramePhases(value: unknown, interval: number): PlaybackFramePhases 
   if (
     !isCount(beforeRenderMs, 0, interval) || !isCount(renderMs, 0, interval) ||
     !isCount(afterRenderMs, 0, interval) || beforeRenderMs + renderMs + afterRenderMs > interval ||
-    (pipelineCacheMisses !== null && !isCount(pipelineCacheMisses, 0, Number.MAX_SAFE_INTEGER))
+    !isPipelineDelta(pipelineCacheMisses)
   ) return null;
   return { beforeRenderMs, renderMs, afterRenderMs, pipelineCacheMisses };
 }

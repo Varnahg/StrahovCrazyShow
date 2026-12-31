@@ -5,6 +5,7 @@ import { Script, createContext } from "node:vm";
 import { setImmediate } from "node:timers/promises";
 import ts from "typescript";
 import { currentRoomCallbacks } from "../client/room-callbacks";
+import { AutoReconnect, disableSdkReconnect, terminalRoomError } from "../client/auto-reconnect";
 import { DoorConnection } from "../client/door-connection";
 import { placeCadDoorDefinition } from "../shared/cad-doors";
 import { MotionDecoder, MotionEncoder } from "../shared/motion-codec";
@@ -54,11 +55,13 @@ const declarations = app.body!.statements.flatMap((node) =>
 const callbackNames = [
   "playbackInView",
   "resetConnectionDiagnostics",
+  "clearRoomState",
   "disconnectRoom",
   "applyReceivedAuthority",
   "drainAuthorities",
   "syncNetworkStage",
   "bind",
+  "canReconnect",
   "connect",
   "reconnect",
   "enter",
@@ -66,7 +69,8 @@ const callbackNames = [
   "changeChatMode",
   "openChat",
   "openHumanChat",
-    "expireAccount",
+  "expireAccount",
+  "recovery",
 ];
 const callbackSource = callbackNames.map((name) => {
   const declaration = declarations.find(
@@ -175,6 +179,10 @@ const timingEffect = app.body!.statements.find(
     Boolean(node.expression.arguments[0]?.getText(ui).includes("const probeTimer")),
 )!;
 const timingScript = compileScript(`(${(timingEffect.expression as ts.CallExpression).arguments[0].getText(ui)})()`);
+const wakeEffect = app.body!.statements.find(n => ts.isExpressionStatement(n) &&
+  ts.isCallExpression(n.expression) && n.expression.expression.getText(ui) === "useEffect" &&
+  n.expression.arguments[0]?.getText(ui).includes('addEventListener("online", refresh)')) as ts.ExpressionStatement;
+const wakeScript = compileScript(`(${(wakeEffect.expression as ts.CallExpression).arguments[0].getText(ui)})()`);
 
 const gameSource = ts.createSourceFile(
   "game.ts",
@@ -349,16 +357,17 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function pendingFetch() {
+function pendingFetch(url: string, init: RequestInit) {
   const response = deferred<any>(),
     body = deferred<any>();
   return {
+    url, init,
     response,
     body,
     jsonCalls: 0,
-    respond(ok = true) {
+    respond(ok = true, status = ok ? 200 : 403) {
       response.resolve({
-        ok,
+        ok, status,
         json: () => {
           this.jsonCalls++;
           return body.promise;
@@ -369,6 +378,7 @@ function pendingFetch() {
 }
 
 class FakeRoom {
+  reconnection = { enabled: true };
   connection = { isOpen: true };
   dropCallbacks: ((code: number) => void)[] = [];
   reconnectCallbacks: (() => void)[] = [];
@@ -410,9 +420,9 @@ class FakeRoom {
     if (this.leaveError) return Promise.reject(this.leaveError);
     return new Promise<number>((resolve) => (this.resolveLeave = resolve));
   }
-  close() {
-    this.leaveListeners.forEach((callback) => callback(1000));
-    this.resolveLeave?.(1000);
+  close(code = 1000) {
+    this.leaveListeners.forEach((callback) => callback(code));
+    this.resolveLeave?.(code);
   }
 }
 
@@ -453,7 +463,8 @@ function fixture() {
     idRef: { current: "guest" },
     modeRef: { current: "multi" },
     profileRef: { current: {} },
-    accountRef: { current: { mode: "local", account: null } },
+    accountRef: { current: { mode: "local", account: null as { id: string } | null } },
+    loggingOut: { current: false },
     dirtyAccountProfile: { current: false },
     accountDraft: { current: null },
     renderPreferencesRef: { current: { version: 2, mode: "medium", targetFps: 60 } },
@@ -462,6 +473,7 @@ function fixture() {
   const joins: {
     worldId: string;
     options: unknown;
+    signal?: AbortSignal | null;
     result: ReturnType<typeof deferred<FakeRoom>>;
   }[] = [];
   const storage = new Map<string, string>([
@@ -499,6 +511,8 @@ function fixture() {
   };
   for (const method of [
     "setLocalId",
+    "resetRoomPrediction",
+    "resetRoomCars",
     "setUiModal",
     "resetDiagnosticContext",
     "updatePlayers",
@@ -537,6 +551,12 @@ function fixture() {
     chatReturnClick: { current: false },
     canvas: { current: { focus() {} } },
     useCallback: (callback: unknown) => callback,
+    useMemo: (factory: () => unknown) => factory(),
+    navigator: { onLine: true },
+    AutoReconnect,
+    disableSdkReconnect,
+    terminalRoomError,
+    Error,
     document: { activeElement: null, hidden: false },
     HTMLElement: class {},
     currentRoomCallbacks,
@@ -570,15 +590,16 @@ function fixture() {
         storage.set(key, value);
       },
     },
-    fetch: () => {
-      const request = pendingFetch();
+    fetch: (url: string, init: RequestInit) => {
+      const request = pendingFetch(url, init);
       fetches.push(request);
       return request.response.promise;
     },
     Client: class {
+      http = { options: {} as RequestInit };
       joinById(worldId: string, options: unknown) {
         const result = deferred<FakeRoom>();
-        joins.push({ worldId, options, result });
+        joins.push({ worldId, options, signal: this.http.options.signal, result });
         return result.promise;
       }
     },
@@ -628,6 +649,7 @@ function fixture() {
       state[key] = typeof value === "function" ? value(state[key]) : value;
     };
   }
+  environment.RecoveryClient = environment.Client;
   const context = createContext(environment);
   const callbacks = callbacksScript.runInContext(context) as {
     resetConnectionDiagnostics: () => void;
@@ -640,12 +662,13 @@ function fixture() {
     drainAuthorities: () => void;
     leave: () => void;
     connect: () => Promise<boolean>;
-    reconnect: () => Promise<void>;
+    recovery: AutoReconnect;
     enter: (mode: "guest" | "multi") => Promise<void>;
     openHumanChat: (channel: string) => void;
   };
   return {
     ...callbacks,
+    reconnect: () => callbacks.recovery.manual(),
     ...refs,
     game,
     context,
@@ -986,7 +1009,7 @@ test("only a current drop or leave suspends driving before room state is cleared
   current.message("authoritative", payloads().authoritative);
   current.close();
   current.close();
-  assert.deepEqual(suspended, [true, true]);
+  assert.deepEqual(suspended, [true], "a dropped SDK room cannot restore its old owner");
 });
 
 test("current onLeave disconnects once and ignores subsequent retained messages and errors", () => {
@@ -1008,6 +1031,361 @@ test("current onLeave disconnects once and ignores subsequent retained messages 
   room.error();
   room.close();
   assert.equal(ui.snapshot(), before);
+});
+
+test("hidden 1006 wakes once and replaces the local room, doors, prediction and sender before new input", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ui = fixture(), old = new FakeRoom(), fresh = new FakeRoom();
+  const document = Object.assign(new EventTarget(), { hidden: true }), window = new EventTarget();
+  Object.assign(ui.environment, { document, window, FrameInputBuffer });
+  const cleanup = wakeScript.runInContext(ui.context) as () => void;
+  ui.inputBuffer.current = null as unknown as FrameInputBuffer;
+  inputBufferScript.runInContext(ui.context);
+  ui.installFrameHooks(ui.game);
+  const input = (seq: number) => ({ seq, x: 1, z: 0, yaw: 0, jump: false, vehicle: false });
+  const messages = payloads();
+  ui.bind(old);
+  assert.equal(old.reconnection.enabled, false);
+  old.message("welcome", messages.welcome);
+  old.message("doorSnapshot", messages.doorSnapshot);
+  const oldDoors = ui.doorConnectionRef.current!.timeline;
+  assert.ok(oldDoors);
+  old.message("authoritative", { ...messages.authoritative, inputEpoch: 18 });
+  old.message("car", messages.car);
+  ui.game.onInput(input(91));
+  assert.equal(ui.inputBuffer.current.snapshot().queued, 1);
+  ui.effects.length = 0;
+  let races = 0, signals = 0;
+  ui.game.race.close = () => races++;
+  ui.game.signal.close = () => signals++;
+  old.dropCallbacks.forEach(fn => fn(1006));
+  old.close(1006);
+  old.close(4003);
+  assert.equal(races, 1);
+  assert.equal(signals, 1);
+  assert.equal(ui.room.current, null);
+  assert.equal(ui.carState.current, null);
+  assert.equal(ui.doorConnectionRef.current, null);
+  assert.equal(ui.inputBuffer.current.snapshot().queued, 0);
+  assert.equal(ui.authorityBufferRef.current.inputEpoch, null);
+  assert.equal(ui.state.connected, null);
+  assert.equal(ui.game.canvas.dataset.networkStage, "connecting");
+  assert.equal(ui.effects.includes("game.resetRoomPrediction"), false);
+  t.mock.timers.tick(450_000);
+  assert.equal(ui.fetches.length, 0);
+  window.dispatchEvent(new Event("online"));
+  assert.equal(ui.fetches.length, 0);
+  document.hidden = false;
+  document.dispatchEvent(new Event("visibilitychange"));
+  window.dispatchEvent(new Event("online"));
+  assert.equal(await ui.reconnect(), false);
+  assert.equal(ui.fetches.length, 1);
+  const request = ui.fetches[0];
+  assert.equal(request.url, "/api/session");
+  assert.equal(request.init.method, "POST");
+  assert.deepEqual(JSON.parse(String(request.init.body)), {
+    mode: "multiplayer", profile: {}, resumeToken: "prior-session-token",
+  });
+  request.respond();
+  request.body.resolve({ id: "self", token: "prior-session-token", worldId: "world" });
+  await setImmediate();
+  assert.equal(ui.joins[0].signal, request.init.signal);
+  assert.deepEqual({ ...ui.joins[0].options as object }, {
+    token: "prior-session-token", protocol: PROTOCOL_VERSION, authorityFlow: 1,
+  });
+  ui.joins[0].result.resolve(fresh);
+  await setImmediate();
+  assert.equal(fresh.reconnection.enabled, false);
+  assert.equal(ui.room.current, fresh);
+  assert.deepEqual(ui.effects.filter(name => /game\.resetRoom/.test(name)), ["game.resetRoomPrediction", "game.resetRoomCars"]);
+  const before = ui.snapshot();
+  dispatchMessages(old);
+  old.close(1006);
+  assert.equal(ui.snapshot(), before);
+  fresh.message("doorSnapshot", messages.doorSnapshot);
+  const enabled = [true, true];
+  ui.game.huntMeshes = enabled.map((_, i) => ({ setEnabled(value: boolean) { enabled[i] = value; } }));
+  Object.assign(ui.game, compileScript(`({${executableGameMethod("setFound")}})`).runInContext(ui.context));
+  fresh.message("welcome", { ...messages.welcome, activity: { hunt: ["1"] } });
+  assert.deepEqual(ui.state.activity.hunt, ["1"]);
+  assert.deepEqual(enabled, [true, false], "a marker found during the outage disappears without another activity broadcast");
+  assert.notEqual(ui.doorConnectionRef.current!.timeline, oldDoors);
+  assert.equal(ui.connectedRef.current, false);
+  assert.equal(ui.state.connected, null);
+  ui.game.onInput(input(92));
+  fresh.message("authoritative", { ...messages.authoritative, tick: -1 });
+  assert.equal(ui.inputBuffer.current.snapshot().queued, 0);
+  assert.equal(ui.connectedRef.current, false);
+  fresh.message("authoritative", { ...messages.authoritative, inputEpoch: 2, ack: 0, tick: 0, receivedSeq: 0 });
+  await setImmediate();
+  assert.equal(ui.connectedRef.current, true);
+  assert.equal(ui.state.connected, true);
+  assert.equal(ui.game.canvas.dataset.networkStage, "connected");
+  assert.equal(ui.state["game.reconcile"][0].inputEpoch, 2);
+  ui.game.onInput(input(1));
+  assert.equal(ui.inputBuffer.current.flush(), 1);
+  assert.deepEqual(fresh.sent.filter(([name]) => name === "inputs"), [["inputs", [input(1)]]]);
+  assert.equal(old.sent.length, 0);
+  fresh.close(1006);
+  cleanup();
+  window.dispatchEvent(new Event("online"));
+  t.mock.timers.tick(60_000);
+  assert.equal(ui.fetches.length, 1, "unmount cancels the scheduled next recovery");
+});
+
+for (const end of ["timeout", "wrong-id", "invalid-hunt", "leave", "pagehide"] as const) {
+  test(`recovery after welcome removes stale avatars and protects the replacement on ${end}`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ui = fixture(), old = new FakeRoom(), pending = new FakeRoom(), next = new FakeRoom();
+    const window = new EventTarget();
+    Object.assign(ui.environment, { document: Object.assign(new EventTarget(), { hidden: false }), window });
+    const cleanup = wakeScript.runInContext(ui.context) as () => void;
+    const removed: string[] = [];
+    Object.assign(ui.game, compileScript(`({${executableGameMethod("updatePlayers")}})`).runInContext(ui.context), {
+      avatars: new Map(), avatarPool: { pruneUnused() {} },
+      snapshots: { remove() {} }, contactShadows: { remove() {} },
+      labels: { remove: (id: string) => removed.push(id) },
+      makeAvatar: () => ({ root: { position: { set() {} }, dispose() {} } }),
+    });
+    const welcome = payloads().welcome;
+    ui.bind(old);
+    old.message("welcome", welcome);
+    old.close(1006);
+    t.mock.timers.tick(500);
+    await advanceToJoin(ui, 0, "self");
+    ui.joins[0].result.resolve(pending);
+    await setImmediate();
+    pending.message("welcome", { ...welcome, players: [...welcome.players, { id: "peer" }] });
+    assert.deepEqual([...ui.game.avatars.keys()], ["self", "peer"]);
+    if (end === "timeout") t.mock.timers.tick(12_000);
+    if (end === "wrong-id") pending.message("welcome", payloads("other").welcome);
+    if (end === "invalid-hunt") pending.message("welcome", { ...welcome, activity: {} });
+    if (end === "leave") ui.leave();
+    if (end === "pagehide") window.dispatchEvent(new Event("pagehide"));
+    await setImmediate();
+    assert.equal(ui.room.current, null);
+    assert.deepEqual([...ui.game.avatars.keys()], ["self"]);
+    assert.deepEqual(removed, ["player:peer"]);
+    ui.modeRef.current = "multi";
+    ui.bind(next);
+    next.message("welcome", { ...welcome, players: [...welcome.players, { id: "next" }], activity: { hunt: ["2"] } });
+    pending.message("welcome", welcome);
+    pending.close(1006);
+    t.mock.timers.tick(60_000);
+    assert.equal(ui.room.current, next);
+    assert.deepEqual([...ui.game.avatars.keys()], ["self", "next"]);
+    assert.deepEqual(ui.state.activity.hunt, ["2"]);
+    assert.equal(ui.fetches.length, 1);
+    cleanup();
+  });
+}
+
+test("pagehide cancels an outstanding recovery and future wake events cannot revive it", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ui = fixture(), old = new FakeRoom();
+  const document = Object.assign(new EventTarget(), { hidden: false }), window = new EventTarget();
+  Object.assign(ui.environment, { document, window });
+  const cleanup = wakeScript.runInContext(ui.context) as () => void;
+  ui.bind(old);
+  old.close(1006);
+  t.mock.timers.tick(500);
+  const request = ui.fetches[0];
+  window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: false }));
+  assert.equal(request.init.signal?.aborted, true);
+  request.respond();
+  await setImmediate();
+  window.dispatchEvent(new Event("online"));
+  t.mock.timers.tick(60_000);
+  assert.equal(request.jsonCalls, 0);
+  assert.equal(ui.fetches.length, 1);
+  assert.equal(ui.joins.length, 0);
+  cleanup();
+});
+
+for (const stage of ["session", "body", "join", "authority"] as const) {
+  test(`an unresponsive recovery at ${stage} cannot trap the player or replace a manual return`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ui = fixture(), old = new FakeRoom(), late = new FakeRoom(), manual = new FakeRoom();
+    ui.bind(old);
+    old.message("welcome", payloads().welcome);
+    old.close(1006);
+    t.mock.timers.tick(500);
+    const request = ui.fetches[0];
+    if (stage === "body") request.respond();
+    if (stage === "join" || stage === "authority") {
+      await advanceToJoin(ui, 0, "self");
+      if (stage === "authority") ui.joins[0].result.resolve(late);
+    }
+    await setImmediate();
+    assert.equal(ui.state.connected, null);
+    t.mock.timers.tick(12_000);
+    await setImmediate();
+    assert.equal(request.init.signal?.aborted, true);
+    assert.equal(ui.room.current, null);
+    assert.equal(ui.state.connected, false);
+    assert.equal(ui.state.notice, "Spojení přerušeno. Použij Obnovit spojení.");
+    const retry = ui.reconnect();
+    assert.equal(await ui.reconnect(), false);
+    ui.fetches[1].respond();
+    ui.fetches[1].body.resolve({ id: "self", token: "same", worldId: "world" });
+    await setImmediate();
+    ui.joins.at(-1)!.result.resolve(manual);
+    await setImmediate();
+    manual.message("doorSnapshot", payloads().doorSnapshot);
+    manual.message("welcome", payloads().welcome);
+    manual.message("authoritative", payloads().authoritative);
+    assert.equal(await retry, true);
+    const before = ui.snapshot();
+    if (stage === "session") request.respond();
+    if (stage === "body") request.body.resolve({ id: "self", token: "old", worldId: "world" });
+    if (stage === "join") ui.joins[0].result.resolve(late);
+    if (stage === "authority") dispatchMessages(late);
+    await setImmediate();
+    assert.equal(ui.snapshot(), before);
+    assert.equal(ui.room.current, manual);
+    if (stage === "join") assert.deepEqual(late.leaveRequests, [false]);
+    ui.leave();
+  });
+}
+
+test("4003 retries an occupied Google identity with a new ticket, never a local token or parallel join", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ui = fixture(), old = new FakeRoom(), fresh = new FakeRoom();
+  ui.accountRef.current = { mode: "google", account: { id: "self" } };
+  ui.bind(old);
+  old.message("welcome", payloads().welcome);
+  old.close(4003);
+  for (const [index, delay] of [500, 1000].entries()) {
+    t.mock.timers.tick(delay);
+    const request = ui.fetches[index];
+    assert.deepEqual({ ...request.init.headers }, { "X-Strahov-Account": "self" });
+    assert.equal(request.init.body, undefined);
+    request.respond();
+    request.body.resolve({ id: "self", ticket: "ticket-" + index, worldId: "world" });
+    await setImmediate();
+    assert.equal(await ui.reconnect(), false);
+    assert.equal(ui.joins.length, index + 1);
+    assert.deepEqual({ ...ui.joins[index].options as object }, {
+      ticket: "ticket-" + index, protocol: PROTOCOL_VERSION, authorityFlow: 1,
+    });
+    if (index === 0) ui.joins[index].result.reject(Object.assign(new Error("account-already-playing"), { code: 525 }));
+    else ui.joins[index].result.resolve(fresh);
+    await setImmediate();
+  }
+  fresh.message("welcome", payloads().welcome);
+  fresh.message("authoritative", payloads().authoritative);
+  assert.equal(ui.connectedRef.current, false, "missing doors must not unlock an unverified authority");
+  assert.equal(fresh.sent[0][0], "doorResync");
+  fresh.message("doorSnapshot", payloads().doorSnapshot);
+  fresh.message("authoritative", { ...payloads().authoritative, tick: 2, ack: 2, receivedSeq: 2 });
+  await setImmediate();
+  t.mock.timers.tick(60_000);
+  assert.equal(ui.fetches.length, 2);
+  assert.equal(ui.room.current, fresh);
+  assert.equal(ui.state.connected, true);
+  assert.equal(ui.state.notice, undefined);
+});
+
+test("consented leave, denied account, guest and policy close never schedule even on visibility change", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const scenario of [4000, 1008, 4401, "closed", "guest", "denied", "signed-out", "logout", "different-account"]) {
+    const ui = fixture(), room = new FakeRoom();
+    ui.bind(room);
+    room.message("welcome", payloads().welcome);
+    if (scenario === "closed") ui.accountRef.current.mode = "closed";
+    if (scenario === "logout") ui.loggingOut.current = true;
+    if (scenario === "signed-out") ui.accountRef.current.mode = "google";
+    if (scenario === "different-account") ui.accountRef.current = { mode: "google", account: { id: "other" } };
+    if (scenario === "guest") ui.modeRef.current = "guest";
+    if (scenario === "denied") room.errorListeners.forEach(fn => fn(525, "login-required"));
+    room.close(typeof scenario === "number" ? scenario : 1006);
+    ui.recovery.refresh();
+    t.mock.timers.tick(60_000);
+    assert.equal(ui.fetches.length, 0, String(scenario));
+    if (scenario === 4401) {
+      assert.equal(ui.state.mode, "menu");
+      assert.equal(ui.state.error, "expired");
+    }
+  }
+});
+
+test("Google expiry or switch cannot rejoin, and a pending join after leaving gets closed unbound", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const status of [401, 409, 200]) {
+    const ui = fixture(), old = new FakeRoom();
+    ui.bind(old);
+    old.message("welcome", payloads().welcome);
+    ui.accountRef.current = { mode: "google", account: { id: "self" } };
+    old.close(1006);
+    t.mock.timers.tick(500);
+    const request = ui.fetches[0];
+    request.respond(status === 200, status);
+    request.body.resolve(status === 200 ? { id: "self", ticket: "valid", worldId: "world" }
+      : { error: status === 401 ? "login-required" : "account-changed" });
+    await setImmediate();
+    if (status === 200) {
+      ui.leave();
+      const late = new FakeRoom();
+      ui.joins[0].result.resolve(late);
+      await setImmediate();
+      assert.equal(late.reconnection.enabled, false);
+      assert.deepEqual(late.leaveRequests, [false]);
+      assert.equal(late.messages.size, 0);
+    } else {
+      assert.equal(ui.joins.length, 0);
+      assert.equal(ui.state.error, "expired");
+    }
+    assert.equal(request.init.signal?.aborted, true);
+    ui.recovery.refresh();
+    t.mock.timers.tick(60_000);
+    assert.equal(ui.fetches.length, 1);
+    assert.equal(ui.room.current, null);
+    assert.equal(ui.state.mode, "menu");
+  }
+});
+
+test("a replacement local identity needs explicit user action before consuming a new seat", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ui = fixture(), old = new FakeRoom();
+  ui.bind(old);
+  old.message("welcome", payloads().welcome);
+  old.close(1006);
+  t.mock.timers.tick(500);
+  const request = ui.fetches[0];
+  request.respond();
+  request.body.resolve({ id: "replacement", token: "new", worldId: "world" });
+  await setImmediate();
+  t.mock.timers.tick(60_000);
+  assert.equal(ui.fetches.length, 1);
+  assert.equal(ui.joins.length, 0);
+  assert.equal(ui.idRef.current, "self");
+  assert.equal(ui.storage.get("strahov.session"), "prior-session-token");
+  assert.equal(ui.state.connected, false);
+  assert.equal(ui.recovery.signal, undefined);
+});
+
+test("repeated pre-authority drops retain the same retry limit, then restore manual control", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ui = fixture(), old = new FakeRoom();
+  ui.bind(old);
+  old.message("welcome", payloads().welcome);
+  old.close(1006);
+  for (const [index, delay] of [500, 1000, 2000, 4000, 6000, 10000].entries()) {
+    t.mock.timers.tick(delay);
+    await advanceToJoin(ui, index, "self");
+    const pending = new FakeRoom();
+    ui.joins[index].result.resolve(pending);
+    await setImmediate();
+    assert.equal(ui.state.connected, null);
+    pending.close(1006);
+    await setImmediate();
+    assert.equal(ui.connectedRef.current, false);
+  }
+  t.mock.timers.tick(60_000);
+  assert.equal(ui.fetches.length, 6);
+  assert.equal(ui.diagnostics.filter(event => event.kind === "network-connected").length, 1);
+  assert.equal(ui.state.connected, false);
+  assert.equal(ui.recovery.signal, undefined);
 });
 
 async function advanceToJoin(
@@ -1131,7 +1509,9 @@ test("an accepted replacement invalidates old callbacks before closing the previ
     oldRoom.close();
     assert.equal(ui.snapshot(), before);
   };
-  const pending = ui.reconnect();
+  assert.equal(await ui.reconnect(), false, "a stale manual click must not compete with the live room");
+  assert.equal(ui.fetches.length, 0);
+  const pending = ui.connect();
   await advanceToJoin(ui, 0, "replacement");
   ui.joins[0].result.resolve(newRoom);
   await pending;
@@ -1222,7 +1602,7 @@ test("current connection failures still reach entry and reconnect feedback", asy
   const connecting = reconnect.reconnect();
   reconnect.fetches[0].response.reject(new Error("current reconnect failure"));
   await connecting;
-  assert.equal(reconnect.state.notice, "Error: current reconnect failure");
+  assert.equal(reconnect.state.notice, "Spojení přerušeno. Použij Obnovit spojení.");
 });
 
 test("SDK callback timing stays independent of receipt age across barriers and coalescing", () => {
@@ -1260,15 +1640,20 @@ test("a dropped transport cannot enqueue or replay inputs and needs fresh author
   assert.equal(ui.inputBuffer.current.flush(), 0);
   room.dropCallbacks.forEach(cb => cb(1006));
   assert.equal(ui.inputBuffer.current.snapshot().queued, 0);
-  assert.equal(ui.networkProbeRef.current.snapshot().pendingNonce, null);
   room.connection.isOpen = true;
   room.reconnectCallbacks.forEach(cb => cb());
   assert.equal(enqueue(3), false);
   room.message("authoritative", payloads().authoritative);
+  assert.equal(enqueue(4), false, "a late packet on the old room cannot reopen its sender");
+  room.close();
+  assert.equal(ui.networkProbeRef.current.snapshot().pendingNonce, null);
+  const replacement = new FakeRoom();
+  ui.bind(replacement);
+  replacement.message("authoritative", payloads().authoritative);
   assert.ok(enqueue(4));
   assert.equal(ui.inputBuffer.current.flush(), 1);
-  assert.deepEqual(room.sent.filter(([name]) => name === "inputs").map(([,data]) => (data as {seq:number}[])[0].seq), [4]);
-  ui.bind(new FakeRoom());
+  assert.equal(room.sent.length, 0);
+  assert.deepEqual(replacement.sent.filter(([name]) => name === "inputs").map(([,data]) => (data as {seq:number}[])[0].seq), [4]);
   room.dropCallbacks.forEach(cb => cb(1006));
   assert.ok(ui.connectedRef.current);
 });
@@ -1546,7 +1931,27 @@ test("the actual probe callback logs main-thread contamination without feeding i
   assert.equal(summary.overlapSamples, 1);
 });
 
-for (const transition of ["rebind", "close", "leave"] as const) {
+test("same-identity rebind replaces the planner before accepting a new room clock and ignores old RTT", () => {
+  const ui = fixture(), old = new FakeRoom(), fresh = new FakeRoom();
+  ui.game.resetRoomPrediction = () => { ui.game.networkTimeline = new NetworkTimeline(); };
+  ui.bind(old);
+  const timeline = ui.game.networkTimeline as NetworkTimeline;
+  timeline.acceptAuthority({ inputEpoch: 18, inputTickBase: 0, tick: 20, ack: 20, receivedSeq: 20, time: 1000 },
+    2000, { vehicle: false, yaw: 0 });
+  assert.equal(timeline.snapshot().inputEpoch, 18);
+  ui.beginProbe();
+  ui.bind(fresh);
+  const next = ui.game.networkTimeline as NetworkTimeline;
+  assert.notEqual(next, timeline);
+  assert.equal(next.snapshot().inputEpoch, null);
+  const before = next.snapshot();
+  old.message("networkProbe", payloads().networkProbe);
+  assert.deepEqual(next.snapshot(), before);
+  assert.ok(next.acceptAuthority({ inputEpoch: 1, inputTickBase: 0, tick: 0, ack: 0, time: 0 },
+    2100, { vehicle: false, yaw: 0 }).accepted);
+});
+
+for (const transition of ["close", "leave"] as const) {
   test(`actual UI ${transition} discards same-identity timing confidence without replacing the timeline`, () => {
     const ui = fixture(), room = new FakeRoom(), timeline = new NetworkTimeline();
     ui.game.networkTimeline = timeline;
@@ -1563,8 +1968,7 @@ for (const transition of ["rebind", "close", "leave"] as const) {
     assert.equal(timeline.snapshot().pendingRttMs, 500);
     const before = timeline.snapshot();
     const diagnosticResets = ui.effects.filter((effect) => effect === "game.resetDiagnosticContext").length;
-    if (transition === "rebind") ui.bind(new FakeRoom());
-    else if (transition === "close") room.close();
+    if (transition === "close") room.close();
     else ui.leave();
     assert.equal(ui.effects.filter((effect) => effect === "game.resetDiagnosticContext").length, diagnosticResets + 1);
     assert.equal(ui.game.networkTimeline, timeline);

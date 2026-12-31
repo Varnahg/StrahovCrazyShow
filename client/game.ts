@@ -736,6 +736,7 @@ export class Game {
   visualOffset = Vector3.Zero();
   previousPosition = new Vector3(SPAWN.x, SPAWN.y, SPAWN.z);
   jumpWasDown = false;
+  private keyboardJumpPending = false;
   skyWeather: SkyWeatherController;
   environment?: { update(player: { x: number; y: number; z: number }): void };
   carSnapshots: { time: number; state: VehicleState }[] = [];
@@ -1827,24 +1828,39 @@ export class Game {
     this.carSnapshots.length=0;
     this.previousCarPose=undefined;
   }
+  private clearPredictionEpoch() {
+    this.resetPredictionHistory();
+    this.networkTimeline = new NetworkTimeline();
+    this.networkPresentation = undefined;
+    this.lastAuthorityTick = this.minimumMotionTick = -1;
+    this.lastTimelineRecoveryAt = -Infinity;
+    this.lastNetworkFrameEndMs = undefined;
+    this.seq = 0;
+    this.respawnPending = false;
+    this.visualOffset.setAll(0);
+    this.snapshots.entities.clear();
+    this.snapshots.offset = undefined;
+  }
+  /** Called by bind only after retiring the old room callbacks and before
+   * subscribing to the replacement. Its clock can restart even for the same
+   * account. A transient drop or a repeated welcome is not such a boundary. */
+  resetRoomPrediction() {
+    if (!this.network || this.disposed) return;
+    this.clearHeldInput();
+    this.jumpWasDown = false;
+    this.attachDoorTimeline(null);
+    this.doorInputTickBase = 0;
+    this.lastDoorResync = -Infinity;
+    this.clearPredictionEpoch();
+  }
   setLocalId(id: string) {
     const old = this.localId;
     if (old === id) return;
     if (this.network)
       sessionDiagnostics.event("network-left", { reason: "identity-change" });
     this.resetDiagnosticContext();
-    // A newly issued session belongs to a new network epoch. Resuming the same
-    // identity keeps its frontiers so delayed packets cannot rewind it.
-    this.resetPredictionHistory();
-    this.networkTimeline = new NetworkTimeline();
-    this.networkPresentation = undefined;
-    this.lastAuthorityTick = this.minimumMotionTick = -1;
-    this.seq = 0;
-    this.respawnPending = false;
+    this.clearPredictionEpoch();
     this.resetRoomCars();
-    this.visualOffset.setAll(0);
-    this.snapshots.entities.clear();
-    this.snapshots.offset = undefined;
     this.contactShadows.remove(old);
     this.localId = id;
     const a = this.avatars.get(old);
@@ -1988,7 +2004,10 @@ export class Game {
     }
     const pendingInputs = this.prediction.inputs.length;
     const localSequence = this.seq;
-    if (modeChanged || packet.resync || acceptance.rebase) this.eyeLook?.reset();
+    if (modeChanged || packet.resync || acceptance.rebase) {
+      this.keyboardJumpPending = false;
+      this.eyeLook?.reset();
+    }
     if (packet.resync || acceptance.rebase) {
       if (explicitRespawn) this.clearPendingMovement();
       else this.resetPredictionHistory(true);
@@ -2659,6 +2678,7 @@ export class Game {
     if (!this.disposed && !this.rendererFailed) this.engine.resize();
   };
   private clearHeldInput() {
+    this.keyboardJumpPending = false;
     this.touch?.reset();
     this.eyeLook?.reset();
     this.mouseLook?.release();
@@ -2729,6 +2749,10 @@ export class Game {
       )
     )
       e.preventDefault();
+    // At the server's sequence limit a frame can produce no input at all.
+    // Keep a foot jump until the next deliverable command, even after keyup.
+    if (e.code === "Space" && this.network && !this.actor.vehicle && !this.graphicsApplying &&
+        !e.repeat && !this.keys.has(e.code)) this.keyboardJumpPending = true;
     this.keys.add(e.code);
     if (!e.repeat) {
       if (e.code === "KeyE") this.interact();
@@ -3093,6 +3117,9 @@ export class Game {
   /** The existing input sender timer can still run when Chromium defers rendering.
    * Keep the same authoritative clock/sequence and leave render dt to the actual frame. */
   serviceNetworkDuringFrameGap(now: number) {
+    // Even an early return tells us the page was able to run JavaScript.
+    // The timer already supplies this timestamp, independent of render dt.
+    this.productionPlayback?.recordGapTimer(now);
     if (this.lastNetworkFrameEndMs === undefined || now - this.lastNetworkFrameEndMs < 2 * INPUT_SEND_INTERVAL_MS) return;
     if (!this.canServiceNetworkGap() || document.hidden || !document.hasFocus()) {
       this.lastNetworkFrameEndMs = undefined;
@@ -3132,11 +3159,13 @@ export class Game {
         roll: inputAllowed && this.actor.vehicle
           ? keys.has("KeyQ") ? -1 : keys.has("KeyX") ? 1 : undefined
           : undefined,
-        jump: this.actor.vehicle ? jumpDown : !!jumpTap || (jumpDown && !this.jumpWasDown),
+        jump: this.actor.vehicle ? jumpDown :
+          !!jumpTap || (inputAllowed && this.keyboardJumpPending === true) || (jumpDown && !this.jumpWasDown),
         seq,
         run: inputAllowed && (keys.has("ShiftLeft") || keys.has("ShiftRight")),
         vehicle: this.actor.vehicle,
       })!;
+      this.keyboardJumpPending = false;
       this.jumpWasDown = jumpDown;
       return input;
     };

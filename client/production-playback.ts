@@ -4,12 +4,20 @@ import {
   PLAYBACK_MAX_FRAMES,
   PLAYBACK_MAX_PROBES,
   PLAYBACK_MAX_WINDOW_MS,
+  type PlaybackFrameGaps,
   type PlaybackFramePhases,
   type PlaybackJoinTiming,
   type PlaybackSummary,
 } from "../shared/production-playback";
 import type { ProbeMeasurement } from "./network-probe";
 import { JoinTiming } from "./join-timing";
+import { FrameGapStats } from "./frame-gap-stats";
+
+type PlaybackReport = {
+  playback: PlaybackSummary;
+  joinTiming?: PlaybackJoinTiming;
+  frameGaps?: PlaybackFrameGaps;
+};
 
 /** One foreground playback window per Game. Existing probes own delivery. */
 export class ProductionPlayback {
@@ -18,9 +26,8 @@ export class ProductionPlayback {
   private lastFrameAt: number | null = null;
   private lastReportAt = -Infinity;
   private readonly joins = new JoinTiming();
+  private readonly gaps = new FrameGapStats();
   private frames = 0;
-  private hitch100 = 0;
-  private hitch500 = 0;
   private maxFrameMs = 0;
   private readonly maxFramePhases: PlaybackFramePhases = {
     beforeRenderMs: 0, renderMs: 0, afterRenderMs: 0, pipelineCacheMisses: null,
@@ -30,6 +37,8 @@ export class ProductionPlayback {
   private renderEnded = 0;
   private completedAt: number | null = null;
   private pipelineCacheMisses: number | null = null;
+  private gapTimerCalls: number | null = 0;
+  private lastGapTimerAt = 0;
   private rttSamples = 0;
   private maxRttMs = 0;
   private overlapSamples = 0;
@@ -45,6 +54,20 @@ export class ProductionPlayback {
     if (this.lastFrameAt === null) return;
     if (!this.isPlaying()) return this.reset();
     this.joins.record(this.lastFrameAt, at, count);
+  }
+
+  /** The existing input timer can run after finishFrame, even across a probe. */
+  recordGapTimer(now: number): void {
+    if (this.lastFrameAt === null) return;
+    if (!this.isPlaying()) return this.reset();
+    if (this.completedAt === null || this.gapTimerCalls === null) return;
+    if (!Number.isFinite(now) || now < this.completedAt ||
+        (this.gapTimerCalls > 0 && now <= this.lastGapTimerAt)) {
+      this.gapTimerCalls = null;
+      return;
+    }
+    this.lastGapTimerAt = now;
+    this.gapTimerCalls++;
   }
 
   frame(now: number, visible: boolean): void {
@@ -66,18 +89,22 @@ export class ProductionPlayback {
     this.completedAt = null;
     if (now === previous) {
       this.joins.close(this.frames, previous, now, false);
+      this.gaps.breakHistory();
       return;
     }
     this.lastFrameAt = now;
     const interval = now - previous;
     this.frames++;
-    this.joins.close(this.frames, previous, now, interval > this.maxFrameMs);
-    if (interval >= 100) this.hitch100++;
-    if (interval >= 500) this.hitch500++;
-    if (interval <= this.maxFrameMs) return;
+    const isMaximum = interval > this.maxFrameMs;
+    const measured = completedAt !== null && completedAt <= now;
+    this.joins.close(this.frames, previous, now, isMaximum);
+    this.gaps.close(interval, measured ? completedAt - previous : null,
+      measured ? this.pipelineCacheMisses : null, isMaximum,
+      this.gapTimerCalls && this.lastGapTimerAt >= now ? null : this.gapTimerCalls);
+    if (!isMaximum) return;
     this.maxFrameMs = interval;
     this.hasMaxPhases = false;
-    if (interval < 100 || completedAt === null || completedAt > now) return;
+    if (interval < 100 || !measured) return;
     // Round cumulative boundaries so all four parts share the same millisecond grid.
     const phases = this.maxFramePhases;
     const renderEndMs = Math.floor(this.renderEnded - previous);
@@ -96,6 +123,7 @@ export class ProductionPlayback {
     this.renderStarted = renderStarted;
     this.renderEnded = renderEnded;
     this.completedAt = end;
+    this.gapTimerCalls = 0;
     this.pipelineCacheMisses =
       missesBefore !== undefined && missesAfter !== undefined &&
       Number.isSafeInteger(missesBefore) && Number.isSafeInteger(missesAfter) &&
@@ -130,7 +158,7 @@ export class ProductionPlayback {
     return this.takeProbe(now)?.playback;
   }
 
-  takeProbe(now: number): { playback: PlaybackSummary; joinTiming?: PlaybackJoinTiming } | undefined {
+  takeProbe(now: number): PlaybackReport | undefined {
     if (!this.isPlaying()) {
       this.reset();
       return;
@@ -146,8 +174,8 @@ export class ProductionPlayback {
       v: 1,
       windowMs: Math.floor(end - start),
       frames: this.frames,
-      hitch100: this.hitch100,
-      hitch500: this.hitch500,
+      hitch100: this.gaps.hitch100,
+      hitch500: this.gaps.hitch500,
       maxFrameMs: Math.floor(this.maxFrameMs),
       rttSamples: this.rttSamples,
       maxRttMs: this.maxRttMs,
@@ -158,24 +186,29 @@ export class ProductionPlayback {
       buildId: this.buildId,
     };
     if (this.hasMaxPhases) summary.maxFramePhases = { ...this.maxFramePhases };
+    const report: PlaybackReport = { playback: summary };
     const joinTiming = this.joins.take(this.frames, summary.maxFrameMs);
+    if (joinTiming) report.joinTiming = joinTiming;
+    const frameGaps = this.gaps.take();
+    if (frameGaps) report.frameGaps = frameGaps;
     this.lastReportAt = now;
     this.clearCounters();
     // The next measured interval begins at this completed frame boundary.
     this.windowStartedAt = end;
-    return joinTiming ? { playback: summary, joinTiming } : { playback: summary };
+    return report;
   }
 
   reset(): void {
     this.windowStartedAt = this.lastFrameAt = null;
     this.completedAt = null;
     this.joins.reset();
+    this.gaps.reset();
     this.clearCounters();
   }
 
   private clearCounters(): void {
     this.hasMaxPhases = false;
-    this.frames = this.hitch100 = this.hitch500 = this.maxFrameMs = 0;
+    this.frames = this.maxFrameMs = 0;
     this.rttSamples = this.maxRttMs = this.overlapSamples = this.incompleteCoverageSamples = this.timeouts = 0;
     this.lastServerTick = null;
   }

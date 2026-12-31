@@ -5,7 +5,9 @@ import type { Writable } from "node:stream";
 import { WebSocketTransport } from "@colyseus/ws-transport";
 import type { TimelinePushResult } from "../shared/input-timeline";
 import type { ResyncReason } from "../shared/network-diagnostics";
-import { PLAYBACK_INTERVAL_MS, readPlaybackJoinTiming, readPlaybackSummary } from "../shared/production-playback";
+import {
+  PLAYBACK_INTERVAL_MS, readPlaybackFrameGaps, readPlaybackJoinTiming, readPlaybackSummary,
+} from "../shared/production-playback";
 
 const WINDOW_MS = 15_000;
 const DETAIL_LIMIT = 120;
@@ -292,7 +294,7 @@ export class ProductionCommunication {
     }
   }
 
-  playback(peer: object, tick: number, value: unknown, timing?: unknown) {
+  playback(peer: object, tick: number, value: unknown, timing?: unknown, gaps?: unknown) {
     if (value === undefined) return;
     const connection = this.connections.get(peer);
     if (connection?.joinedAt === undefined) return;
@@ -312,7 +314,10 @@ export class ProductionCommunication {
     connection.lastPlaybackAt = now;
     this.playbackCount++;
     const joinTiming = timing === undefined ? undefined : readPlaybackJoinTiming(timing, playback);
-    this.write("client.playback", { connection: connection.id, tick, playback, joinTiming: joinTiming ?? undefined });
+    const frameGaps = gaps === undefined ? undefined : readPlaybackFrameGaps(gaps, playback);
+    this.write("client.playback", {
+      connection: connection.id, tick, playback, joinTiming: joinTiming ?? undefined, frameGaps: frameGaps ?? undefined,
+    });
   }
 
   flush() {

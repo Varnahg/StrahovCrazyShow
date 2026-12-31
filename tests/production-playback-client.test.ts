@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ProductionPlayback } from "../client/production-playback";
 import type { ProbeMeasurement } from "../client/network-probe";
-import { PLAYBACK_INTERVAL_MS, PLAYBACK_MAX_WINDOW_MS, readPlaybackSummary } from "../shared/production-playback";
+import {
+  PLAYBACK_INTERVAL_MS, PLAYBACK_MAX_WINDOW_MS, readPlaybackFrameGaps, readPlaybackSummary,
+} from "../shared/production-playback";
 
 const buildId = "sha256-" + "b".repeat(64);
 
@@ -242,4 +244,165 @@ test("unusable timing leaves the original playback intact and two equal maxima r
   assert.deepEqual(p.takeProbe(30_000)?.joinTiming, {
     additions: 20, maxIndex: 1, atMax: 0, firstMs: null, beforeFrames: null, afterFrames: 1,
   });
+});
+
+test("the open interval crosses a report boundary with its own N−3 to N history, even on a quiet window", () => {
+  for (const beforeFinish of [true, false]) {
+    const p = new ProductionPlayback(buildId, () => true);
+    playTo(p, 0, 14_952);
+    for (const [at, delta] of [[14_952, 7], [14_968, 0], [14_984, 3]]) {
+      p.finishFrame(at, at + 1, at + 8, at + 10, 10, 10 + delta);
+      p.frame(at + 16, true);
+    }
+    const finish = () => p.finishFrame(15_000, 15_001, 15_012, 15_012, 20, 20);
+    if (!beforeFinish) {
+      finish();
+      p.recordGapTimer(15_020);
+    }
+    const quiet = p.takeProbe(15_025);
+    if (beforeFinish) finish();
+    assert.ok(quiet);
+    assert.deepEqual(Object.keys(quiet), ["playback"]);
+    p.recordGapTimer(15_055);
+    assert.equal(p.takeProbe(15_500), undefined);
+    p.recordGapTimer(17_111);
+    p.frame(17_177, true);
+    p.finishFrame(17_177, 17_182, 17_650, 17_652, 22, 26);
+    p.frame(17_677, true);
+    p.frame(17_777, true); // no finish: the whole interval remains unmeasured
+    playTo(p, 17_793, 30_025);
+    const report = p.takeProbe(30_025);
+    assert.ok(report);
+    assert.deepEqual([report.playback.hitch100, report.playback.hitch500], [3, 2]);
+    assert.deepEqual(report.frameGaps, {
+      from100: { totalUs: 2_777_000, callbackUs: 487_000, outsideUs: 2_190_000, unmeasured: 1 },
+      from500: { totalUs: 2_677_000, callbackUs: 487_000, outsideUs: 2_190_000, unmeasured: 0 },
+      maxGapTimerCalls: beforeFinish ? 2 : 3, pipelineN3: 7, pipelineN2: 0, pipelineN1: 3, pipelineN: 0,
+    });
+    assert.deepEqual(readPlaybackFrameGaps(report.frameGaps, report.playback), report.frameGaps);
+    assert.equal(report.joinTiming?.maxIndex, 1);
+    p.frame(30_125, true);
+    playTo(p, 30_141, 45_025);
+    const next = p.takeProbe(45_025);
+    assert.equal(next?.frameGaps?.from100.totalUs, 100_000);
+    assert.equal(next?.frameGaps?.from500.totalUs, 0);
+    assert.equal(next?.frameGaps?.pipelineN3, null);
+    assert.equal(next?.frameGaps?.maxGapTimerCalls, null);
+    assert.equal(report.frameGaps.pipelineN3, 7);
+    assert.equal(report.frameGaps.from100.totalUs, 2_777_000);
+  }
+});
+
+test("a replacement maximum snapshots missing, reset and valid counters without inventing phase time", () => {
+  const p = new ProductionPlayback(buildId, () => true);
+  p.frame(0, true);
+  p.finishFrame(0, 1, 2, 3, 1, 10);
+  p.recordGapTimer(25);
+  p.frame(500.125, true);
+  p.finishFrame(500.125, 501, 505, 511, 20, 21);
+  p.frame(516, true);
+  p.finishFrame(516, 520, 525, 526, 28, 1);
+  p.frame(532, true);
+  p.finishFrame(532, 533, 535, 549, 1, 2); // late
+  p.frame(548, true);
+  p.finishFrame(548, 550, 560, 565);
+  p.recordGapTimer(600);
+  p.recordGapTimer(635);
+  p.frame(1048.25, true);
+  p.finishFrame(1048.25, 1050, 1051, 1052, 23, 24);
+  p.recordGapTimer(1100);
+  playTo(p, 1548.5, 15_000);
+  const report = p.takeProbe(15_000);
+  assert.ok(report?.frameGaps);
+  assert.equal(report.joinTiming?.maxIndex, 5);
+  assert.equal(report.frameGaps.maxGapTimerCalls, 2, "first of two equal maxima, even without a counter");
+  assert.deepEqual(report.frameGaps.from500, {
+    totalUs: 1_500_625, callbackUs: 23_750, outsideUs: 1_476_875, unmeasured: 0,
+  });
+  const { pipelineN3, pipelineN2, pipelineN1, pipelineN } = report.frameGaps;
+  assert.deepEqual([pipelineN3, pipelineN2, pipelineN1, pipelineN], [1, null, null, null]);
+  assert.deepEqual(readPlaybackFrameGaps(report.frameGaps, report.playback), report.frameGaps);
+});
+
+test("discontinuities discard pending phases, stale history and previous gap totals", () => {
+  for (const reason of ["hidden", "reset", "expired", "reversed", "invalid", "disconnect", "timer", "duplicate"]) {
+    let active = true;
+    const p = new ProductionPlayback(buildId, () => active);
+    p.frame(0, true);
+    p.finishFrame(0, 1, 2, 3, 0, 7);
+    const boundary = reason === "duplicate" ? 16 : 500;
+    p.frame(boundary, true);
+    p.finishFrame(boundary, boundary + 1, boundary + 2, boundary + 3, 7, 9);
+    p.recordGapTimer(boundary + 25);
+    if (reason === "hidden") p.frame(550, false);
+    if (reason === "reset") p.reset();
+    if (reason === "invalid") p.frame(NaN, true);
+    if (reason === "disconnect" || reason === "timer") {
+      active = false;
+      if (reason === "timer") p.recordGapTimer(590);
+      else assert.equal(p.takeProbe(600), undefined);
+      active = true;
+    }
+    const start = reason === "duplicate" ? boundary : reason === "reversed" ? 20 :
+      reason === "expired" ? PLAYBACK_MAX_WINDOW_MS + 1 : 700;
+    p.frame(start, true);
+    playTo(p, start + 120, start + 15_000);
+    const report = p.takeProbe(start + 15_000);
+    assert.ok(report?.frameGaps, reason);
+    assert.equal(report.frameGaps.maxGapTimerCalls, null, reason);
+    const { from100, pipelineN3, pipelineN2, pipelineN1, pipelineN } = report.frameGaps;
+    assert.deepEqual([pipelineN3, pipelineN2, pipelineN1, pipelineN], [null, null, null, null], reason);
+    assert.deepEqual(from100, {
+      totalUs: 120_000, callbackUs: 0, outsideUs: 0, unmeasured: 1,
+    }, reason);
+    assert.deepEqual(readPlaybackFrameGaps(report.frameGaps, report.playback), report.frameGaps, reason);
+  }
+});
+
+test("the input timer is confined to the measured gap and cannot poison the next maximum", () => {
+  for (const [times, expected] of [
+    [[], 0], [[30, 65, 98, 3999], 4], [[29], null], [[50, 50], null], [[50, 45], null],
+    [[NaN, 70], null], [[Infinity], null], [[4039], null], [[4040], null],
+  ] as const) {
+    const p = new ProductionPlayback(buildId, () => true);
+    p.recordGapTimer(-1); // before the first frame
+    p.frame(0, true);
+    p.recordGapTimer(15); // no observed callback end yet
+    p.finishFrame(0, 1, 29, 30, 5, 5);
+    for (const at of times) p.recordGapTimer(at);
+    p.frame(4039, true);
+    p.recordGapTimer(4040); // already closed
+    playTo(p, 4055, 15_000);
+    const first = p.takeProbe(15_000);
+    assert.ok(first?.frameGaps);
+    assert.equal(first.frameGaps.maxGapTimerCalls, expected, String(times));
+    assert.equal(first.frameGaps.from500.outsideUs, 4_009_000);
+    assert.deepEqual(readPlaybackFrameGaps(first.frameGaps, first.playback), first.frameGaps);
+    p.finishFrame(15_000, 15_005, 15_200, 15_500);
+    playTo(p, 15_500, 30_000);
+    const next = p.takeProbe(30_000);
+    assert.ok(next?.frameGaps);
+    assert.equal(next.frameGaps.maxGapTimerCalls, 0);
+    assert.equal(next.frameGaps.from500.outsideUs, 0);
+    assert.deepEqual(readPlaybackFrameGaps(next.frameGaps, next.playback), next.frameGaps);
+  }
+});
+
+test("the full window admits both a single maximum and the highest possible number of hitches", () => {
+  for (const step of [100, 500, PLAYBACK_MAX_WINDOW_MS]) {
+    const p = new ProductionPlayback(buildId, () => true);
+    p.frame(0, true);
+    for (let at = 0; at < PLAYBACK_MAX_WINDOW_MS; at += step) {
+      p.finishFrame(at, at, at + step / 2, at + step / 2, 0, 0);
+      p.frame(at + step, true);
+    }
+    const report = p.takeProbe(PLAYBACK_MAX_WINDOW_MS);
+    assert.ok(report?.frameGaps);
+    assert.equal(report.playback.hitch100, PLAYBACK_MAX_WINDOW_MS / step);
+    assert.equal(report.frameGaps.from100.totalUs, 60_000_000);
+    assert.equal(report.frameGaps.from100.callbackUs, 30_000_000);
+    assert.equal(report.frameGaps.from100.outsideUs, 30_000_000);
+    assert.equal(report.frameGaps.from500.totalUs, step >= 500 ? 60_000_000 : 0);
+    assert.deepEqual(readPlaybackFrameGaps(report.frameGaps, report.playback), report.frameGaps);
+  }
 });
