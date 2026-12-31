@@ -557,6 +557,13 @@ export function WelcomeScreen({
                 {cs
                   ? ". Referenční 3D podklad © IPR Praha, 2023, CC BY. Interiér B6 je rekonstrukce podle plánů a fotografií."
                   : ". Reference 3D data © IPR Prague, 2023, CC BY. The B6 interior is reconstructed from plans and photographs."}
+                {" "}
+                <a href="/prague/credits.txt" target="_blank" rel="noreferrer">
+                  {cs ? "Okolí Prahy na ortofotu" : "Prague aerial imagery"}
+                </a>
+                {cs
+                  ? " · datový podklad © IPR Praha a © ČÚZK, CC BY 4.0. Snímky jsou upravené pro herní terén."
+                  : " · data © IPR Prague and © ČÚZK, CC BY 4.0. Imagery adapted to the game terrain."}
               </p>
               <a
                 href="https://wiki.sh.cvut.cz/"

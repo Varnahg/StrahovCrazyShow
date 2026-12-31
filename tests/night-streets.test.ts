@@ -122,6 +122,24 @@ test("WebGPU speed60 renders one terrain batch through day, night and dawn with 
   const batches = result.meshes.filter(m => m.name === "mapped-lamp-pools");
   assert.equal(batches.length, 1);
   const [mesh] = batches;
+  const owner = result.meshes.find(m => m.name === "mapped-lamp-fixtures")!;
+  const original = result.meshes.find(m => m.name === "mapped-lamp-lenses")!;
+  const posts = result.meshes.find(m => m.name === "municipal-lamp-fixtures")!;
+  const lenses = result.meshes.find(m => m.name === "municipal-lamp-lenses")!;
+  for (const part of [original, mesh, posts, lenses]) {
+    assert.equal(part.parent,owner);
+    assert.ok(part.getWorldMatrix().isIdentity());
+  }
+  for (const part of [posts,lenses]) {
+    assert.equal(part.subMeshes.length,22);
+    assert.equal(part.metadata.municipalFixtures,275);
+    assert.ok(!part.metadata.shadowCaster && !part.metadata.depthCaster && !part.isPickable);
+    assert.ok(part.isWorldMatrixFrozen);
+  }
+  const glow = scene.getMaterialByName("street:glow") as StandardMaterial;
+  assert.equal(lenses.material,glow);
+  assert.equal(owner.getTotalIndices()/3,38*42);
+  assert.equal(original.getTotalIndices()/3,38*10);
   assert.equal(mesh.metadata.lightSourceCount, sources.length);
   assert.ok(!mesh.metadata.depthCaster && !mesh.metadata.shadowCaster && !mesh.isPickable);
   assert.ok(mesh.subMeshes.length > 1);
@@ -160,6 +178,8 @@ test("WebGPU speed60 renders one terrain batch through day, night and dawn with 
       player: lights[0].position, headlightRequested, instant: Date.UTC(2026, 11, 30, 0), dt: 0.1,
     });
     scene.onBeforeRenderObservable.notifyObservers(scene);
+    assert.ok(posts.isVisible && posts.isEnabled() && lenses.isVisible && lenses.isEnabled());
+    assert.equal(glow.emissiveColor.r,0.94*sample.night);
     assert.ok(lights.every(l => !l.isEnabled() && l.intensity === 0));
     assert.equal(mesh.isVisible, sample.night > 0);
     return pool.alpha;
@@ -179,6 +199,26 @@ test("WebGPU speed60 renders one terrain batch through day, night and dawn with 
   assert.equal(step(-0.7, true), 0.72);
   assert.ok(pool.isReadyForSubMesh(mesh, sub));
   assert.equal(sub.effect, effect);
+  // Under exceptional pressure the scene may drop a complete owner.
+  // Even if the poles alone exceed the ceiling, it must never leave the
+  // pools, lenses or old fixtures in the selected list by themselves.
+  const { SceneObjectBudget } = await import("../client/scene-object-budget");
+  const budget=new SceneObjectBudget(scene,scene.activeCamera,()=>undefined);
+  const parts=[mesh,lenses,original,owner,posts];
+  const candidates={data:parts,length:parts.length};
+  scene.skipFrustumClipping=true;
+  const select=()=>budget["applyLimit"](candidates);
+  assert.equal(select().length,5);
+  const first=posts.subMeshes[0], saved=first.indexCount;
+  try {
+    first.indexCount=1_500_000;
+    assert.equal(select().length,0);
+    assert.equal(budget.stats.distanceLimitedObjects,1);
+  } finally {
+    first.indexCount=saved;
+    scene.skipFrustumClipping=false;
+    budget.dispose();
+  }
   step(0.9, false);
   mesh.dispose();
   pool.alpha = 0.72;

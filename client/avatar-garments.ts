@@ -12,12 +12,14 @@ import type { Scene } from "@babylonjs/core/scene";
 import type { AvatarRig } from "./avatar-renderer";
 import type { AvatarConfig } from "../shared/types";
 import { avatarPreset } from "./avatar-presets";
+import { createGarmentShapes, fitGarmentShape, type GarmentShape } from "./join-stability";
 import garments from "./data/student-garments.json";
 
 type Family = keyof typeof garments.families;
 type MaterialEntry = { material: PBRMaterial; users: number };
 type Cache = {
   geometries: Map<string, Geometry>;
+  shapes?: Map<string, GarmentShape>;
   materials: Map<string, MaterialEntry>;
   textures: Map<Family, { normal: Texture; ao: Texture }>;
 };
@@ -27,6 +29,7 @@ function cacheFor(scene: Scene) {
   if (!cache) {
     cache = {
       geometries: new Map(),
+      shapes: createGarmentShapes(scene.getEngine()),
       materials: new Map(),
       textures: new Map(),
     };
@@ -38,6 +41,7 @@ function cacheFor(scene: Scene) {
       }
       cache!.materials.clear();
       cache!.geometries.clear();
+      cache!.shapes?.clear();
       cache!.textures.clear();
     });
   }
@@ -161,16 +165,28 @@ export function installStudentGarments(
       if (existing && !existing.isDisposed()) existing.applyToMesh(mesh);
       else {
         const data = new VertexData();
-        data.positions = source.positions.map((v, i) =>
-          i % 3 === 0 ? v * preset.build : v,
-        );
-        data.normals = source.normals.map((v, i) => {
-          const start = i - (i % 3),
-            x = source.normals[start] / preset.build,
-            y = source.normals[start + 1],
-            z = source.normals[start + 2];
-          return (i % 3 === 0 ? x : v) / Math.hypot(x, y, z);
-        });
+        if (cache.shapes) {
+          // The last mesh releases its Geometry. Keep the two fitted arrays
+          // private so mutations of an old mesh cannot reach a new arrival.
+          let shape = cache.shapes.get(key);
+          if (!shape) {
+            shape = fitGarmentShape(source, preset.build);
+            cache.shapes.set(key, shape);
+          }
+          data.positions = shape.positions.slice();
+          data.normals = shape.normals.slice();
+        } else {
+          data.positions = source.positions.map((v, i) =>
+            i % 3 === 0 ? v * preset.build : v,
+          );
+          data.normals = source.normals.map((v, i) => {
+            const start = i - (i % 3),
+              x = source.normals[start] / preset.build,
+              y = source.normals[start + 1],
+              z = source.normals[start + 2];
+            return (i % 3 === 0 ? x : v) / Math.hypot(x, y, z);
+          });
+        }
         data.indices = source.indices;
         data.uvs = source.uvs;
         data.colors = source.colors;

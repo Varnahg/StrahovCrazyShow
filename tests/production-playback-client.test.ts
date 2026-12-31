@@ -163,3 +163,83 @@ test("unavailable or discontinuous pipeline counters stay unknown, short frames 
     assert.equal(next?.maxFramePhases, undefined);
   }
 });
+
+test("a probe carries only closed arrivals, even during the post-render gap", () => {
+  const p = new ProductionPlayback(buildId, () => true);
+  p.recordAdditions(0, 20); // no measured game frame yet
+  playTo(p, 0, 14_984);
+  p.recordAdditions(14_990, 1);
+  p.frame(15_000, true);
+  p.finishFrame(15_000, 15_002, 15_010, 15_012, 0, 0);
+  p.recordAdditions(15_040.8, 2);
+  const first = p.takeProbe(15_050);
+  assert.equal(first?.joinTiming?.additions, 1);
+  p.recordAdditions(15_050.7, 3);
+  p.frame(15_600, true);
+  playTo(p, 15_616, 30_050);
+  const next = p.takeProbe(30_050);
+  assert.deepEqual(next?.joinTiming, {
+    additions: 5, maxIndex: 1, atMax: 5, firstMs: 40, beforeFrames: 1, afterFrames: null,
+  });
+  assert.equal(next?.playback.maxFramePhases?.renderMs, 8);
+  assert.deepEqual(readPlaybackSummary(next?.playback), next?.playback);
+  assert.equal(first?.joinTiming?.additions, 1);
+});
+
+test("a prior arrival can precede a stall across one take, then expires", () => {
+  const p = new ProductionPlayback(buildId, () => true);
+  playTo(p, 0, 14_984);
+  p.recordAdditions(14_997, 1);
+  p.frame(15_000, true);
+  assert.equal(p.takeProbe(15_000)?.joinTiming?.additions, 1);
+  for (const at of [15_000, 30_000]) {
+    p.frame(at + 16, true);
+    playTo(p, at + 616, at + 15_000);
+    const next = p.takeProbe(at + 15_000);
+    assert.equal(next?.joinTiming?.beforeFrames, at === 15_000 ? 2 : null);
+    assert.equal(next?.joinTiming?.additions, 0);
+  }
+});
+
+test("a hidden, reset, invalid, expired or disconnected interval cannot attribute arrivals", () => {
+  for (const why of ["hidden", "reset", "nonfinite", "reversed", "expired", "disconnect"]) {
+    let playing = true;
+    const p = new ProductionPlayback(buildId, () => playing);
+    p.frame(100, true);
+    p.recordAdditions(105, 1);
+    p.frame(110, true);
+    p.recordAdditions(112, 5);
+    if (why === "hidden") p.frame(117, false);
+    if (why === "reset") p.reset();
+    if (why === "nonfinite") p.frame(NaN, true);
+    if (why === "reversed") p.frame(80, true);
+    if (why === "expired") p.frame(61_000, true);
+    if (why === "disconnect") {
+      playing = false;
+      p.recordAdditions(120, 1);
+      playing = true;
+    }
+    const start = why === "expired" ? 61_000 : why === "reversed" ? 80 : 200;
+    if (why !== "expired" && why !== "reversed") p.frame(start, true);
+    playTo(p, start + 500, start + 15_000);
+    assert.deepEqual(p.takeProbe(start + 15_000)?.joinTiming, {
+      additions: 0, maxIndex: 1, atMax: 0, firstMs: null, beforeFrames: null, afterFrames: null,
+    }, why);
+  }
+});
+
+test("unusable timing leaves the original playback intact and two equal maxima retain the first", () => {
+  const p = new ProductionPlayback(buildId, () => true);
+  p.frame(0, true);
+  p.recordAdditions(501, 2);
+  playTo(p, 500, 15_000);
+  const first = p.takeProbe(15_000);
+  assert.equal(first?.playback.hitch500, 1);
+  assert.equal(first?.joinTiming, undefined);
+  p.frame(15_500, true);
+  p.recordAdditions(15_520, 20);
+  playTo(p, 16_000, 30_000);
+  assert.deepEqual(p.takeProbe(30_000)?.joinTiming, {
+    additions: 20, maxIndex: 1, atMax: 0, firstMs: null, beforeFrames: null, afterFrames: 1,
+  });
+});

@@ -2,7 +2,19 @@ export const PLAYBACK_INTERVAL_MS = 15_000;
 export const PLAYBACK_MAX_WINDOW_MS = 60_000;
 export const PLAYBACK_MAX_FRAMES = 60_000;
 export const PLAYBACK_MAX_PROBES = 60;
+export const PLAYBACK_MAX_ADDITIONS = 65_535;
 export const PLAYBACK_BUILD_PATTERN = /^sha256-[a-f0-9]{64}$/;
+
+/** Optional sibling of playback on the probe and in the log. Old strict
+ * playback readers must continue to receive exactly the v1 shape. */
+export type PlaybackJoinTiming = {
+  additions: number;
+  maxIndex: number;
+  atMax: number;
+  firstMs: number | null;
+  beforeFrames: number | null;
+  afterFrames: number | null;
+};
 
 export type PlaybackFramePhases = {
   beforeRenderMs: number;
@@ -39,6 +51,10 @@ const phaseFields: Record<keyof PlaybackFramePhases, true> = {
 };
 const requiredFieldCount = Object.keys(fields).length - 1; // maxFramePhases is optional
 const phaseFieldCount = Object.keys(phaseFields).length;
+const joinFields: Record<keyof PlaybackJoinTiming, true> = {
+  additions: true, maxIndex: true, atMax: true, firstMs: true, beforeFrames: true, afterFrames: true,
+};
+const joinFieldCount = Object.keys(joinFields).length;
 
 function hasFields(value: unknown, allowed: object, requiredCount: number): value is object {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
@@ -53,6 +69,24 @@ function hasFields(value: unknown, allowed: object, requiredCount: number): valu
 function isCount(value: unknown, min: number, max: number): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) &&
     value >= min && value <= max;
+}
+
+export function readPlaybackJoinTiming(value: unknown, playback: PlaybackSummary): PlaybackJoinTiming | null {
+  if (!hasFields(value, joinFields, joinFieldCount)) return null;
+  const { additions, maxIndex, atMax, firstMs, beforeFrames, afterFrames } =
+    value as Partial<Record<keyof PlaybackJoinTiming, unknown>>;
+  if (
+    !isCount(additions, 0, PLAYBACK_MAX_ADDITIONS) || (!additions && playback.maxFrameMs < 100) ||
+    !isCount(maxIndex, 1, playback.frames) || !isCount(atMax, 0, additions) ||
+    (firstMs !== null && !isCount(firstMs, 0, playback.maxFrameMs)) ||
+    Boolean(atMax) !== (firstMs !== null) ||
+    (beforeFrames !== null && !isCount(beforeFrames, 1, PLAYBACK_MAX_FRAMES + maxIndex - 1)) ||
+    (afterFrames !== null && !isCount(afterFrames, 1, playback.frames - maxIndex))
+  ) return null;
+  // A predecessor from the previous window is not part of this window's total.
+  const sides = Number(beforeFrames !== null && beforeFrames < maxIndex) + Number(afterFrames !== null);
+  if (sides > additions - atMax || (!sides && additions !== atMax)) return null;
+  return { additions, maxIndex, atMax, firstMs, beforeFrames, afterFrames };
 }
 
 function readFramePhases(value: unknown, interval: number): PlaybackFramePhases | null {

@@ -333,7 +333,8 @@ class StrahovRoom extends Room {
       if (reply) {
         c.send("networkProbe", reply);
         production?.probeReply();
-        production?.playback(c.ref, reply.serverTick, (raw as { playback?: unknown }).playback);
+        const probe = raw as { playback?: unknown; joinTiming?: unknown };
+        production?.playback(c.ref, reply.serverTick, probe.playback, probe.joinTiming);
       }
     });
     this.onGameMessage("motionResync", (c) => {

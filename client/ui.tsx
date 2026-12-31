@@ -547,8 +547,8 @@ export function App() {
   networkProbeRef.current ??= new NetworkProbe({
     now: () => performance.now(),
     send: (request) => {
-      const playback = playbackInView()?.take(performance.now());
-      room.current!.send("networkProbe", playback ? { ...request, playback } : request);
+      const report = playbackInView()?.takeProbe(performance.now());
+      room.current!.send("networkProbe", report ? { ...request, ...report } : request);
     },
   });
   useDialogFocus(
@@ -1193,8 +1193,25 @@ export function App() {
       if (game.current) syncNetworkStage(game.current);
     });
     callbacks.onMessage("presence", (data: Player[]) => {
+      const playback = playbackInView();
+      const receivedAt = playback ? performance.now() : 0;
+      const previous = playersById.current;
+      const next = new Map<string, Player>();
+      let additions = 0;
+      let validIds = true;
+      for (const player of data) {
+        next.set(player.id, player);
+        if (!playback) continue;
+        if (typeof player.id !== "string" || !player.id) validIds = false;
+        else if (!previous.has(player.id) && player.id !== idRef.current) additions++;
+      }
+      if (playback) {
+        const valid = validIds && previous.size === playersRef.current.length && next.size === data.length &&
+          previous.has(idRef.current) && next.has(idRef.current);
+        playback.recordAdditions(receivedAt, valid ? additions : null);
+      }
       playersRef.current = data;
-      playersById.current = new Map(data.map((p) => [p.id, p]));
+      playersById.current = next;
       setPlayers(data);
       game.current?.updatePlayers(data);
     });
