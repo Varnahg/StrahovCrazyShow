@@ -275,10 +275,8 @@ test("the open interval crosses a report boundary with its own N−3 to N histor
     assert.ok(report);
     assert.deepEqual([report.playback.hitch100, report.playback.hitch500], [3, 2]);
     assert.deepEqual(report.frameGaps, {
-      from100: { totalUs: 2_777_000, callbackUs: 487_000, outsideUs: 2_190_000,
-        callbackMajority: 1, outsideMajority: 1, unmeasured: 1 },
-      from500: { totalUs: 2_677_000, callbackUs: 487_000, outsideUs: 2_190_000,
-        callbackMajority: 1, outsideMajority: 1, unmeasured: 0 },
+      from100: { totalUs: 2_777_000, callbackUs: 487_000, outsideUs: 2_190_000, unmeasured: 1 },
+      from500: { totalUs: 2_677_000, callbackUs: 487_000, outsideUs: 2_190_000, unmeasured: 0 },
       maxGapTimerCalls: beforeFinish ? 2 : 3, pipelineN3: 7, pipelineN2: 0, pipelineN1: 3, pipelineN: 0,
     });
     assert.deepEqual(readPlaybackFrameGaps(report.frameGaps, report.playback), report.frameGaps);
@@ -319,8 +317,7 @@ test("a replacement maximum snapshots missing, reset and valid counters without 
   assert.equal(report.joinTiming?.maxIndex, 5);
   assert.equal(report.frameGaps.maxGapTimerCalls, 2, "first of two equal maxima, even without a counter");
   assert.deepEqual(report.frameGaps.from500, {
-    totalUs: 1_500_625, callbackUs: 23_750, outsideUs: 1_476_875,
-    callbackMajority: 0, outsideMajority: 3, unmeasured: 0,
+    totalUs: 1_500_625, callbackUs: 23_750, outsideUs: 1_476_875, unmeasured: 0,
   });
   const { pipelineN3, pipelineN2, pipelineN1, pipelineN } = report.frameGaps;
   assert.deepEqual([pipelineN3, pipelineN2, pipelineN1, pipelineN], [1, null, null, null]);
@@ -356,7 +353,7 @@ test("discontinuities discard pending phases, stale history and previous gap tot
     const { from100, pipelineN3, pipelineN2, pipelineN1, pipelineN } = report.frameGaps;
     assert.deepEqual([pipelineN3, pipelineN2, pipelineN1, pipelineN], [null, null, null, null], reason);
     assert.deepEqual(from100, {
-      totalUs: 120_000, callbackUs: 0, outsideUs: 0, callbackMajority: 0, outsideMajority: 0, unmeasured: 1,
+      totalUs: 120_000, callbackUs: 0, outsideUs: 0, unmeasured: 1,
     }, reason);
     assert.deepEqual(readPlaybackFrameGaps(report.frameGaps, report.playback), report.frameGaps, reason);
   }

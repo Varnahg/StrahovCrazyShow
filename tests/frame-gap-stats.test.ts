@@ -12,8 +12,6 @@ function reference(frames: Sample[]) {
     totalUs: sum(f => f.ms * 1000),
     callbackUs: sum(f => (f.callback ?? 0) * 1000),
     outsideUs: sum(f => f.callback === null ? 0 : (f.ms - f.callback) * 1000),
-    callbackMajority: measured.filter(f => f.callback! > f.ms / 2).length,
-    outsideMajority: measured.filter(f => f.callback! < f.ms / 2).length,
     unmeasured: frames.length - measured.length,
   };
 }
@@ -62,11 +60,9 @@ test("fractions are retained below a millisecond and the callback boundary share
   gaps.close(500.0001, 250, null, true, 0);
   const report = gaps.take();
   assert.deepEqual(report?.from100, {
-    totalUs: 1_100_874, callbackUs: 800_436, outsideUs: 300_438,
-    callbackMajority: 1, outsideMajority: 1, unmeasured: 0,
+    totalUs: 1_100_874, callbackUs: 800_436, outsideUs: 300_438, unmeasured: 0,
   });
   assert.deepEqual(report?.from500, {
-    totalUs: 500_000, callbackUs: 250_000, outsideUs: 250_000,
-    callbackMajority: 0, outsideMajority: 0, unmeasured: 0,
+    totalUs: 500_000, callbackUs: 250_000, outsideUs: 250_000, unmeasured: 0,
   });
 });

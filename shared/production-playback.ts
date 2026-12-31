@@ -28,8 +28,6 @@ export type PlaybackGapTotals = {
   totalUs: number;
   callbackUs: number;
   outsideUs: number;
-  callbackMajority: number;
-  outsideMajority: number;
   unmeasured: number;
 };
 
@@ -81,7 +79,7 @@ const gapFields: Record<keyof PlaybackFrameGaps, true> = {
   pipelineN3: true, pipelineN2: true, pipelineN1: true, pipelineN: true,
 };
 const totalFields: Record<keyof PlaybackGapTotals, true> = {
-  totalUs: true, callbackUs: true, outsideUs: true, callbackMajority: true, outsideMajority: true, unmeasured: true,
+  totalUs: true, callbackUs: true, outsideUs: true, unmeasured: true,
 };
 const gapFieldCount = Object.keys(gapFields).length;
 const totalFieldCount = Object.keys(totalFields).length;
@@ -107,69 +105,43 @@ function isPipelineDelta(value: unknown): value is number | null {
 
 function readGapTotals(value: unknown, count: number, windowUs: number): PlaybackGapTotals | null {
   if (!hasFields(value, totalFields, totalFieldCount)) return null;
-  const { totalUs, callbackUs, outsideUs, callbackMajority, outsideMajority, unmeasured } =
+  const { totalUs, callbackUs, outsideUs, unmeasured } =
     value as Partial<Record<keyof PlaybackGapTotals, unknown>>;
   if (!isCount(totalUs, 0, windowUs) || !isCount(callbackUs, 0, totalUs) ||
-      !isCount(outsideUs, 0, totalUs - callbackUs) || !isCount(unmeasured, 0, count) ||
-      !isCount(callbackMajority, 0, count - unmeasured) ||
-      !isCount(outsideMajority, 0, count - unmeasured - callbackMajority)) return null;
-  return { totalUs, callbackUs, outsideUs, callbackMajority, outsideMajority, unmeasured };
+      !isCount(outsideUs, 0, totalUs - callbackUs) || !isCount(unmeasured, 0, count)) return null;
+  return { totalUs, callbackUs, outsideUs, unmeasured };
 }
 
-// Check the disjoint bands, so a valid large sum cannot mask an impossible smaller one.
+// Check the disjoint bands, including each component after subtracting the 500 ms subset.
 function validBand(totals: PlaybackGapTotals, count: number, min: number, max: number): boolean {
-  const { totalUs, callbackUs, outsideUs, callbackMajority, outsideMajority, unmeasured } = totals;
+  const { totalUs, callbackUs, outsideUs, unmeasured } = totals;
   const measured = count - unmeasured;
   const measuredUs = callbackUs + outsideUs;
-  const ties = measured - callbackMajority - outsideMajority;
-  if (unmeasured < 0 || callbackMajority < 0 || outsideMajority < 0 || ties < 0 ||
-      measuredUs < measured * min || measuredUs > measured * max ||
-      totalUs - measuredUs < unmeasured * min || totalUs - measuredUs > unmeasured * max) return false;
-  // Every majority contributes at least 1 µs and at most one interval to the difference.
-  return callbackUs >= (callbackMajority + ties) * min / 2 + callbackMajority &&
-    outsideUs >= (outsideMajority + ties) * min / 2 + outsideMajority &&
-    outsideUs - callbackUs <= outsideMajority * max - callbackMajority &&
-    callbackUs - outsideUs <= callbackMajority * max - outsideMajority;
+  const unknownUs = totalUs - measuredUs;
+  return callbackUs >= 0 && outsideUs >= 0 && unmeasured >= 0 && measured >= 0 &&
+    measuredUs >= measured * min && measuredUs <= measured * max &&
+    unknownUs >= unmeasured * min && unknownUs <= unmeasured * max;
 }
 
-function includesMaximum(totals: PlaybackGapTotals, count: number, min: number, playback: PlaybackSummary): boolean {
+function validPeakBand(totals: PlaybackGapTotals, count: number, min: number, playback: PlaybackSummary): boolean {
   const { maxFrameMs, maxFramePhases: phases } = playback;
   const { totalUs, callbackUs, outsideUs, unmeasured } = totals;
-  const maxFloorUs = maxFrameMs * 1000;
-  const unknownUs = totalUs - callbackUs - outsideUs;
-  if (!phases) {
-    // Reserve the minimum for every other unmeasured hitch before bounding the measured ones.
-    const peakLimit = Math.min(maxFloorUs + 999, unknownUs - (unmeasured - 1) * min);
-    return unmeasured > 0 && peakLimit >= maxFloorUs && validBand(totals, count, min, peakLimit);
-  }
-  const other = count - unmeasured - 1;
-  if (other < 0) return false;
-  // v1 floors the duration and callback end independently, each by 0..999 µs.
-  const callbackFloor = (phases.beforeRenderMs + phases.renderMs + phases.afterRenderMs) * 1000;
   const measuredUs = callbackUs + outsideUs;
-  const minDuration = Math.max(maxFloorUs, Math.ceil(measuredUs / (other + 1)),
-    unmeasured ? Math.ceil(unknownUs / unmeasured) : 0);
-  const maxDuration = Math.min(maxFloorUs + 999, measuredUs - other * min);
-  if (minDuration > maxDuration) return false;
-
-  function fits(majority: -1 | 0 | 1): boolean {
-    const inside = totals.callbackMajority - Number(majority > 0);
-    const outside = totals.outsideMajority - Number(majority < 0);
-    const ties = other - inside - outside;
-    if (inside < 0 || outside < 0 || ties < 0) return false;
-    // Reserve validBand's minimum times and difference bounds for the other hitches.
-    const maxCallback = Math.min(callbackFloor + 999, callbackUs - (inside + ties) * min / 2 - inside);
-    const maxOutside = outsideUs - (outside + ties) * min / 2 - outside;
-    const difference = callbackUs - outsideUs;
-    const minDiff = Math.max(majority < 0 ? -maxDuration : majority, difference - inside * maxDuration + outside);
-    const maxDiff = Math.min(majority > 0 ? maxDuration : majority, difference + outside * maxDuration - inside);
-    if (maxOutside < 0 || minDiff > maxDiff) return false;
-    // For peak times c and o, intersect the bounds on c, o, c + o and c - o.
-    const low = Math.max(callbackFloor, minDuration - maxOutside, minDiff, Math.ceil((minDuration + minDiff) / 2));
-    const high = Math.min(maxCallback, maxDuration, maxOutside + maxDiff, Math.floor((maxDuration + maxDiff) / 2));
-    return low <= high;
+  // Find the longest possible peak after reserving the minimum for its peers.
+  // v1 floors the interval and callback end independently, each by 0..999 µs.
+  const floor = maxFrameMs * 1000;
+  let peak = floor + 999;
+  if (phases) {
+    const measured = count - unmeasured;
+    const callbackFloor = (phases.beforeRenderMs + phases.renderMs + phases.afterRenderMs) * 1000;
+    if (!measured || callbackUs < callbackFloor) return false;
+    peak = Math.min(peak, measuredUs - (measured - 1) * min, callbackFloor + 999 + outsideUs);
+  } else {
+    if (!unmeasured) return false;
+    peak = Math.min(peak, totalUs - measuredUs - (unmeasured - 1) * min);
   }
-  return fits(-1) || fits(0) || fits(1);
+  // Both groups must fit under this same peak. Shortening it cannot help either.
+  return peak >= floor && validBand(totals, count, min, peak);
 }
 
 export function readPlaybackFrameGaps(value: unknown, playback: PlaybackSummary): PlaybackFrameGaps | null {
@@ -192,16 +164,12 @@ export function readPlaybackFrameGaps(value: unknown, playback: PlaybackSummary)
     totalUs: from100.totalUs - from500.totalUs,
     callbackUs: from100.callbackUs - from500.callbackUs,
     outsideUs: from100.outsideUs - from500.outsideUs,
-    callbackMajority: from100.callbackMajority - from500.callbackMajority,
-    outsideMajority: from100.outsideMajority - from500.outsideMajority,
     unmeasured: from100.unmeasured - from500.unmeasured,
   };
-  const maxUs = maxFrameMs * 1000 + 999;
-  if (!validBand(smaller, hitch100 - hitch500, 100_000, Math.min(499_999, maxUs)) ||
-      !validBand(from500, hitch500, 500_000, maxUs)) return null;
-  const hasMaximum = hitch500 ? includesMaximum(from500, hitch500, 500_000, playback)
-    : includesMaximum(from100, hitch100, 100_000, playback);
-  if (!hasMaximum) return null;
+  if (hitch500) {
+    if (!validBand(smaller, hitch100 - hitch500, 100_000, 499_999) ||
+        !validPeakBand(from500, hitch500, 500_000, playback)) return null;
+  } else if (from500.totalUs || !validPeakBand(from100, hitch100, 100_000, playback)) return null;
   return { from100, from500, maxGapTimerCalls, pipelineN3, pipelineN2, pipelineN1, pipelineN };
 }
 

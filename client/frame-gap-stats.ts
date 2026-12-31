@@ -1,7 +1,7 @@
 import type { PlaybackFrameGaps, PlaybackGapTotals } from "../shared/production-playback";
 
 function emptyTotals(): PlaybackGapTotals {
-  return { totalUs: 0, callbackUs: 0, outsideUs: 0, callbackMajority: 0, outsideMajority: 0, unmeasured: 0 };
+  return { totalUs: 0, callbackUs: 0, outsideUs: 0, unmeasured: 0 };
 }
 
 function add(totals: PlaybackGapTotals, intervalUs: number, callbackUs: number | null): void {
@@ -10,11 +10,8 @@ function add(totals: PlaybackGapTotals, intervalUs: number, callbackUs: number |
     totals.unmeasured++;
     return;
   }
-  const outsideUs = intervalUs - callbackUs;
   totals.callbackUs += callbackUs;
-  totals.outsideUs += outsideUs;
-  if (callbackUs > outsideUs) totals.callbackMajority++;
-  if (outsideUs > callbackUs) totals.outsideMajority++;
+  totals.outsideUs += intervalUs - callbackUs;
 }
 
 /** Only closed, contiguous foreground intervals enter the three-frame history. */

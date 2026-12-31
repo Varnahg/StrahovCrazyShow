@@ -96,40 +96,55 @@ test("arrival projection rejects content, unsafe numbers and impossible interval
 const withPhases = {
   ...sample, maxFramePhases: { beforeRenderMs: 1, renderMs: 10, afterRenderMs: 1, pipelineCacheMisses: 0 },
 };
-const severe = {
-  totalUs: 530_100, callbackUs: 12_500, outsideUs: 517_600, callbackMajority: 0, outsideMajority: 1, unmeasured: 0,
-};
-const all = { ...severe, totalUs: 630_100, callbackUs: 112_500, callbackMajority: 1 };
+const severe = { totalUs: 530_100, callbackUs: 12_500, outsideUs: 517_600, unmeasured: 0 };
+const all = { ...severe, totalUs: 630_100, callbackUs: 112_500 };
 const frameGaps = {
   from100: all, from500: severe, maxGapTimerCalls: 9, pipelineN3: 0, pipelineN2: 2, pipelineN1: null, pipelineN: 0,
 };
 
-test("the remaining hitch must support its reported majority after accounting for the maximum", () => {
+test("gap projection rejects obsolete majorities that require incompatible peak durations", () => {
+  const playback = { ...withPhases, hitch100: 3, hitch500: 3 };
+  const times = { totalUs: 1_560_900, callbackUs: 793_600, outsideUs: 767_300, unmeasured: 0 };
+  const totals = { ...times, callbackMajority: 1, outsideMajority: 2 };
+  const report = { ...frameGaps, from100: times, from500: times };
+  assert.equal(readPlaybackFrameGaps({ ...report, from100: totals, from500: totals }, playback), null);
+  assert.deepEqual(readPlaybackFrameGaps(report, playback), report);
+});
+
+test("gap projection rejects obsolete majorities implying two ties on odd microsecond intervals", () => {
+  const playback = { ...sample, hitch100: 3, hitch500: 3 };
+  const times = { totalUs: 1_590_003, callbackUs: 530_001, outsideUs: 530_001, unmeasured: 1 };
+  const totals = { ...times, callbackMajority: 0, outsideMajority: 0 };
+  const report = { ...frameGaps, from100: times, from500: times, maxGapTimerCalls: null, pipelineN: null };
+  assert.equal(readPlaybackFrameGaps({ ...report, from100: totals, from500: totals }, playback), null);
+  assert.deepEqual(readPlaybackFrameGaps(report, playback), report);
+});
+
+test("gap projection uses one feasible peak for both measured and unmeasured durations", () => {
   const playback = { ...withPhases, hitch500: 2 };
-  const both = {
-    totalUs: 1_030_000, callbackUs: 512_000, outsideUs: 518_000,
-    callbackMajority: 0, outsideMajority: 2, unmeasured: 0,
-  };
+  const both = { totalUs: 1_030_000, callbackUs: 512_000, outsideUs: 518_000, unmeasured: 0 };
   const report = (totals: typeof both) => ({ ...frameGaps, from100: totals, from500: totals });
-  assert.equal(readPlaybackFrameGaps(report(both), playback), null);
-  const corrected = report({ ...both, callbackMajority: 1, outsideMajority: 1 });
-  assert.deepEqual(readPlaybackFrameGaps(corrected, playback), corrected);
+  assert.deepEqual(readPlaybackFrameGaps(report(both), playback), report(both));
+  // The maximum callback is at most 12,999 µs. This leaves a peak of at most
+  // 530,000 µs, so an unmeasured peer of 530,001 µs cannot fit.
+  const three = { ...playback, hitch100: 3, hitch500: 3 };
+  const capped = { totalUs: 1_590_001, callbackUs: 542_999, outsideUs: 517_001, unmeasured: 1 };
+  assert.equal(readPlaybackFrameGaps(report(capped), three), null);
+  const tied = report({ ...capped, totalUs: 1_590_000 });
+  assert.deepEqual(readPlaybackFrameGaps(tied, three), tied);
 
   // The second hitch is exactly 500 ms, split equally. The maximum can have
   // either boundary at the far end of its respective millisecond.
   for (const [duration, callback] of [[530_000, 12_999], [530_999, 12_000]]) {
     const rounded = report({ ...both, totalUs: duration + 500_000, callbackUs: callback + 250_000,
-      outsideUs: duration - callback + 250_000, outsideMajority: 1 });
+      outsideUs: duration - callback + 250_000 });
     assert.deepEqual(readPlaybackFrameGaps(rounded, playback), rounded);
   }
 });
 
 test("an unmeasured maximum must be able to cover every measured hitch", () => {
   const playback = { ...sample, hitch500: 2 };
-  const both = {
-    totalUs: 1_060_900, callbackUs: 500_000, outsideUs: 30_900,
-    callbackMajority: 1, outsideMajority: 0, unmeasured: 1,
-  };
+  const both = { totalUs: 1_060_900, callbackUs: 500_000, outsideUs: 30_900, unmeasured: 1 };
   const report = (totals: typeof both) => ({
     from100: totals, from500: totals, maxGapTimerCalls: null,
     pipelineN3: null, pipelineN2: null, pipelineN1: null, pipelineN: null,
@@ -141,11 +156,6 @@ test("an unmeasured maximum must be able to cover every measured hitch", () => {
   }
   const three = { ...playback, hitch100: 3, hitch500: 3 };
   assert.equal(readPlaybackFrameGaps(report({ ...both, totalUs: 1_560_900, unmeasured: 2 }), three), null);
-  // The average fits 530 ms, but the two opposing majorities require a peak of at least 530.500 ms.
-  const mixed = { ...both, totalUs: 1_560_501, callbackUs: 780_500, outsideUs: 250_001, outsideMajority: 1 };
-  assert.equal(readPlaybackFrameGaps(report(mixed), three), null);
-  const tied = report({ ...mixed, totalUs: 1_561_001 });
-  assert.deepEqual(readPlaybackFrameGaps(tied, three), tied);
 });
 
 test("gap projection keeps the v1 envelope independent, bounded and detached", () => {
@@ -165,8 +175,8 @@ test("gap projection keeps the v1 envelope independent, bounded and detached", (
   }), noCounter);
   const missingEnd = {
     ...noCounter, maxGapTimerCalls: null,
-    from100: { ...all, callbackUs: 100_000, outsideUs: 0, outsideMajority: 0, unmeasured: 1 },
-    from500: { ...severe, callbackUs: 0, outsideUs: 0, outsideMajority: 0, unmeasured: 1 },
+    from100: { ...all, callbackUs: 100_000, outsideUs: 0, unmeasured: 1 },
+    from500: { ...severe, callbackUs: 0, outsideUs: 0, unmeasured: 1 },
   };
   assert.deepEqual(readPlaybackFrameGaps(missingEnd, sample), missingEnd);
   assert.equal(readPlaybackFrameGaps({ ...missingEnd, maxGapTimerCalls: 0 }, sample), null);
@@ -182,9 +192,10 @@ test("gap projection rejects content, wrong counts, impossible splits, threshold
     { ...frameGaps, maxGapTimerCalls: 0.1 }, { ...frameGaps, maxGapTimerCalls: "private" },
     { ...frameGaps, from500: { ...severe, raw: "private" } }, { ...frameGaps, from100: [all] },
     { ...frameGaps, from100: { ...all, callbackUs: Infinity } },
-    { ...frameGaps, from100: { ...all, callbackMajority: 0.1 } },
-    { ...frameGaps, from100: { ...all, callbackMajority: 2 } },
-    { ...frameGaps, from100: { ...all, outsideMajority: 0 } },
+    { ...frameGaps, from100: { ...all, callbackMajority: 0 } },
+    { ...frameGaps, from500: { ...severe, outsideMajority: 0 } },
+    { ...frameGaps, from100: { ...all, callbackUs: 112_501, outsideUs: 517_599 } },
+    { ...frameGaps, from100: { ...all, callbackUs: 12_499, outsideUs: 617_601 } },
     { ...frameGaps, from100: { ...all, totalUs: 630_099, callbackUs: 112_499 } },
     { ...frameGaps, from100: { ...all, totalUs: 1_030_100, callbackUs: 512_500 } },
     { ...frameGaps, from100: { ...all, totalUs: 15_001_000 } },
@@ -192,7 +203,7 @@ test("gap projection rejects content, wrong counts, impossible splits, threshold
     { ...frameGaps, from500: { ...severe, callbackUs: 13_000, outsideUs: 517_100 } },
     { ...frameGaps, from500: { ...severe, totalUs: 529_999, outsideUs: 517_499 } },
     { ...frameGaps, from500: { ...severe, outsideUs: 517_599 } },
-    { ...frameGaps, from500: { ...severe, unmeasured: 1, outsideMajority: 0 } },
+    { ...frameGaps, from500: { ...severe, unmeasured: 1 } },
   ]) assert.equal(readPlaybackFrameGaps(raw, withPhases), null, JSON.stringify(raw));
   assert.equal(readPlaybackFrameGaps({ ...frameGaps, pipelineN: null }, sample), null);
   assert.equal(readPlaybackFrameGaps(frameGaps, { ...withPhases, frames: 2 }), null);
