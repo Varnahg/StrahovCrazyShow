@@ -138,14 +138,34 @@ function includesMaximum(totals: PlaybackGapTotals, count: number, min: number, 
   const maxFloorUs = maxFrameMs * 1000;
   const unknownUs = totalUs - callbackUs - outsideUs;
   if (!phases) return unmeasured > 0 && unknownUs >= maxFloorUs + (unmeasured - 1) * min;
-  const callback = (phases.beforeRenderMs + phases.renderMs + phases.afterRenderMs) * 1000;
   const other = count - unmeasured - 1;
-  // v1 floors both boundaries separately. Their difference may be off by up to 999 µs.
-  return other >= 0 && callbackUs + outsideUs >= maxFloorUs + other * min &&
-    callbackUs >= callback && callbackUs <= callback + 999 + other * (maxFloorUs + 999) &&
-    outsideUs >= maxFloorUs - callback - 999 &&
-    (callback * 2 <= maxFloorUs + 999 || totals.callbackMajority > 0) &&
-    ((callback + 999) * 2 >= maxFloorUs || totals.outsideMajority > 0);
+  if (other < 0) return false;
+  // v1 floors the duration and callback end independently, each by 0..999 µs.
+  const callbackFloor = (phases.beforeRenderMs + phases.renderMs + phases.afterRenderMs) * 1000;
+  const measuredUs = callbackUs + outsideUs;
+  const minDuration = Math.max(maxFloorUs, Math.ceil(measuredUs / (other + 1)),
+    unmeasured ? Math.ceil(unknownUs / unmeasured) : 0);
+  const maxDuration = Math.min(maxFloorUs + 999, measuredUs - other * min);
+  if (minDuration > maxDuration) return false;
+
+  function fits(majority: -1 | 0 | 1): boolean {
+    const inside = totals.callbackMajority - Number(majority > 0);
+    const outside = totals.outsideMajority - Number(majority < 0);
+    const ties = other - inside - outside;
+    if (inside < 0 || outside < 0 || ties < 0) return false;
+    // Reserve validBand's minimum times and difference bounds for the other hitches.
+    const maxCallback = Math.min(callbackFloor + 999, callbackUs - (inside + ties) * min / 2 - inside);
+    const maxOutside = outsideUs - (outside + ties) * min / 2 - outside;
+    const difference = callbackUs - outsideUs;
+    const minDiff = Math.max(majority < 0 ? -maxDuration : majority, difference - inside * maxDuration + outside);
+    const maxDiff = Math.min(majority > 0 ? maxDuration : majority, difference + outside * maxDuration - inside);
+    if (maxOutside < 0 || minDiff > maxDiff) return false;
+    // For peak times c and o, intersect the bounds on c, o, c + o and c - o.
+    const low = Math.max(callbackFloor, minDuration - maxOutside, minDiff, Math.ceil((minDuration + minDiff) / 2));
+    const high = Math.min(maxCallback, maxDuration, maxOutside + maxDiff, Math.floor((maxDuration + maxDiff) / 2));
+    return low <= high;
+  }
+  return fits(-1) || fits(0) || fits(1);
 }
 
 export function readPlaybackFrameGaps(value: unknown, playback: PlaybackSummary): PlaybackFrameGaps | null {

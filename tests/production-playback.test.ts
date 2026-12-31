@@ -104,6 +104,26 @@ const frameGaps = {
   from100: all, from500: severe, maxGapTimerCalls: 9, pipelineN3: 0, pipelineN2: 2, pipelineN1: null, pipelineN: 0,
 };
 
+test("the remaining hitch must support its reported majority after accounting for the maximum", () => {
+  const playback = { ...withPhases, hitch500: 2 };
+  const both = {
+    totalUs: 1_030_000, callbackUs: 512_000, outsideUs: 518_000,
+    callbackMajority: 0, outsideMajority: 2, unmeasured: 0,
+  };
+  const report = (totals: typeof both) => ({ ...frameGaps, from100: totals, from500: totals });
+  assert.equal(readPlaybackFrameGaps(report(both), playback), null);
+  const corrected = report({ ...both, callbackMajority: 1, outsideMajority: 1 });
+  assert.deepEqual(readPlaybackFrameGaps(corrected, playback), corrected);
+
+  // The second hitch is exactly 500 ms, split equally. The maximum can have
+  // either boundary at the far end of its respective millisecond.
+  for (const [duration, callback] of [[530_000, 12_999], [530_999, 12_000]]) {
+    const rounded = report({ ...both, totalUs: duration + 500_000, callbackUs: callback + 250_000,
+      outsideUs: duration - callback + 250_000, outsideMajority: 1 });
+    assert.deepEqual(readPlaybackFrameGaps(rounded, playback), rounded);
+  }
+});
+
 test("gap projection keeps the v1 envelope independent, bounded and detached", () => {
   const probe = { nonce: 10, playback: withPhases, frameGaps };
   assert.equal(networkProbeNonce(probe), 10);

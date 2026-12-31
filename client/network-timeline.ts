@@ -326,12 +326,13 @@ export class NetworkTimeline {
       return { status: "waiting", reason: "stale-authority" };
     const estimatedServerSeq = this.estimateServerSeq(now);
     const serverSeq = Math.floor(estimatedServerSeq + 1e-8);
-    const availableLead = MAX_TIMELINE_REPLAY_TICKS - (serverSeq - this.anchor.ack);
+    const ticksSinceAck = serverSeq - this.anchor.ack;
     const baseLead = this.baseLeadTicks;
-    if (baseLead > availableLead)
+    if (ticksSinceAck + baseLead > MAX_TIMELINE_REPLAY_TICKS)
       return { status: "waiting", reason: "prediction-budget" };
-    // Optional feedback must never trigger (or suppress) an epoch recovery.
-    const leadTicks = Math.min(availableLead, Math.max(baseLead, this.leadFloor));
+    // The server might still be at the last ack. Only the original RTT plan
+    // may rely on its estimated progress between successive authorities.
+    const leadTicks = Math.max(baseLead, Math.min(this.leadFloor, MAX_FUTURE_INPUT_TICKS - ticksSinceAck));
     const targetSeq = serverSeq + leadTicks;
     let steps = 0;
     // Catch-up time already resolved (or about to be resolved before a packet

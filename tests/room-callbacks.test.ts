@@ -1103,7 +1103,12 @@ test("hidden 1006 wakes once and replaces the local room, doors, prediction and 
   old.close(1006);
   assert.equal(ui.snapshot(), before);
   fresh.message("doorSnapshot", messages.doorSnapshot);
-  fresh.message("welcome", messages.welcome);
+  const enabled = [true, true];
+  ui.game.huntMeshes = enabled.map((_, i) => ({ setEnabled(value: boolean) { enabled[i] = value; } }));
+  Object.assign(ui.game, compileScript(`({${executableGameMethod("setFound")}})`).runInContext(ui.context));
+  fresh.message("welcome", { ...messages.welcome, activity: { hunt: ["1"] } });
+  assert.deepEqual(ui.state.activity.hunt, ["1"]);
+  assert.deepEqual(enabled, [true, false], "a marker found during the outage disappears without another activity broadcast");
   assert.notEqual(ui.doorConnectionRef.current!.timeline, oldDoors);
   assert.equal(ui.connectedRef.current, false);
   assert.equal(ui.state.connected, null);
@@ -1127,6 +1132,53 @@ test("hidden 1006 wakes once and replaces the local room, doors, prediction and 
   t.mock.timers.tick(60_000);
   assert.equal(ui.fetches.length, 1, "unmount cancels the scheduled next recovery");
 });
+
+for (const end of ["timeout", "wrong-id", "invalid-hunt", "leave", "pagehide"] as const) {
+  test(`recovery after welcome removes stale avatars and protects the replacement on ${end}`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ui = fixture(), old = new FakeRoom(), pending = new FakeRoom(), next = new FakeRoom();
+    const window = new EventTarget();
+    Object.assign(ui.environment, { document: Object.assign(new EventTarget(), { hidden: false }), window });
+    const cleanup = wakeScript.runInContext(ui.context) as () => void;
+    const removed: string[] = [];
+    Object.assign(ui.game, compileScript(`({${executableGameMethod("updatePlayers")}})`).runInContext(ui.context), {
+      avatars: new Map(), avatarPool: { pruneUnused() {} },
+      snapshots: { remove() {} }, contactShadows: { remove() {} },
+      labels: { remove: (id: string) => removed.push(id) },
+      makeAvatar: () => ({ root: { position: { set() {} }, dispose() {} } }),
+    });
+    const welcome = payloads().welcome;
+    ui.bind(old);
+    old.message("welcome", welcome);
+    old.close(1006);
+    t.mock.timers.tick(500);
+    await advanceToJoin(ui, 0, "self");
+    ui.joins[0].result.resolve(pending);
+    await setImmediate();
+    pending.message("welcome", { ...welcome, players: [...welcome.players, { id: "peer" }] });
+    assert.deepEqual([...ui.game.avatars.keys()], ["self", "peer"]);
+    if (end === "timeout") t.mock.timers.tick(12_000);
+    if (end === "wrong-id") pending.message("welcome", payloads("other").welcome);
+    if (end === "invalid-hunt") pending.message("welcome", { ...welcome, activity: {} });
+    if (end === "leave") ui.leave();
+    if (end === "pagehide") window.dispatchEvent(new Event("pagehide"));
+    await setImmediate();
+    assert.equal(ui.room.current, null);
+    assert.deepEqual([...ui.game.avatars.keys()], ["self"]);
+    assert.deepEqual(removed, ["player:peer"]);
+    ui.modeRef.current = "multi";
+    ui.bind(next);
+    next.message("welcome", { ...welcome, players: [...welcome.players, { id: "next" }], activity: { hunt: ["2"] } });
+    pending.message("welcome", welcome);
+    pending.close(1006);
+    t.mock.timers.tick(60_000);
+    assert.equal(ui.room.current, next);
+    assert.deepEqual([...ui.game.avatars.keys()], ["self", "next"]);
+    assert.deepEqual(ui.state.activity.hunt, ["2"]);
+    assert.equal(ui.fetches.length, 1);
+    cleanup();
+  });
+}
 
 test("pagehide cancels an outstanding recovery and future wake events cannot revive it", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });

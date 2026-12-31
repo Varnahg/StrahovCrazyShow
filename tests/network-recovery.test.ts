@@ -93,6 +93,30 @@ test("reserve the initial clock offset if the outbound leg suddenly gets faster"
     assert.ok(result.targetSeq <= tick + 16);
   }
   assert.equal(plan.leadTicks, 10);
+  const queue = new TimelineInputQueue(1, 0);
+  assert.equal(queue.push({ ...command(1), inputEpoch: 1 }), "accepted");
+  for (let tick = 1; tick <= 60; tick++) queue.consume(tick, mode);
+  let jump = true;
+  const send = (tick: number) => plan.advance(at(tick), seq => {
+    const input = { ...command(seq), jump };
+    jump = false;
+    return input;
+  }, step => {
+    if (step.source === "input") queue.push(step.input);
+  });
+  // The client advances two ticks before the server moves at all.
+  send(62);
+  assert.equal(queue.diagnostics().rejected.ahead, 0);
+  assert.equal(plan.snapshot().predictedSeq, 76);
+  assert.ok(jump);
+  for (let tick = 61; tick <= 63; tick++) queue.consume(tick, mode);
+  assert.ok(plan.acceptAuthority({ ...queue.frontier(), time: at(63) }, at(63), mode).accepted);
+  send(63);
+  const jumps: number[] = [];
+  for (let tick = 64; tick <= 79; tick++)
+    if (queue.consume(tick, mode).input.jump) jumps.push(tick);
+  assert.deepEqual(jumps, [77]);
+  assert.equal(queue.diagnostics().rejected.ahead, 0);
 });
 
 test("a new epoch or connection cannot inherit pressure or count old retained commands", () => {
@@ -129,7 +153,10 @@ test("extra lead neither causes nor hides a recovery at the replay, age or RTT l
   assert.ok(plan.acceptAuthority(packet(63, 1), at(78), mode).accepted);
   const result = plan.advance(at(88), command, () => {});
   assert.equal(result.status, "advanced");
-  assert.equal(result.targetSeq, 63 + 32);
+  assert.equal(result.targetSeq, 88 + 6, "only the original lead can extend past ack + 16");
+  const limit = plan.advance(at(89), command, () => {});
+  assert.equal(limit.status, "advanced");
+  assert.equal(limit.targetSeq, 63 + 32);
   const wait = (tick: number, reason: string) => {
     assert.deepEqual(plan.advance(at(tick), command, () => assert.fail()), { status: "waiting", reason });
   };

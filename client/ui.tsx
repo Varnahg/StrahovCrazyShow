@@ -616,6 +616,13 @@ export function App() {
     setConnected(reason === "room-left" && recovery.signal ? null : false);
     setPlayers([]);
     setWorldSelection(null);
+    // Aborting a recovery after welcome retires the owner before onLeave.
+    const currentGame = game.current;
+    if (reason === "room-left" && currentGame) {
+      currentGame.cancelRespawn();
+      currentGame.selectTarget(null);
+      currentGame.updatePlayers([currentGame.localPlayer]);
+    }
   };
   const disconnectRoom = (
     reason: "leave" | "startup-failure",
@@ -1207,8 +1214,13 @@ export function App() {
           : "raw includes page scheduling; socket receipt precedes page delivery",
       });
     });
+    const applyActivity = (activity: ActivityState) => {
+      setActivity(activity);
+      game.current?.setFound(activity.hunt);
+    };
     callbacks.onMessage("welcome", (data: any) => {
-      if (finishRecovery && data.id !== idRef.current) {
+      if (finishRecovery && (data?.id !== idRef.current ||
+          !Array.isArray(data.players) || !Array.isArray(data.activity?.hunt))) {
         clearRoomState("room-left");
         void r.leave(false).catch(() => {});
         finishRecovery(1008);
@@ -1224,7 +1236,7 @@ export function App() {
       playersById.current = new Map(data.players.map((p: Player) => [p.id, p]));
       setPlayers(data.players);
       setEvents(data.events);
-      setActivity(data.activity);
+      applyActivity(data.activity);
       game.current?.updatePlayers(data.players);
       if (game.current) syncNetworkStage(game.current);
     });
@@ -1345,10 +1357,7 @@ export function App() {
     });
     callbacks.onMessage("events", setEvents);
     callbacks.onMessage("social", setSocial);
-    callbacks.onMessage("activity", (a: ActivityState) => {
-      setActivity(a);
-      game.current?.setFound(a.hunt);
-    });
+    callbacks.onMessage("activity", applyActivity);
     callbacks.onMessage("notice", notice);
     callbacks.onMessage("respawn-unavailable", () => {
       game.current?.cancelRespawn();
@@ -1380,12 +1389,7 @@ export function App() {
       motionDecoder.reset();
       clearRoomState("room-left");
       const currentGame = game.current;
-      if (currentGame) {
-        currentGame.cancelRespawn();
-        currentGame.canvas.dataset.networkStage = `disconnected:${code}`;
-        currentGame.selectTarget(null);
-        currentGame.updatePlayers([currentGame.localPlayer]);
-      }
+      if (currentGame) currentGame.canvas.dataset.networkStage = `disconnected:${code}`;
       chat.fail("Chat je odpojený. Rozepsaný text zůstává v poli.");
       if (code === 4401) {
         expireAccount();
