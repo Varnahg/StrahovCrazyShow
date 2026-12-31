@@ -46,7 +46,14 @@ for(const kind of kinds)test('patched distribution actual native WGSL/order reus
   // Actual hardBind data proves the default grass still has the same 60mm
   // bending denominator and 0.001 strength; no value is taken from production
   // constants to make this expectation follow a regression.
-  const expectedUniforms=photoGrass?[...baseline.pluginUniforms,Math.fround(.06),Math.fround(.001),0,0]:baseline.pluginUniforms;
+  let expectedUniforms=photoGrass?[...baseline.pluginUniforms,Math.fround(.06),Math.fround(.001),0,0]:baseline.pluginUniforms;
+  if(kind==='surface'){
+    // The pinned asphalt fixture predates the increased distant contrast.
+    // Keep every other word, including the near factor and roughness, exact.
+    assert.equal(expectedUniforms[8],Math.fround(.64));
+    expectedUniforms=expectedUniforms.slice();
+    expectedUniforms[8]=Math.fround(.81);
+  }
   assert.deepEqual(candidate.pluginUniforms,expectedUniforms);assert.equal(candidate.programs,baseline.programs-1);assert.equal(candidate.extraReferenceReleased,true);
 });
 test('known unsupported order-sensitive custom processor remains an explicit limitation',async()=>{
