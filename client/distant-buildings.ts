@@ -328,7 +328,7 @@ export function createDistantBuildings(scene: Scene, camera: Camera) {
   const atlas=clear ? new HorizonAtlas() : undefined;
   const {data, passageCount}=buildDistantGeometry(atlas, textured, sharedDorms);
   const mesh = new Mesh("distant campus",scene);
-  data.applyToMesh(mesh);
+  data.applyToMesh(mesh, !!atlas);
   if (clip) mesh.setVerticesData("shellBound", shellBounds(data), false, 4);
   const fragment = textured ? flightFragment(lightHaze)
     : clear ? clearFragment : fragmentSource(horizon ? HORIZON_RISE : 0.04);
@@ -352,7 +352,10 @@ export function createDistantBuildings(scene: Scene, camera: Camera) {
   mesh.applyFog = weather;
   mesh.isPickable = false;
   mesh.metadata = { shadowCaster:false, depthCaster:false };
-  if (atlas) mesh.metadata.clearHorizon=atlas.stats;
+  if (atlas) {
+    mesh.metadata.clearHorizon=atlas.stats;
+    atlas.crowns.bind(mesh);
+  }
   if (detail) mesh.metadata.flightSurfaces = true;
   if (atlas?.dormStats.panels) mesh.metadata.dormPanels = atlas.dormStats.panels;
   if (clip) mesh.metadata.horizonClip = true;

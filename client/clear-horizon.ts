@@ -14,6 +14,7 @@ import {
   MAP_PAD as PAD, MAP_WIDTH as SIZE, GROUND_END as groundEnd, mapX as texelX, mapZ as texelZ,
 } from "./flight-surfaces";
 import { createFlightTexture, groundSpans } from "./flight-atlas";
+import { HorizonCrowns } from "./horizon-tree-season";
 import type { Elevation, Panel } from "./block-six-template";
 
 type CampusBlock = (typeof ALL_CAD_BUILDINGS)[number];
@@ -219,51 +220,28 @@ export class HorizonAtlas {
     this.stats.reliefTriangles=(indices.length-before)/3;
   }
 
-  // A rooted tapered stem and two crown rings, never independent scene nodes.
-  // uv.x codes the surface, uv.y is the baked local irradiance factor.
+  readonly crowns = new HorizonCrowns();
+
   trees(data:VertexData) {
     const pos=data.positions as number[],uv=data.uvs as number[],indices=data.indices as number[];
     for(const tree of TREES) {
       const ref=tree.reconstruction;
       if(!ref)continue;
-      const base=groundHeight(tree.x,tree.z),h=ref.height;
+      const base=groundHeight(tree.x,tree.z);
       const c=Math.cos(ref.crownAzimuth),s=Math.sin(ref.crownAzimuth);
-      const add=(x:number,y:number,z:number,kind:number,light:number)=>{
-        this.uvs.push(0,0); uv.push(kind,light); pos.push(x,y,z);
-        return pos.length/3-1;
-      };
-      const bare=ref.appearance==="bare",pine=ref.appearance==="conifer";
-      const ring=(n:number,y:number,r:number,kind:number,light:number)=>{
-        const id=pos.length/3;
-        for(let j=0;j<n;j++){
-          const a=j*2*Math.PI/n;
-          const radius=kind===-2?r:r*(.65+.35*ref.radialOutline[Math.floor(j*ref.radialOutline.length/n)]);
-          const u=Math.cos(a)*radius,v=Math.sin(a)*radius*(kind===-2?1:ref.crownMinorRatio);
-          const lean=kind===-2?0:1;
-          add(tree.x+u*c-v*s+ref.crownOffset[0]*lean,base+y,
-              tree.z+u*s+v*c+ref.crownOffset[1]*lean,kind,light+.1*Math.cos(a));
-        }
-        return id;
-      };
-      const join=(a:number,b:number,n:number)=>{
-        for(let i=0;i<n;i++){
-          const j=(i+1)%n;
-          indices.push(a+i,b+i,b+j,a+i,b+j,a+j);
-        }
-      };
-      const stem=ring(4,-.7,ref.trunkRadius,-2,.78);
-      join(stem,ring(4,h*.58,ref.trunkRadius*.58,-2,.88),4);
-      const kind=bare?-5:pine?-4:-3;
-      const radius=ref.crownDiameter*.5;
-      const start=ring(8,h*(pine ? .26 : .48),radius*(pine ? 1 : .86),kind,.68);
-      const above=ring(8,h*.78,radius*(pine ? .38 : .93),kind,.9);
-      join(start,above,8);
-      const tip=add(tree.x+ref.crownOffset[0],base+h,tree.z+ref.crownOffset[1],kind,1);
-      const foot=add(tree.x,base+h*(pine ? .24 : .31),tree.z,kind,.62);
-      for(let i=0;i<8;i++){
-        const j=(i+1)%8;
-        indices.push(start+j,start+i,foot,above+i,above+j,tip);
+      const stem=pos.length/3;
+      for(const upper of [false,true])for(let i=0;i<4;i++) {
+        const a=i*Math.PI*.5, radius=ref.trunkRadius*(upper?.58:1);
+        const u=Math.cos(a)*radius,v=Math.sin(a)*radius;
+        this.uvs.push(0,0);
+        uv.push(-2,(upper?.88:.78)+.1*Math.cos(a));
+        pos.push(tree.x+u*c-v*s,base+(upper?ref.height*.58:-.7),tree.z+u*s+v*c);
       }
+      for(let i=0;i<4;i++){
+        const a=stem+i,b=stem+(i+1)%4;
+        indices.push(a,a+4,b+4,a,b+4,b);
+      }
+      this.crowns.append(data,this.uvs,tree,base);
       this.stats.trees++;
     }
   }
@@ -316,9 +294,11 @@ ${flight ? flightTint : `  if (u < -5.5) {
     tint = vec3f(.36,.44,.32) * v;
   } else if (u < -1.5) {
     let hole = fract(34.918 * fract(dot(pixel,vec2f(.23341,.13423))));
-    if (u < -4.5 && hole > .18) { discard; }
-    if (u > -3.5 && u < -2.5 && hole > .85) { discard; }
-    tint = select(vec3f(.21,.32,.20),vec3f(.29,.215,.16),u > -2.5 || u < -4.5) * v;
+    let wood = u > -2.5 || u < -4.5;
+    if (!wood && hole > fragmentInputs.mapUV.y * select(1.,.85,u > -3.5)) { discard; }
+    let crownAutumn = smoothstep(.08,.98,fragmentInputs.mapUV.x);
+    let leaves = mix(vec3f(.21,.32,.20),vec3f(.43,.235,.075),crownAutumn);
+    tint = select(leaves,vec3f(.29,.215,.16),wood) * v;
   } else if (u < 0.0) {
     let road = mix(vec3f(.56,.53,.47),vec3f(.37,.37,.35),smoothstep(.62,1.,coverage));
     tint = mix(vec3f(.36,.44,.27),road,smoothstep(.04,.60,coverage)) * v;

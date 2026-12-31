@@ -1,5 +1,6 @@
 import { PhotographicGrass, type PhotoGrassStats } from "./photographic-grass";
 import { TreeRenderer } from "./tree-renderer";
+import { setHorizonTreeSeason } from "./horizon-tree-season";
 import { COMPACT_LITTER_TRIANGLES, LITTER_PREPARATION_TRIANGLES, TreeLitter, type TreeLitterStats } from "./tree-litter";
 import { FLOWER_LIMITS } from "./ground-flowers";
 import { CANDIDATE_LOD_TRIANGLES } from "./photo-grass-budget";
@@ -273,6 +274,7 @@ export class VegetationController {
   private photographicGrass?: PhotographicGrass;
   private grassBudget = grassLod("");
   private readonly treeRenderer: TreeRenderer;
+  private horizonSeason?: TreeSeasonState;
   private treeLitter?: TreeLitter;
   private preparationRevision?: { grass?: object; litter?: object };
   private sources: Mesh[] = [];
@@ -470,6 +472,10 @@ export class VegetationController {
   update(input: VegetationInput) {
     if (this.disposed || this.scene.isDisposed) return;
     this.treeRenderer.update(input);
+    if (input.season !== this.horizonSeason) {
+      setHorizonTreeSeason(this.scene,input.season);
+      this.horizonSeason=input.season;
+    }
     if (!this.visualFeatures.groundVegetation) return;
     const length = Math.hypot(input.wind.x, input.wind.z);
     const speed = Number.isFinite(input.wind.speed)
