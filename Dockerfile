@@ -37,6 +37,16 @@ ENV NODE_OPTIONS=--max-old-space-size=3072
 RUN --mount=type=bind,source=public,target=/app/public \
     VITE_MULTIPLAYER_URL=/ STRAHOV_DOCKER_COPY_PUBLIC=0 STRAHOV_RELEASE_WEBGPU=1 pnpm --config.verify-deps-before-run=false run build
 
+# Shared by the regular game and the ARM64 release. Mount the original GLBs
+# read-only so the only new asset layer contains verified Brotli responses.
+FROM node:24-bookworm-slim AS cad-transfer
+WORKDIR /app
+COPY scripts/prepare-cad-transfer.mjs ./scripts/
+COPY shared/data/assets/cad-surface-repair-20261114.json shared/data/assets/cad-budget-exteriors-20261213.json ./shared/data/assets/
+RUN --mount=type=bind,source=public/models/cad-buildings/key79,target=/input-public/models/cad-buildings/key79 \
+    --mount=type=bind,source=public/cad-budget/v1,target=/input-public/cad-budget/v1 \
+    node scripts/prepare-cad-transfer.mjs /input-public /app/cad-transfer
+
 FROM node:24-bookworm-slim AS runtime
 LABEL cz.reomnik.strahov.multiplayer-auth=google-v1
 WORKDIR /app
@@ -49,6 +59,8 @@ ENV NODE_ENV=production \
 COPY --link --chown=1000:1000 public/models/vegetation/seasonal-catalog/ ./dist/models/vegetation/seasonal-catalog/
 COPY --link --chown=1000:1000 --exclude=seasonal-catalog public/models/vegetation/ ./dist/models/vegetation/
 COPY --link --chown=1000:1000 --exclude=models/vegetation public/ ./dist/
+COPY --link --from=cad-transfer /app/cad-transfer/ /app/cad-transfer/
+ENV STRAHOV_CAD_TRANSFER_DIR=/app/cad-transfer
 COPY --from=production-dependencies --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/package.json /app/tsconfig.json ./
 COPY --from=build --chown=node:node /app/server ./server

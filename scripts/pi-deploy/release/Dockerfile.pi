@@ -8,6 +8,8 @@ RUN rm -rf /app/dist/assets /app/node_modules /app/server /app/shared /app/scrip
 RUN --mount=type=bind,source=public,target=/input-public \
     --mount=type=bind,from=build,source=/app,target=/compiled \
     node /compiled/scripts/pi-deploy/release/compact.mjs
+COPY --link --from=cad-transfer /app/cad-transfer/ /app/cad-transfer/
+ENV STRAHOV_CAD_TRANSFER_DIR=/app/cad-transfer
 COPY --from=production-dependencies --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/package.json /app/tsconfig.json ./
 COPY --from=build --chown=node:node /app/server ./server
