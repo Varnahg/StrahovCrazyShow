@@ -736,6 +736,7 @@ export class Game {
   visualOffset = Vector3.Zero();
   previousPosition = new Vector3(SPAWN.x, SPAWN.y, SPAWN.z);
   jumpWasDown = false;
+  private keyboardJumpPending = false;
   skyWeather: SkyWeatherController;
   environment?: { update(player: { x: number; y: number; z: number }): void };
   carSnapshots: { time: number; state: VehicleState }[] = [];
@@ -2003,7 +2004,10 @@ export class Game {
     }
     const pendingInputs = this.prediction.inputs.length;
     const localSequence = this.seq;
-    if (modeChanged || packet.resync || acceptance.rebase) this.eyeLook?.reset();
+    if (modeChanged || packet.resync || acceptance.rebase) {
+      this.keyboardJumpPending = false;
+      this.eyeLook?.reset();
+    }
     if (packet.resync || acceptance.rebase) {
       if (explicitRespawn) this.clearPendingMovement();
       else this.resetPredictionHistory(true);
@@ -2674,6 +2678,7 @@ export class Game {
     if (!this.disposed && !this.rendererFailed) this.engine.resize();
   };
   private clearHeldInput() {
+    this.keyboardJumpPending = false;
     this.touch?.reset();
     this.eyeLook?.reset();
     this.mouseLook?.release();
@@ -2744,6 +2749,10 @@ export class Game {
       )
     )
       e.preventDefault();
+    // At the server's sequence limit a frame can produce no input at all.
+    // Keep a foot jump until the next deliverable command, even after keyup.
+    if (e.code === "Space" && this.network && !this.actor.vehicle && !this.graphicsApplying &&
+        !e.repeat && !this.keys.has(e.code)) this.keyboardJumpPending = true;
     this.keys.add(e.code);
     if (!e.repeat) {
       if (e.code === "KeyE") this.interact();
@@ -3150,11 +3159,13 @@ export class Game {
         roll: inputAllowed && this.actor.vehicle
           ? keys.has("KeyQ") ? -1 : keys.has("KeyX") ? 1 : undefined
           : undefined,
-        jump: this.actor.vehicle ? jumpDown : !!jumpTap || (jumpDown && !this.jumpWasDown),
+        jump: this.actor.vehicle ? jumpDown :
+          !!jumpTap || (inputAllowed && this.keyboardJumpPending === true) || (jumpDown && !this.jumpWasDown),
         seq,
         run: inputAllowed && (keys.has("ShiftLeft") || keys.has("ShiftRight")),
         vehicle: this.actor.vehicle,
       })!;
+      this.keyboardJumpPending = false;
       this.jumpWasDown = jumpDown;
       return input;
     };

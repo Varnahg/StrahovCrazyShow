@@ -124,6 +124,30 @@ test("the remaining hitch must support its reported majority after accounting fo
   }
 });
 
+test("an unmeasured maximum must be able to cover every measured hitch", () => {
+  const playback = { ...sample, hitch500: 2 };
+  const both = {
+    totalUs: 1_060_900, callbackUs: 500_000, outsideUs: 30_900,
+    callbackMajority: 1, outsideMajority: 0, unmeasured: 1,
+  };
+  const report = (totals: typeof both) => ({
+    from100: totals, from500: totals, maxGapTimerCalls: null,
+    pipelineN3: null, pipelineN2: null, pipelineN1: null, pipelineN: null,
+  });
+  assert.equal(readPlaybackFrameGaps(report(both), playback), null);
+  for (const totalUs of [1_061_800, 1_061_899]) {
+    const valid = report({ ...both, totalUs }); // tied maximum or 530.999 ms
+    assert.deepEqual(readPlaybackFrameGaps(valid, playback), valid);
+  }
+  const three = { ...playback, hitch100: 3, hitch500: 3 };
+  assert.equal(readPlaybackFrameGaps(report({ ...both, totalUs: 1_560_900, unmeasured: 2 }), three), null);
+  // The average fits 530 ms, but the two opposing majorities require a peak of at least 530.500 ms.
+  const mixed = { ...both, totalUs: 1_560_501, callbackUs: 780_500, outsideUs: 250_001, outsideMajority: 1 };
+  assert.equal(readPlaybackFrameGaps(report(mixed), three), null);
+  const tied = report({ ...mixed, totalUs: 1_561_001 });
+  assert.deepEqual(readPlaybackFrameGaps(tied, three), tied);
+});
+
 test("gap projection keeps the v1 envelope independent, bounded and detached", () => {
   const probe = { nonce: 10, playback: withPhases, frameGaps };
   assert.equal(networkProbeNonce(probe), 10);

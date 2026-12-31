@@ -137,7 +137,11 @@ function includesMaximum(totals: PlaybackGapTotals, count: number, min: number, 
   const { totalUs, callbackUs, outsideUs, unmeasured } = totals;
   const maxFloorUs = maxFrameMs * 1000;
   const unknownUs = totalUs - callbackUs - outsideUs;
-  if (!phases) return unmeasured > 0 && unknownUs >= maxFloorUs + (unmeasured - 1) * min;
+  if (!phases) {
+    // Reserve the minimum for every other unmeasured hitch before bounding the measured ones.
+    const peakLimit = Math.min(maxFloorUs + 999, unknownUs - (unmeasured - 1) * min);
+    return unmeasured > 0 && peakLimit >= maxFloorUs && validBand(totals, count, min, peakLimit);
+  }
   const other = count - unmeasured - 1;
   if (other < 0) return false;
   // v1 floors the duration and callback end independently, each by 0..999 µs.
