@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { createServer, request, type Server } from "node:http";
 import { join, resolve, sep } from "node:path";
 import test from "node:test";
@@ -10,7 +10,6 @@ import {
   readServerConfig,
 } from "../server/runtime";
 
-const port = 18081;
 const fixtureRoot = resolve(".cache/docker-runtime-tests");
 
 test("server configuration preserves loopback defaults and validates explicit deployment settings", () => {
@@ -56,7 +55,8 @@ test("server configuration preserves loopback defaults and validates explicit de
     assert.throws(() => readServerConfig({ STATIC_DIR: value }), /STATIC_DIR/);
 });
 
-function get(
+function httpRequest(
+  port: number,
   path: string,
   options: { method?: string; headers?: Record<string, string> } = {},
 ) {
@@ -110,8 +110,11 @@ test("static HTTP serves only the explicit build with MIME, revalidation and rea
   await writeFile(join(directory, "private.txt"), "outside the client build");
   await assert.rejects(createStaticClientHandler(build), /built index\.html/);
   await assert.rejects(createStaticClientHandler("dist"), /absolute path/);
-  const html = "<!doctype html><title>Production fixture</title>";
-  await writeFile(join(build, "index.html"), html);
+  const index = join(build, "index.html");
+  const page = (hash: string) => `<!doctype html><script type="module" src="/assets/game-${hash}.js"></script>`.padEnd(828);
+  const html = page("B0HYkfa9");
+  await writeFile(index, page("BRwXDyHb"));
+  await utimes(index, 0, 0);
   await writeFile(
     join(build, "assets", "app-123.js"),
     "export const build = 'fixture';",
@@ -127,6 +130,7 @@ test("static HTTP serves only the explicit build with MIME, revalidation and rea
   await writeFile(join(build, ".env"), "PRIVATE=not-public");
   const readiness = createServerReadiness();
   const app = express();
+  app.use("/legacy", express.static(build));
   app.get("/api/health", (_req, res) => readiness.reply(res));
   app.get("/api/players", (_req, res) =>
     res.status(403).json({ error: "Private" }),
@@ -135,8 +139,11 @@ test("static HTTP serves only the explicit build with MIME, revalidation and rea
   server = createServer(app);
   await new Promise<void>((done, reject) => {
     server!.once("error", reject);
-    server!.listen(port, "127.0.0.1", done);
+    server!.listen(0, "127.0.0.1", done);
   });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const get = httpRequest.bind(null, address.port);
 
   const pending = await get("/api/health");
   assert.equal(pending.status, 503);
@@ -154,27 +161,44 @@ test("static HTTP serves only the explicit build with MIME, revalidation and rea
   });
   assert.equal((await get("/api/players")).status, 403);
 
+  // Both production releases had a fixed mtime and same-length HTML.
+  const old = await get("/legacy/");
+  assert.equal(old.headers.etag, 'W/"33c-0"');
+  assert.equal(old.headers["last-modified"], new Date(0).toUTCString());
+  await writeFile(index, html);
+  await utimes(index, 0, 0);
+  const etag = { "If-None-Match": old.headers.etag! };
+  const date = { "If-Modified-Since": old.headers["last-modified"]! };
+  for (const headers of [date, etag, { ...date, ...etag }]) {
+    assert.equal((await get("/legacy/", { headers })).status, 304);
+    for (const path of ["/", "/?v=old", "/index.html", "/index.html?x=1&v=old"]) {
+      const current = await get(path, { headers });
+      assert.equal(current.status, 200, path);
+      assert.equal(current.body.toString(), html);
+      assert.equal(current.headers["cache-control"], "no-store");
+      assert.equal(current.headers.etag, undefined);
+      assert.equal(current.headers["last-modified"], undefined);
+    }
+  }
   const root = await get("/");
   assert.equal(root.status, 200);
   assert.match(root.headers["content-type"]!, /^text\/html/);
   assert.equal(root.body.toString(), html);
-  assert.ok(root.headers.etag);
-  assert.ok(root.headers["last-modified"]);
-  assert.match(root.headers["cache-control"]!, /max-age=0/);
-  assert.doesNotMatch(root.headers["cache-control"]!, /immutable/);
-  const fresh = await get("/", {
-    headers: { "If-None-Match": root.headers.etag! },
+  const asset = await get("/assets/app-123.js");
+  assert.ok(asset.headers.etag);
+  assert.ok(asset.headers["last-modified"]);
+  assert.match(asset.headers["cache-control"]!, /max-age=0/);
+  assert.doesNotMatch(asset.headers["cache-control"]!, /immutable/);
+  const fresh = await get("/assets/app-123.js", {
+    headers: { "If-None-Match": asset.headers.etag },
   });
   assert.equal(fresh.status, 304);
   assert.equal(fresh.body.length, 0);
-  const head = await get("/", { method: "HEAD" });
+  const head = await get("/?v=old", { method: "HEAD", headers: date });
   assert.equal(head.status, 200);
   assert.equal(head.body.length, 0);
   assert.equal(Number(head.headers["content-length"]), Buffer.byteLength(html));
-  assert.match(
-    (await get("/assets/app-123.js")).headers["content-type"]!,
-    /javascript/,
-  );
+  assert.match(asset.headers["content-type"]!, /javascript/);
   assert.match(
     (await get("/assets/physics.wasm")).headers["content-type"]!,
     /^application\/wasm/,
@@ -208,6 +232,11 @@ test("static HTTP serves only the explicit build with MIME, revalidation and rea
   }
   assert.equal((await get("/", { method: "POST" })).status, 405);
   assert.equal((await get("/%ZZ")).status, 400);
+  await rm(index);
+  const missingEntry = await get("/index.html?v=old", { headers: etag });
+  assert.equal(missingEntry.status, 404);
+  assert.equal(missingEntry.body.toString(), "Not found");
+  assert.equal(missingEntry.headers["cache-control"], "no-store");
   readiness.stop();
   readiness.ready(); // A startup completion racing shutdown must not reopen readiness.
   assert.equal((await get("/api/health")).status, 503);

@@ -13,6 +13,7 @@ import { readAccount, saveAccountProfile, type AccountStatus } from "./account";
 import { GraphicsSettingsPanel, GraphicsSettingsDialog, GraphicsApplyingOverlay, graphicsModeLabel } from "./graphics-settings";
 import "./graphics-settings.css";
 import { LoadingScreen } from "./loading-screen";
+import { findEntryUpdate, type EntryUpdate } from "./entry-recovery";
 import { observeStartupProgress, paintStartupStage } from "./startup-progress";
 import { CrazyTypkaChat, CrazyTypkaChatActions, useCrazyTypka } from "./crazy-typka";
 import "./welcome-screen.css";
@@ -290,7 +291,7 @@ export function App() {
     [mode, setMode] = useState<"menu" | "guest" | "multi">("menu"),
     [busy, setBusy] = useState(false),
     [ready, setReady] = useState(false),
-    [error, setError] = useState("");
+    [error, setError] = useState<string | EntryUpdate>("");
   const [accountStatus, setAccountStatus] = useState<AccountStatus>({ mode: "loading", account: null });
   const [accountRewards, setAccountRewards] = useState<string[]>([]);
   const [editAccount, setEditAccount] = useState(false);
@@ -907,11 +908,13 @@ export function App() {
     modeRef.current = mode;
     (async () => {
       let pendingEngine: AbstractEngine | undefined;
+      let importing = true;
       try {
         const [{ Game }, { createGameEngine, getRenderEngineSelection }] = await Promise.all([
           import("./game"),
           import("./render-engine"),
         ]);
+        importing = false;
         if (cancelled || canvas.current !== startupCanvas) return;
         setStartupStage("renderer");
         const engineStarted = performance.now();
@@ -1055,7 +1058,7 @@ export function App() {
         }
         // Initializace může uzamknout canvas na WebGPU. Retry proto vytvoří
         // novou React generaci; stávající multiplayerové připojení se zachová.
-        if (!ownedGame && !pendingEngine) {
+        if (!importing && !ownedGame && !pendingEngine) {
           const fallback = requestWebGlFallback(e, window.location, startupAbort.signal);
           if (fallback) {
             setStartupStage("renderer-fallback");
@@ -1073,6 +1076,16 @@ export function App() {
         });
         if (startupConnection) disconnectRoom("startup-failure", startupConnection);
         disposeOwnedGame();
+        if (importing) {
+          const attempt = connectionAttempt.current;
+          const update = await findEntryUpdate(e, startupAbort.signal);
+          if (cancelled || modeRef.current !== mode || canvas.current !== startupCanvas ||
+              game.current || room.current || connectionAttempt.current !== attempt) return;
+          if (update) {
+            setError(update);
+            return;
+          }
+        }
         setError(
           t("3D scénu se nepodařilo spustit: {error}", { error: String(e) }),
         );
@@ -1686,7 +1699,7 @@ export function App() {
           openProfile={editAccount}
           onProfileChange={setEditAccount}
           logout={logout}
-          error={error ? localizeNotice(error) : undefined} locale={feedbackLocale}
+          error={typeof error === "string" && error ? localizeNotice(error) : undefined} locale={feedbackLocale}
           editor={avatarEditor} language={<LanguagePicker />}
           feedback={<button type="button" className="home-quiet" onClick={openFeedback} aria-keyshortcuts="F8">
             {feedbackLocale === "cs" ? "Zpětná vazba" : "Feedback"}
@@ -1743,9 +1756,16 @@ export function App() {
       )}
       {!ready && (
         <LoadingScreen key={rendererGeneration} stage={startupStage} locale={feedbackLocale}
-          error={error ? localizeNotice(error) : undefined} onLeave={leave} onFeedback={openFeedback}
+          error={typeof error === "string" ? (error ? localizeNotice(error) : undefined) :
+            feedbackLocale === "cs"
+              ? "Herní modul se nenačetl. Je dostupná nová verze. V nové záložce zvol vstup znovu. Tato záložka zůstane otevřená."
+              : "The game module did not load. An update is available. Enter again in the new tab. This tab will stay open."}
+          onLeave={leave} onFeedback={openFeedback}
           rendererNotice={rendererCompatibility ? <p role="status">{t("Používá se kompatibilní režim WebGL2.")}</p> : undefined}
-          recoveryAction={<button type="button" className="secondary" data-renderer-fallback="webgl2" onClick={() => {
+          recoveryAction={typeof error !== "string" ?
+            <a className="primary full" data-entry-update href={error.href} target="_blank" rel="noopener noreferrer">
+              {feedbackLocale === "cs" ? "Otevřít aktuální hru" : "Open the updated game"}
+            </a> : <button type="button" className="secondary" data-renderer-fallback="webgl2" onClick={() => {
             const target = new URL(window.location.href);
             target.searchParams.set("renderBackend", "webgl2");
             window.location.assign(target.toString());

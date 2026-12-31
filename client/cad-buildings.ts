@@ -18,7 +18,7 @@ import geometryRelease from "../shared/data/assets/geometry-release-20261111.jso
 import surfaceRepair from "../shared/data/assets/cad-surface-repair-20261114.json";
 import exteriorPins from "../shared/data/assets/cad-budget-exteriors-20261213.json";
 import sharedGeometry from "../shared/data/assets/cad-shared-static-20261122.json";
-import { assetSha256 } from "./asset-sha256";
+import { isVersionedCad, readCadAsset, readCadExterior } from "./cad-asset-cache";
 import { canLoadPackedCad, loadPackedCadContainer, registerPackedCadSources } from "./cad-shared-geometry.mjs";
 import type { WorldAssetIdentity } from "../shared/world-asset-identity";
 import {
@@ -86,19 +86,18 @@ export function nativeDormBoundsRequested(location?: Pick<Location, "hostname" |
   return localCadOption("b6Bounds", location);
 }
 
-async function loadPinnedRender(scene: Scene, url: string, pin: { bytes: number; sha256: string }, signal?: AbortSignal,
-  packedSource?: string) {
+async function loadPackedRender(scene: Scene, url: string, pin: { bytes: number; sha256: string }, packedSource: string,
+  signal?: AbortSignal) {
   const response = await fetch(url, { signal });
   if (!response.ok) throw new Error(`Načtení renderu budovy selhalo (${response.status}).`);
   const buffer = await response.arrayBuffer();
   if (buffer.byteLength !== pin.bytes)
     throw new Error("Render budovy neodpovídá vydané geometrii.");
-  if (packedSource) {
-    // The packed loader verifies these exact bytes before admitting its glTF extension.
-    return loadPackedCadContainer(scene, buffer, { packedSha256: pin.sha256, sourceSha256: packedSource, signal });
-  }
-  if (await assetSha256(buffer, signal) !== pin.sha256)
-    throw new Error("Render budovy neodpovídá vydané geometrii.");
+  // The packed loader verifies these exact bytes before admitting its glTF extension.
+  return loadPackedCadContainer(scene, buffer, { packedSha256: pin.sha256, sourceSha256: packedSource, signal });
+}
+
+function importVerifiedRender(scene: Scene, url: string, buffer: ArrayBuffer) {
   return LoadAssetContainerAsync(new Uint8Array(buffer), scene, { pluginExtension: ".glb", name: url.split("?")[0].split("/").at(-1) });
 }
 
@@ -189,6 +188,7 @@ export async function loadCadBuildings(
   const pivots: TransformNode[] = [];
   const doors: ReturnType<typeof createCadDoorRenderer>[] = [];
   const dispatch = new CadDoorDispatch();
+  const transfer = new AbortController();
   const copies = assets.filter(isDormCopy);
   let template: DormSource | undefined;
   let dorms: ReturnType<typeof createDormRenderer> | undefined;
@@ -205,6 +205,7 @@ export async function loadCadBuildings(
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    transfer.abort();
     options.signal?.removeEventListener("abort", dispose);
     scene.onDisposeObservable.remove(sceneObserver);
     dispatch.clear();
@@ -295,9 +296,23 @@ export async function loadCadBuildings(
         ? sharedGeometry.b06 : undefined;
       const render = packed ?? original;
       const renderUrl = render ? `${render.url}?v=${render.sha256}` : asset.url;
-      const container = render && !options.loadContainer
-        ? await loadPinnedRender(scene, renderUrl, render, options.signal, packed?.sourceSha256)
-        : await load(renderUrl, scene);
+      const pin = options.exteriorLods?.get(asset.id) ?? (copying ? defaultCadExteriorLods.get(asset.id) : undefined);
+      const url = pin ? `/cad-budget/v1/${asset.id}.glb?v=${pin.sha256}` : "";
+      let pending: ReturnType<typeof readCadExterior> | undefined;
+      let container: AssetContainer;
+      if (!render || options.loadContainer) {
+        container = await load(renderUrl, scene);
+      } else if (packed) {
+        container = await loadPackedRender(scene, renderUrl, render, packed.sourceSha256, transfer.signal);
+      } else {
+        const bytes = await readCadAsset(renderUrl, render, transfer.signal);
+        assertActive();
+        // At most the smaller exterior of this very building may overlap
+        // import. The two large buildings still load one at a time.
+        if (pin && pin.bytes <= 8 * 1024 * 1024 && isVersionedCad(url, pin))
+          pending = readCadExterior(url, pin, transfer.signal);
+        container = await importVerifiedRender(scene, renderUrl, bytes);
+      }
       if (disposed || scene.isDisposed || options.signal?.aborted) {
         container.dispose();
         assertActive();
@@ -306,15 +321,18 @@ export async function loadCadBuildings(
       const geometry = inspectCadContainer(container, asset);
       const { meshes } = geometry;
       const { pivot, root } = addContainer(container, asset, render?.sha256 ?? asset.glbSha256, geometry);
-      const pin = options.exteriorLods?.get(asset.id) ?? (copying ? defaultCadExteriorLods.get(asset.id) : undefined);
       if (pin) {
-        const url = `/cad-budget/v1/${asset.id}.glb?v=${pin.sha256}`;
         let proxy: AssetContainer | undefined;
         let proxyGeometry: ReturnType<typeof inspectCadContainer> | undefined;
         try {
-          proxy = options.loadContainer
-            ? await load(url, scene)
-            : await loadPinnedRender(scene, url, pin, options.signal);
+          if (options.loadContainer) {
+            proxy = await load(url, scene);
+          } else {
+            const result = await (pending ?? readCadExterior(url, pin, transfer.signal));
+            if (!result.ok) throw result.error;
+            assertActive();
+            proxy = await importVerifiedRender(scene, url, result.buffer);
+          }
           assertActive();
           proxyGeometry = inspectCadContainer(proxy, asset);
           const triangles = proxyGeometry.meshes.reduce((sum, mesh) => sum + mesh.getTotalIndices() / 3, 0);
