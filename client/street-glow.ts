@@ -136,12 +136,13 @@ function source(id: string, x: number, z: number, fixture?: typeof LAMP_PLACEMEN
   const arm = Math.min(0.8, target.distance) / (target.distance || 1);
   const lampX = x + (fixture ? 0.8 * Math.sin(fixture.yaw) : arm * (target.x - x));
   const lampZ = z + (fixture ? 0.8 * Math.cos(fixture.yaw) : arm * (target.z - z));
-  const lampY = fixture ? fixture.groundY + fixture.height - 0.175 : groundHeight(x, z) + 5.825;
+  const groundY = fixture?.groundY ?? groundHeight(x, z);
+  const lampY = fixture ? groundY + fixture.height - 0.175 : groundY + 5.825;
   const setback = carriageway ? Math.max(0, target.distance - 9) : 0;
   const throwDistance = Math.min(carriageway ? 3.5 + setback * 0.4 : 1.4, target.distance * 0.65);
   const weight = throwDistance / (target.distance || 1);
   return {
-    id, x, z, lampX, lampY, lampZ, dx, dz,
+    id, x, z, groundY, lampX, lampY, lampZ, dx, dz,
     centerX: x + weight * (target.x - x),
     centerZ: z + weight * (target.z - z),
     along: carriageway ? 16 : 11,
@@ -195,7 +196,7 @@ export function streetGlowTexture(scene: Scene) {
 
 // Indirect light is an estimate on the walking surface, not another set of
 // fixtures. One value per ground vertex avoids stacking at path crossings.
-type GlowSource = ReturnType<typeof source>;
+export type GlowSource = ReturnType<typeof source>;
 type WalkSegment = { x: number; z: number; dx: number; dz: number; length2: number; halfWidth: number };
 const clamp = (x: number) => Math.min(1, Math.max(0, x));
 const bucket = (x: number, z: number) => Math.floor(x / 16) + 65536 * Math.floor(z / 16);
@@ -247,7 +248,7 @@ function blocked(x: number, z: number, lamp: GlowSource, buildings: ReturnType<t
   return false;
 }
 
-function addWalkLight(sources: GlowSource[], inside: ContainsBuilding, positions: number[], normals: number[],
+function addWalkLight(sources: readonly GlowSource[], inside: ContainsBuilding, positions: number[], normals: number[],
   uvs: number[], indices: number[]) {
   const dorms = map.buildings.filter(b => /^Koleje Strahov blok \d+$/.test(b.name ?? "")).map(footprint);
   if (!dorms.length || !sources.length) return;
@@ -325,8 +326,8 @@ function addWalkLight(sources: GlowSource[], inside: ContainsBuilding, positions
 
 /** One world-space batch, partitioned by the caller like the old pools.
  * All geometry and light profiles are immutable across frames. */
-export function streetGlowMesh(scene: Scene, insideBuilding: ContainsBuilding) {
-  const sources = streetGlowSources(insideBuilding);
+export function streetGlowMesh(scene: Scene, insideBuilding: ContainsBuilding,
+  sources: readonly GlowSource[] = streetGlowSources(insideBuilding)) {
   const positions: number[] = [], normals: number[] = [], uvs: number[] = [], indices: number[] = [];
   for (const { centerX, centerZ, dx, dz, along, across } of sources) {
     const point = (a: number, b: number): GroundPoint =>

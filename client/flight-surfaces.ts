@@ -110,4 +110,11 @@ export const flightTint = `  let fibre = materialField.a - .5;
     let wall = vec3f(1.05,.95,.82) * (shade * (1. + .26 * fibre));
     let glass = vec3f(.27,.34,.39) * (.93 + .14 * v + .12 * fibre);
     tint = mix(wall,glass,coverage);
+  }
+  // ArtLighting's horizon stays bright in twilight after direct light has
+  // gone. Match the dimmer building surfaces before mixing in atmospheric
+  // haze. The green channel reaches .592 at dusk and exceeds .74 in daylight.
+  if (u >= 0. && sky.g < .74) {
+    let ambient = mix(.09,select(.115,.155,roof),smoothstep(.10,.53,sky.g));
+    tint *= mix(ambient,1.,smoothstep(.575,.74,sky.g));
   }`;

@@ -16,6 +16,7 @@ import { blockSixTemplate, dormitoryWalls, type BlockSixTemplate, type Elevation
 import { CLEAR_BLEND, HorizonAtlas, WORLD_EXTENT, clearFragment, flightFragment } from "./clear-horizon";
 import { sightProfile } from "./render-options.mjs";
 import { invalidateTreeDrawRange } from "./tree-draw-cache";
+import { pragueRequested, preparePraguePreview } from "./prague-preview";
 
 type Point = [number, number];
 export const DISTANT_RANGE = 260;
@@ -357,6 +358,8 @@ export function createDistantBuildings(scene: Scene, camera: Camera) {
     atlas.crowns.bind(mesh);
   }
   if (detail) mesh.metadata.flightSurfaces = true;
+  if (detail && pragueRequested(globalThis.location))
+    preparePraguePreview(mesh, material);
   if (atlas?.dormStats.panels) mesh.metadata.dormPanels = atlas.dormStats.panels;
   if (clip) mesh.metadata.horizonClip = true;
   if (lightHaze) mesh.metadata.inkSky = true;

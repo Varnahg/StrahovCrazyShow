@@ -5,9 +5,11 @@ import {
   PLAYBACK_MAX_PROBES,
   PLAYBACK_MAX_WINDOW_MS,
   type PlaybackFramePhases,
+  type PlaybackJoinTiming,
   type PlaybackSummary,
 } from "../shared/production-playback";
 import type { ProbeMeasurement } from "./network-probe";
+import { JoinTiming } from "./join-timing";
 
 /** One foreground playback window per Game. Existing probes own delivery. */
 export class ProductionPlayback {
@@ -15,6 +17,7 @@ export class ProductionPlayback {
   private windowStartedAt: number | null = null;
   private lastFrameAt: number | null = null;
   private lastReportAt = -Infinity;
+  private readonly joins = new JoinTiming();
   private frames = 0;
   private hitch100 = 0;
   private hitch500 = 0;
@@ -38,6 +41,12 @@ export class ProductionPlayback {
     this.buildId = PLAYBACK_BUILD_PATTERN.test(buildId) ? buildId : null;
   }
 
+  recordAdditions(at: number, count: number | null): void {
+    if (this.lastFrameAt === null) return;
+    if (!this.isPlaying()) return this.reset();
+    this.joins.record(this.lastFrameAt, at, count);
+  }
+
   frame(now: number, visible: boolean): void {
     if (!visible || !Number.isFinite(now) || !this.isPlaying()) {
       if (this.windowStartedAt !== null) this.reset();
@@ -55,10 +64,14 @@ export class ProductionPlayback {
     }
     const completedAt = this.completedAt;
     this.completedAt = null;
-    if (now === previous) return;
+    if (now === previous) {
+      this.joins.close(this.frames, previous, now, false);
+      return;
+    }
     this.lastFrameAt = now;
     const interval = now - previous;
     this.frames++;
+    this.joins.close(this.frames, previous, now, interval > this.maxFrameMs);
     if (interval >= 100) this.hitch100++;
     if (interval >= 500) this.hitch500++;
     if (interval <= this.maxFrameMs) return;
@@ -114,10 +127,19 @@ export class ProductionPlayback {
   }
 
   take(now: number): PlaybackSummary | undefined {
+    return this.takeProbe(now)?.playback;
+  }
+
+  takeProbe(now: number): { playback: PlaybackSummary; joinTiming?: PlaybackJoinTiming } | undefined {
+    if (!this.isPlaying()) {
+      this.reset();
+      return;
+    }
     const start = this.windowStartedAt;
     const end = this.lastFrameAt;
     if (
-      start === null || end === null || now - start > PLAYBACK_MAX_WINDOW_MS ||
+      start === null || end === null || !Number.isFinite(now) || now < end ||
+      now - start > PLAYBACK_MAX_WINDOW_MS ||
       now - this.lastReportAt < PLAYBACK_INTERVAL_MS || end - start < PLAYBACK_INTERVAL_MS
     ) return;
     const summary: PlaybackSummary = {
@@ -136,16 +158,18 @@ export class ProductionPlayback {
       buildId: this.buildId,
     };
     if (this.hasMaxPhases) summary.maxFramePhases = { ...this.maxFramePhases };
+    const joinTiming = this.joins.take(this.frames, summary.maxFrameMs);
     this.lastReportAt = now;
     this.clearCounters();
     // The next measured interval begins at this completed frame boundary.
     this.windowStartedAt = end;
-    return summary;
+    return joinTiming ? { playback: summary, joinTiming } : { playback: summary };
   }
 
   reset(): void {
     this.windowStartedAt = this.lastFrameAt = null;
     this.completedAt = null;
+    this.joins.reset();
     this.clearCounters();
   }
 

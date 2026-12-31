@@ -9,6 +9,7 @@ import type { Scene } from "@babylonjs/core/scene";
 import { MAIN_SCENE_TRIANGLE_LIMIT } from "../shared/render-quality";
 import { readNativeLod } from "./opaque-sort";
 import { framePriority, NearView } from "./frame-priority";
+import { createPragueWebGL } from "./prague-webgl";
 import { StaticRangeSelection, staticRangeRequested } from "./static-range-selection";
 
 type Candidates = ReturnType<Scene["getActiveMeshCandidates"]>;
@@ -97,6 +98,7 @@ function additiveDetail(mesh: AbstractMesh) {
 /** Own only the main-camera candidate query. The original source is still
  * authoritative for shadows, auxiliary cameras and future scene edits. */
 export class SceneObjectBudget {
+  private readonly prague?: Mesh;
   readonly stats = { estimatedTriangles: 0, treeLimit: 95_000, reducedDetails: 0, distanceLimitedObjects: 0, nearestLimitedMetres: 0 };
   private readonly original: Scene["getActiveMeshCandidates"];
   private readonly near?: Pick<NearView, "select" | "release">;
@@ -121,6 +123,8 @@ export class SceneObjectBudget {
       this.near = staticRangeRequested(globalThis.location)
         ? new StaticRangeSelection(scene, camera)
         : new NearView(scene, camera);
+    } else {
+      this.prague = createPragueWebGL(scene, camera);
     }
     this.before = scene.onBeforeActiveMeshesEvaluationObservable.add(() => {
       this.evaluating = scene.activeCamera === camera && scene.getEngine().currentRenderPassId === camera.renderPassId;
@@ -294,6 +298,7 @@ export class SceneObjectBudget {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.prague && !this.prague.isDisposed()) this.prague.dispose();
     this.releaseSelection();
     this.scene.onBeforeActiveMeshesEvaluationObservable.remove(this.before);
     this.scene.onAfterActiveMeshesEvaluationObservable.remove(this.after);

@@ -180,6 +180,35 @@ test("rapid connection churn and client reports retain totals within detail budg
   assert.equal(window.omitted.playback, 5);
 });
 
+test("only the joined peer's valid playback can carry aggregate arrival timing", t => {
+  const { log, lines, records, advance } = setup();
+  log.start();
+  t.after(() => log.stop());
+  const ws = peer();
+  const timing = { additions: 20, maxIndex: 3, atMax: 20, firstMs: 500, beforeFrames: null, afterFrames: null };
+  log.open(ws, { bytesRead: 0, bytesWritten: 0 });
+  log.playback(ws, 1501, summary, timing);
+  log.playerJoin(ws);
+  log.playback(ws, 1501, undefined, timing);
+  log.playback(ws, 1499, summary, timing);
+  log.playback(ws, 1501, summary, timing);
+  log.playback(ws, 1501, summary, timing); // unchanged throttle
+  advance(15_000);
+  log.playback(ws, 1501, summary, { ...timing, player: "never-log-this" });
+  advance(15_000);
+  log.playback(ws, 1501, summary); // old client
+  log.flush();
+  const entries = records();
+  const reports = entries.filter(row => row.event === "client.playback");
+  assert.equal(reports.length, 3);
+  assert.deepEqual(reports[0].joinTiming, timing);
+  for (const row of reports) assert.deepEqual(row.playback, summary);
+  assert(!("joinTiming" in reports[1]) && !("joinTiming" in reports[2]));
+  assert.equal(entries.at(-1).omitted.playback, 1);
+  assert.equal(entries.at(-1).omitted.invalidPlayback, 1);
+  assert.doesNotMatch(lines.join(""), /never-log-this/);
+});
+
 test("a stalled output skips logs without queuing or interrupting measurements", async t => {
   const lines: string[] = [];
   let release: (() => void) | undefined;

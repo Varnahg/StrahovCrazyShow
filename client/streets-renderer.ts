@@ -32,7 +32,8 @@ import { enableStaticOpaqueRanges } from "./static-opaque-ranges";
 import { registerDrapedGround } from "./draped-ground-order";
 import { compactDrapedFaces, compactGroundIndices } from "./ground-budget-geometry";
 import { compactStreetQuad, partitionStreetDetails, trimLampFaces } from "./compact-street-details";
-import { streetGlowMesh, streetGlowTexture } from "./street-glow";
+import { streetGlowMesh, streetGlowSources, streetGlowTexture } from "./street-glow";
+import { municipalLampMeshes } from "./street-lamp-support";
 
 let footprintMask: ReturnType<typeof compileStreetFootprintMask> | undefined;
 
@@ -645,6 +646,7 @@ export function buildStreets(context: StreetBuildContext) {
     glow.emissiveColor.setAll(0);
   }
   const municipalGlow = context.municipalGlow === true;
+  const sources = municipalGlow ? streetGlowSources(insideBuilding) : undefined;
   const pool = poolMaterial(context.scene, municipalGlow);
   const whitePole = new StandardMaterial(
     "street:photo white parking poles",
@@ -764,9 +766,12 @@ export function buildStreets(context: StreetBuildContext) {
     };
     context.lights.push(light);
   }
+  // One owner for the exceptional whole-object triangle budget. Avoid
+  // selecting an isolated halo if the support would otherwise be omitted.
+  let lampOwner: Mesh | undefined;
   for (const group of [fixtureParts, lightParts, pools]) {
     const mesh = group === pools && municipalGlow
-      ? streetGlowMesh(context.scene, insideBuilding)
+      ? streetGlowMesh(context.scene, insideBuilding, sources)
       : Mesh.MergeMeshes(group, true, true, undefined, false, true);
     if (mesh) {
       mesh.name =
@@ -782,6 +787,10 @@ export function buildStreets(context: StreetBuildContext) {
         shadowCaster: group === fixtureParts,
         depthCaster: group === fixtureParts ? "opaque" : false,
       };
+      if (sources) {
+        if (group === fixtureParts) lampOwner = mesh;
+        else if (lampOwner) mesh.parent = lampOwner;
+      }
       mesh.freezeWorldMatrix();
       if (group === pools && (context.compactGround || municipalGlow)) {
         if (municipalGlow) mesh.material = pool;
@@ -793,6 +802,13 @@ export function buildStreets(context: StreetBuildContext) {
         });
         mesh.onDisposeObservable.addOnce(() => context.scene.onBeforeRenderObservable.remove(observer));
       }
+      meshes.push(mesh);
+    }
+  }
+  if (sources) {
+    for (const mesh of municipalLampMeshes(context.scene,sources,whitePole,glow)) {
+      if (lampOwner) mesh.parent=lampOwner;
+      mesh.freezeWorldMatrix();
       meshes.push(mesh);
     }
   }
